@@ -1,20 +1,19 @@
 """Objects that get the information from astrophysical catalogs."""
-import os
 import atexit
-import requests
+import os
+import tempfile
+from io import StringIO
+from typing import Dict, Iterable, Optional, Tuple
+
 import numpy as np
 import pandas as pd
-
-from typing import Dict, Tuple, Optional
-from io import StringIO
-
+import requests
 from astropy.coordinates import SkyCoord, match_coordinates_sky
-from astropy.table import Table, vstack
+from astropy.table import Table, vstack, join
 from mastcasjobs import MastCasJobs
 
 from Source_Extractor import Source_Extractor
 from utils import get_credentials
-import tempfile
 
 
 class Catalog():
@@ -62,25 +61,37 @@ class PSTARR_Catalog(Catalog):
         # SQL query to get sources within the RA and DEC range
         # Get the PS1 MAST username and password from /Users/username/3PI_key.txt
         wsid, password = get_credentials('mast_login.txt')
-        query = f"""
-        SELECT o.objID, o.raMean, o.decMean,
-        m.gKronMag, m.rKronMag, m.iKronMag, m.zKronMag, m.yKronMag, m.gKronMagErr, m.rKronMagErr, m.iKronMagErr, m.zKronMagErr, m.yKronMagErr,
-        m.gPSFMag, m.rPSFMag, m.iPSFMag, m.zPSFMag, m.yPSFMag, m.gPSFMagErr, m.rPSFMagErr, m.iPSFMagErr, m.zPSFMagErr, m.yPSFMagErr
-        FROM ObjectThin o INNER JOIN StackObjectThin m on o.objid=m.objid
-        WHERE o.raMean BETWEEN {self.ra_range[0]} AND {self.ra_range[1]}
-        AND o.decMean BETWEEN {self.dec_range[0]} AND {self.dec_range[1]}
-        AND (o.nStackDetections > 0 OR o.nDetections > 1)
-        """
+        bands = ['g', 'r', 'i']
+        results_list = []
 
-        # Execute the query using mastcasjobs
-        jobs = MastCasJobs(context="PanSTARRS_DR2", userid=wsid, password=password)
-        results = jobs.quick(query, task_name="PanSTARRS_DR2_RA_DEC_Query")
+        print(f"Querying Pan-STARRS DR2 for the RA and DEC range in the ZTF image.")
+        for i, band in enumerate(bands):
+            addtl_cols = 'o.raMean, o.decMean,' if i == 0 else ''  # no need to get ra and dec for all queries
+            query = f"""
+            SELECT o.objID, {addtl_cols}
+            m.{band}KronMag, m.{band}KronMagErr,
+            m.{band}PSFMag, m.{band}PSFMagErr
+            FROM ObjectThin o INNER JOIN StackObjectThin m on o.objid=m.objid
+            WHERE o.raMean BETWEEN {self.ra_range[0]} AND {self.ra_range[1]}
+            AND o.decMean BETWEEN {self.dec_range[0]} AND {self.dec_range[1]}
+            AND (o.nStackDetections > 0 OR o.nDetections > 1)
+            """
 
-        return results
+            # Execute the query using mastcasjobs
+            jobs = MastCasJobs(context="PanSTARRS_DR2", userid=wsid, password=password)
+            results = jobs.quick(query, task_name=f"PanSTARRS_DR2_RA_DEC_Query_{band}")
+            results_list.append(results)
+
+        # Combine the results into one table by matching objID
+        combined_results: Table = results_list[0]
+        for result in results_list[1:]:
+            combined_results = join(combined_results, result, keys='objID', join_type='inner', metadata_conflicts='silent')
+
+        return combined_results
 
 
 class ZTF_Catalog(Catalog):
-    def __init__(self, ra: float, dec: float, data_dir: Optional[str] = None):
+    def __init__(self, ra: float, dec: float, data_dir: Optional[str] = None, catalog_bands: Optional[Iterable[str]] = None):
         super().__init__()
         self.catalog_name = 'ZTF'
         self.column_map = {'objID': 'PanSTARR_ID', 'raMean': 'ra', 'decMean': 'dec'}
@@ -94,14 +105,14 @@ class ZTF_Catalog(Catalog):
             if not os.path.exists(data_dir):
                 raise ValueError(f"Data directory {data_dir} does not exist.")
             self.data_dirpath = data_dir
-        self.bands = ('g', 'r', 'i')
-        for band in ('g', 'r', 'i'):
+        self.bands = catalog_bands if catalog_bands is not None else ('g', 'r', 'i')
+        for band in self.bands:
             fname = self.download_image(ra, dec, band=band)
             if fname is not None:
                 self.sextractors[band] = Source_Extractor(fname, band=band)
         if len(self.sextractors) == 0:
             raise ValueError("No g, r, or i found for the specified RA and DEC.")
-        self.ra_range, self.dec_range = self.sextractors['g'].get_coord_range()
+        self.ra_range, self.dec_range = self.sextractors[self.bands[0]].get_coord_range()
 
     def _cleanup(self):
         if os.path.exists(self.data_dirpath):
@@ -115,7 +126,7 @@ class ZTF_Catalog(Catalog):
     def get_data(self) -> Table:
         big_table = None
         # for band in self.bands:  TODO: replace
-        for band in ('g'):
+        for band in self.bands:
             table = self.sextractors[band].get_data_table()
             if big_table is None:
                 big_table = table
@@ -123,7 +134,6 @@ class ZTF_Catalog(Catalog):
                 big_table = associate_tables_by_coordinates(big_table, table)
 
         return big_table
-
 
     def download_image(self, ra: float, dec: float, band: str) -> str:
 
@@ -136,6 +146,7 @@ class ZTF_Catalog(Catalog):
         ra_min, ra_max = ra - cutout_halfwidth, ra + cutout_halfwidth
         dec_min, dec_max = dec - cutout_halfwidth, dec + cutout_halfwidth
         metadata_url = f"https://irsa.ipac.caltech.edu/ibe/search/ztf/products/deep?WHERE=ra>{ra_min}+AND+ra<{ra_max}+AND+dec>{dec_min}+AND+dec<{dec_max}+AND+filtercode='{filtercode}'"
+        print(f"Querying metadata from {metadata_url}")
         metadata_response = requests.get(metadata_url, auth=(username, password), params={'ct': 'csv'})
         metadata_table = pd.read_csv(StringIO(metadata_response.content.decode("utf-8")))
         metadata_table.sort_values(by=['nframes'], ascending=False, inplace=True)
@@ -157,6 +168,8 @@ class ZTF_Catalog(Catalog):
         file_path = os.path.join(self.data_dirpath, f'ztf_{paddedfield}_{filtercode}_c{paddedccdid}_q{qid}_refimg.fits')
         response = requests.get(image_url, auth=(username, password), stream=True)
         if response.status_code == 200:
+            if os.path.exists(file_path):
+                os.remove(file_path)
             with open(file_path, 'wb') as file:
                 for chunk in response.iter_content(chunk_size=1024):
                     if chunk:
@@ -233,10 +246,6 @@ def associate_tables_by_coordinates(table1: Table, table2: Table, max_sep: float
     # Add a column for the separations between the sources
     associated_table['association_separation_arcsec'] = sep2d.arcsecond[mask]
 
-    # Replace the ra and dec columns with the mean of the associated ras and decs
-    associated_table['ra'] = (associated_table['ra'] + table2[idx[mask]]['ra']) / 2
-    associated_table['dec'] = (associated_table['dec'] + table2[idx[mask]]['dec']) / 2
-
     # Find the indices of the unmatched rows in both tables
     unmatched_idx1 = ~mask
     unmatched_idx2 = np.full(len(table2), True)
@@ -259,5 +268,13 @@ def associate_tables_by_coordinates(table1: Table, table2: Table, max_sep: float
     # Identify rows where 'association_separation_arcsec' should be NaN
     nan_mask = combined_table['association_separation_arcsec'].mask
     combined_table['association_separation_arcsec'][nan_mask] = float('nan')
+
+    # Reorder combined_table so that 'ra' and 'dec' are the first two columns
+    combined_table['ra'] = (combined_table['ZTF_ra'] + combined_table['PSTARR_ra']) / 2
+    combined_table['dec'] = (combined_table['ZTF_dec'] + combined_table['PSTARR_dec']) / 2
+    cols = combined_table.colnames
+    cols.remove('ra')
+    cols.remove('dec')
+    combined_table = combined_table[['ra', 'dec'] + cols]
 
     return combined_table
