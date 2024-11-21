@@ -1,16 +1,22 @@
 import os
 import numpy as np
+import pandas as pd
 import astropy.units as u
+import matplotlib.pyplot as plt
 
 from concurrent import futures
 from typing import Tuple, Union, Optional, Iterable, Dict
 from matplotlib.axes._axes import Axes
 
-from Extracting.Catalogs import ZTF_Catalog, ZTF_CUTOUT_HALFWIDTH, get_ztf_metadata, get_pstarr_cutout
 from astropy.wcs import WCS
 from astropy.table import Table
-from astropy.coordinates import SkyCoord
+from astropy.coordinates import SkyCoord, match_coordinates_sky
 from astropy.visualization import simple_norm
+
+from Extracting.utils import get_data_path
+from Extracting.Catalogs import ZTF_Catalog, ZTF_CUTOUT_HALFWIDTH, get_ztf_metadata, get_pstarr_cutout
+from ztf_fp_query.Forced_Photo_Map import Forced_Photo_Map
+from ztf_fp_query.query import ZTFFP_Service
 
 
 def closest_within_radius(coord: SkyCoord, coords: SkyCoord, max_arcsec: float = 1.0) -> Tuple[int, SkyCoord]:
@@ -141,7 +147,6 @@ class Postage_Stamp():
         """Plot the cutout image."""
         # Make an axis if not given
         if ax is None:
-            import matplotlib.pyplot as plt
             _, ax = plt.subplots()
 
         # Set up plotting parameters
@@ -247,12 +252,6 @@ class Source():
         self.coord = SkyCoord(ra=ra, dec=dec, unit='deg')
 
         # Get the field for the given RA and DEC
-        metadata_table = get_ztf_metadata(
-            ra_range=(self.ra - ZTF_CUTOUT_HALFWIDTH, self.ra + ZTF_CUTOUT_HALFWIDTH),
-            dec_range=(self.dec - ZTF_CUTOUT_HALFWIDTH, self.dec + ZTF_CUTOUT_HALFWIDTH),
-            filter='g',
-        )
-        self.paddedfield = str(metadata_table['field'].iloc[0]).zfill(6)
         self.bands = bands
         self.merged_field_basedir = merged_field_basedir
 
@@ -260,6 +259,19 @@ class Source():
         self._field_catalogs = None
         self._data = None
         self._postage_stamps = None
+        self._ztf_lightcurve = None
+        self._paddedfield = None
+
+    @property
+    def paddedfield(self) -> str:
+        if self._paddedfield is None:
+            metadata_table = get_ztf_metadata(
+                ra_range=(self.ra - ZTF_CUTOUT_HALFWIDTH, self.ra + ZTF_CUTOUT_HALFWIDTH),
+                dec_range=(self.dec - ZTF_CUTOUT_HALFWIDTH, self.dec + ZTF_CUTOUT_HALFWIDTH),
+                filter='g',
+            )
+            self.paddedfield = str(metadata_table['field'].iloc[0]).zfill(6)
+        return self._paddedfield
 
     @property
     def field_catalogs(self) -> dict[str, Table]:
@@ -330,3 +342,219 @@ class Source():
             }
 
         return self._postage_stamps
+
+    def _add_lc_mag_columns(self, lc: pd.DataFrame):
+        # Recommended SNT and SNU from https://web.ipac.caltech.edu/staff/fmasci/ztf/forcedphot.pdf
+        snt = 3
+        snu = 5
+
+        # Make arrays and mask for upper lims
+        mag = np.zeros(len(lc)) * np.nan
+        sigma_mag = np.zeros(len(lc)) * np.nan
+        upper_lim_mask = (lc['forcediffimflux'] / lc['forcediffimfluxunc']) < snt
+
+        # Fill in arrays
+        mag[~upper_lim_mask] = (lc['zpdiff'] - 2.5 * np.log10(lc['forcediffimflux']))[~upper_lim_mask]
+        sigma_mag[~upper_lim_mask] = (1.0857 * lc['forcediffimfluxunc'] / \
+                                     lc['forcediffimflux'])[~upper_lim_mask]
+        mag[upper_lim_mask] = (lc['zpdiff'] - \
+                              2.5 * np.log10(snu * lc['forcediffimfluxunc']))[upper_lim_mask]
+
+        # Add to lc dataframe
+        lc['mag'] = mag
+        lc['magerr'] = sigma_mag
+        lc['upperlim'] = upper_lim_mask.astype(int)
+
+        return lc
+
+    @property
+    def ztf_lightcurve(self) -> pd.DataFrame:
+        if self._ztf_lightcurve is None:
+
+            # Get the lightcurve filename if it exists
+            photo_map = Forced_Photo_Map()
+            lc_fname = photo_map.get_lightcurve_fname(self.ra, self.dec)
+
+            # If it doesn't exist, submit a query
+            if len(lc_fname) == 0:
+                print(f'No lightcurve found for source with ra, dec = ({self.ra}, {self.dec}).')
+                return self._ztf_lightcurve
+
+            # Path to the data
+            data_path = get_data_path()
+
+            # If it exists, load it and return
+            data = pd.read_csv(
+                os.path.join(data_path, 'ztf_forced_photometry', lc_fname[0]),
+                sep=r'\s+',
+                comment='#',
+                header=0,
+            )
+            data.columns = [c.replace(',', '') for c in data.columns]
+            self._ztf_lightcurve = data
+
+            # Add magnitudes to the lc dataframe
+            self._ztf_lightcurve = self._add_lc_mag_columns(self._ztf_lightcurve)
+
+        return self._ztf_lightcurve
+
+    def plot_postage_stamps(self, band: str, axes: Optional[Axes] = None, **kwargs) -> Axes:
+        # Make axes if not given
+        if axes is None:
+            _, axes = plt.subplots(1, 2, figsize=(15, 7.5))
+
+        # Plot
+        self.postage_stamps['ZTF'].plot_cutout(band=band, ax=axes[0], **kwargs)
+        self.postage_stamps['PSTARR'].plot_cutout(band='g', ax=axes[1], **kwargs)
+
+        # Annotate with the mags
+        axes[0].text(
+            0.01,
+            0.99,
+            rf'{band} mag = {self.data[f"PSTARR_{band}PSFMag"]:.2f}',
+            transform=axes[0].transAxes,
+            ha='left',
+            va='top',
+            fontsize=15,
+            color='white'
+        )
+        axes[1].text(
+            0.01,
+            0.99,
+            rf'{band} mag = {self.data[f"ZTF_{band}PSFMag"]:.2f}',
+            transform=axes[1].transAxes,
+            ha='left',
+            va='top',
+            fontsize=15,
+            color='white'
+        )
+
+        # Formatting
+        axes[0].set_title('Pan-STARRS', fontsize=15)
+        axes[1].set_title('ZTF', fontsize=15)
+        plt.tight_layout()
+
+        return axes
+
+    def plot_ztf_lightcurve(
+            self,
+            band: str,
+            ax: Optional[Axes] = None,
+            include_upper_lim: bool = True,
+            time_offset: Union[str, float] = 'first',
+            **kwargs,
+        ) -> Axes:
+        """Plot the lightcurve."""
+        # Make an axis if not given
+        if ax is None:
+            _, ax = plt.subplots()
+
+        # Default parameters
+        default_params = {
+            'color': 'k',
+            'markersize': 5,
+            'capsize': 2,
+            'fmt': 'o'
+        }
+
+        # Get the right band
+        lc = self.ztf_lightcurve[self.ztf_lightcurve['filter'] == f'ZTF_{band}']
+
+        # Handle the time offset
+        if time_offset == 'first':
+            # NOTE: This is not band specific so that we can plot source bands on same axis
+            time_offset = np.nanmin(self.ztf_lightcurve['jd'])
+
+        # Update kwargs with default parameters if not already provided
+        for key, value in default_params.items():
+            kwargs.setdefault(key, value)
+
+        # Plot
+        not_upper_lim_mask = np.logical_not(lc['upperlim'])
+        ax.errorbar(
+            x=lc['jd'][not_upper_lim_mask] - time_offset,
+            y=lc['mag'][not_upper_lim_mask],
+            yerr=lc['magerr'][not_upper_lim_mask],
+            **kwargs,
+        )
+        if include_upper_lim:
+
+            # Rename kwargs and plot
+            kwargs['markershape'] = '^'
+            kwargs['s'] = kwargs['markersize'] * 4
+            kwargs['marker'] = kwargs['markershape']
+            for bad_kwarg in ['markersize', 'capsize', 'fmt', 'markershape']:
+                kwargs.pop(bad_kwarg, None)
+            ax.scatter(
+                x=lc['jd'][~not_upper_lim_mask] - time_offset,
+                y=lc['mag'][~not_upper_lim_mask],
+                **kwargs,
+            )
+
+        # Formatting
+        ax.invert_yaxis()
+
+        return ax
+
+    def get_TNS_info(self, tns_df: Optional[pd.DataFrame] = None, tns_coords: Optional[SkyCoord] = None) -> bool:
+        # Load TNS if it is not given
+        if tns_df is None:
+            tns_df = pd.read_csv(os.path.join(get_data_path(), 'tns_public_objects.csv'))
+        if tns_coords is None:
+            tns_coords = SkyCoord(tns_df['ra'], tns_df['declination'], unit='deg')
+
+        # Get info from TNS
+        idx, sep2d, _ = match_coordinates_sky(self.coord, tns_coords)
+        if sep2d.arcsec > 1:
+            return None
+        return tns_df.iloc[[idx]]
+
+
+class Sources:
+    """Collection of the Source class."""
+    def __init__(
+            self,
+            ras: Iterable[float],
+            decs: Iterable[float],
+            bands: list = ['g', 'r', 'i'],
+            merged_field_basedir: str = '/Users/adamboesky/Research/long_transients/Data/catalog_results/field_results',
+        ):
+        self.sources = [
+            Source(ra, dec, bands=bands, merged_field_basedir=merged_field_basedir) for ra, dec in zip(ras, decs)
+        ]
+
+    def __iter__(self):
+        return iter(self.sources)
+
+    def __len__(self):
+        return len(self.sources)
+
+    def __getitem__(self, index):
+        return self.sources[index]
+
+    def submit_forced_photometry_batch(self):
+        # Load important objects
+        ztf_fp_service = ZTFFP_Service()
+        ztf_fp_map = Forced_Photo_Map()
+
+        # Make sure that the ras and decs aren't already downloaded, pending, or have been recently queried
+        already_downloaded = ztf_fp_map.contains(self.ras, self.decs)
+        recently_queried = ztf_fp_service.recently_queried(self.ras, self.decs)
+        currently_pending = ztf_fp_service.currently_pending(self.ras, self.decs)
+        to_submit_mask = (not already_downloaded) & (not recently_queried) & (not currently_pending)
+        ras_to_submit, decs_to_submit = self.ras[to_submit_mask], self.decs[to_submit_mask]
+
+        # Submit forced photometry job
+        print(f'Submitting forced photometry request on {len(ras_to_submit)} source. \n{np.sum(not to_submit_mask)} of'
+              'the given coordinates were already downloaded or requested.')
+        ztf_fp_service.submit(ras_to_submit, decs_to_submit)
+
+    def inTNS(self):
+        # Load TNS if it is not given
+        tns_df = pd.read_csv(os.path.join(get_data_path(), 'tns_public_objects.csv'))
+        tns_coords = SkyCoord(tns_df['ra'], tns_df['declination'], unit='deg')
+
+        return np.array(
+            [src.get_TNS_info(tns_df=tns_df, tns_coords=tns_coords) is not None for src in self.sources],
+            dtype=bool,
+        )
