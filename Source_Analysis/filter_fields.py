@@ -1,3 +1,7 @@
+import os
+import sys
+import shutil
+import pickle
 import numpy as np
 import schemdraw
 import pandas as pd
@@ -10,8 +14,10 @@ from schemdraw.flow import Start, Arrow, Box, Decision
 from schemdraw.elements import Element, Annotate
 from decimal import Decimal, ROUND_HALF_UP
 
+sys.path.append('/Users/adamboesky/Research/long_transients')
+
 from Source_Analysis.Sources import Sources
-from Extracting.utils import get_snr_from_mag
+from Extracting.utils import get_snr_from_mag, get_data_path
 
 BANDS = ['g', 'r', 'i']
 CATALOG_KEY = {0: 'ZTF and Pan-STARRS', 1: 'ZTF', 2: 'Pan-STARRS', 3: 'Out of Coverage'}
@@ -54,7 +60,7 @@ def remove_mask(tab: Table, *args, **kwargs) -> Table:
 
 
 class Filters():
-    def __init__(self):
+    def __init__(self, filter_stat_fname: Optional[str] = None):
         self.filters = {
             'catalog_filter': self.catalog_filter,
             'psf_fit_filter': self.psf_fit_filter,
@@ -66,8 +72,30 @@ class Filters():
             'parallax_filter': self.parallax_filter,
             'proper_motion_filter': self.proper_motion_filter
         }
+        self.reset_filter_stats()
+        self.filter_stat_fname = filter_stat_fname
+
+    def reset_filter_stats(self):
+        """Reset the filter statistics."""
+        self.filter_stats = pd.DataFrame(data={
+            'filter': [],
+            'ng_before': [],
+            'ng_after': [],
+            'nr_before': [],
+            'nr_after': [],
+            'ni_before': [],
+            'ni_after': [],
+        })
+
+    def save_filter_stats(self):
+        """Save the filtration statistics to a csv file."""
+        self.filter_stats.to_csv(self.filter_stat_fname, index=False)
 
     def filter(self, tabs: Dict[str, Union[Table, Sources]], filt_name: str, *args, **kwargs) -> Dict[str, Table]:
+        """Filter the tables using the specified filter."""
+        # Filtration stats
+        before_counts = {band: len(tab) for band, tab in tabs.items()}
+
         # Filter
         tabs = self.filters[filt_name](tabs, *args, **kwargs)
         if isinstance(tabs, tuple):
@@ -75,6 +103,27 @@ class Filters():
             tabs = tabs[0]
         else:
             other_returns = None
+
+        # Update filtration stats
+        after_counts = {band: len(tab) for band, tab in tabs.items()}
+        self.filter_stats = pd.concat((
+            self.filter_stats,
+            pd.DataFrame(
+                data={
+                    'filter': filt_name,
+                    'ng_before': [before_counts.get('g', 0)],
+                    'ng_after': [after_counts.get('g', 0)],
+                    'nr_before': [before_counts.get('r', 0)],
+                    'nr_after': [after_counts.get('r', 0)],
+                    'ni_before': [before_counts.get('i', 0)],
+                    'ni_after': [after_counts.get('i', 0)],
+                }
+            )
+        ))
+
+        # Save filtration stats if filename is given
+        if self.filter_stat_fname is not None:
+            self.save_filter_stats()
 
         # Drop tables if they are empty
         bands = list(tabs.keys())
@@ -225,15 +274,20 @@ class Filters():
         for band in sources.keys():
 
             # Masks for whether source is in a band
-            in_g = ~np.isnan(sources[band].data[f'ZTF_g_ra'])
-            in_r = ~np.isnan(sources[band].data[f'ZTF_r_ra'])
-            in_i = ~np.isnan(sources[band].data[f'ZTF_i_ra'])
-            mask = np.sum([in_g, in_r, in_i], axis=0) >= n
+            in_g = ~np.isnan(sources[band].data['ZTF_g_ra'])
+            in_r = ~np.isnan(sources[band].data['ZTF_r_ra'])
+            in_i = ~np.isnan(sources[band].data['ZTF_i_ra'])
 
-            # Mask and annotate the filter info
-            for i, (g_flag, r_flag, i_flag) in enumerate(zip(in_g, in_r, in_i)):
-                sources[band][i].filter_info['in_bands'] = list(np.array(['g', 'r', 'i'])[[g_flag, r_flag, i_flag]])
-            sources[band] = sources[band][mask]
+            # Annotate the filter info
+            band_mask = np.hstack((in_g.reshape(-1,1), in_r.reshape(-1, 1), in_i.reshape(-1, 1)))
+            in_bands = [['g', 'r', 'i'][m] for m in band_mask]
+            for i, src_in_bands in enumerate(in_bands):
+                sources[band][i].filter_info['in_bands'] = list(src_in_bands)
+            breakpoint()
+
+            # Mask for sources with n bands >= n
+            enough_bands_mask = np.sum(band_mask, axis=1) >= n
+            sources[band] = sources[band][enough_bands_mask]
 
         return sources
 
@@ -385,12 +439,13 @@ def add_final_filt(filt_name: str, srcs: Sources, d: schemdraw.Drawing) -> schem
     return d
 
 
-def filter_tables():
+def filter_field(field_name: str, overwrite: bool = False, store_pre_gaia: bool = False):
+    """Filter a field, save flowchart plots, and save candidates."""
     # Load in the tables
     print('Loading tables...')
-    g_tab = ascii.read('/Users/adamboesky/Research/long_transients/Data/catalog_results/field_results/000499_g.ecsv', format='ecsv')
-    r_tab = ascii.read('/Users/adamboesky/Research/long_transients/Data/catalog_results/field_results/000499_r.ecsv', format='ecsv')
-    i_tab = ascii.read('/Users/adamboesky/Research/long_transients/Data/catalog_results/field_results/000499_i.ecsv', format='ecsv')
+    g_tab = ascii.read(os.path.join(get_data_path(), f'catalog_results/field_results/{field_name}_g.ecsv'), format='ecsv')
+    r_tab = ascii.read(os.path.join(get_data_path(), f'catalog_results/field_results/{field_name}_r.ecsv'), format='ecsv')
+    i_tab = ascii.read(os.path.join(get_data_path(), f'catalog_results/field_results/{field_name}_i.ecsv'), format='ecsv')
     tables = {'g': g_tab, 'r': r_tab, 'i': i_tab}
 
     # Set values <=0 to the upper limit for ZTF
@@ -402,11 +457,27 @@ def filter_tables():
         tab[f'ZTF_{band}_upper_lim_flag'][upper_lim_mask] = True
         tables[band] = remove_mask(tab)
 
+    # Get the stored 5-sigma delta mags
+    with open(os.path.join(get_data_path(), '5sigma_delta_mags.pkl'), 'rb') as f:
+        delta_mag_5sigma = pickle.load(f)
+    bin_means, bin_stds = delta_mag_5sigma['means'], delta_mag_5sigma['stds']
+
+    # Delete and recreate field filter directory
+    filter_result_dirpath = os.path.join(get_data_path(), f'filter_results/{field_name}')
+    if os.path.exists(filter_result_dirpath):
+        if overwrite:
+            print(f'Overwriting {filter_result_dirpath}/')
+            shutil.rmtree(filter_result_dirpath)
+        else:
+            print(f'Field {field_name} already exists. Use `overwrite=True` to overwrite it.')
+            return
+    os.mkdir(filter_result_dirpath)
+
 
     #################################################################
     ############ Filtering for sources detected in both! ############
     #################################################################
-    filters = Filters()
+    filters = Filters(filter_stat_fname=os.path.join(filter_result_dirpath, '0_filter_stats.csv'))
     print(f'Building flowchart for {CATALOG_KEY[0]} graph...')
     tabs = {band: tab.copy()[tab['Catalog_Flag'] == 0] for band, tab in tables.items()}
 
@@ -434,11 +505,11 @@ def filter_tables():
 
         # Delta mag > n sigma
         dmag_sigma = 5
-        tabs, bin_means, bin_stds = filters.filter(tabs, 'only_big_dmag', mag_thresh=dmag_sigma)
+        tabs, _, _ = filters.filter(tabs, 'only_big_dmag', mag_thresh=dmag_sigma, bin_means=bin_means, bin_stds=bin_stds)
         add_filt(f'Delta Mag > {dmag_sigma} sigma', tabs, d, init_counts=init_counts)
 
         # Converting to sources
-        sources = {
+        sources: Dict[str, Sources] = {
             band: Sources(ras=tab['ra'], decs=tab['dec'], field_catalogs=tabs, verbose=0) for band, tab in tabs.items()
         }
 
@@ -446,9 +517,10 @@ def filter_tables():
         sources = filters.filter(sources, 'at_least_n_bands', n=2)
         add_filt(f'Big dmag in >=2 bands', sources, d, init_counts=init_counts)
 
-        # TESTING!!!
-        for band, srcs in sources.items():
-            srcs.save(f'/Users/adamboesky/Research/long_transients/Data/filter_testing/0_{band}_pre_gaia.ecsv')
+        # Store pre-gaia filteration if requested
+        if store_pre_gaia:
+            for band, srcs in sources.items():
+                srcs.save(os.path.join(filter_result_dirpath, f'0_{band}_pre_gaia.ecsv'))
 
         # Check for proper motion
         sources = filters.filter(sources, 'proper_motion_filter')
@@ -459,14 +531,15 @@ def filter_tables():
         add_filt(f'Parallax', sources, d, init_counts=init_counts)
 
         # Save the image
-        d.save(f'Figures/0_filtering_flowchart.pdf')
+        d.save(os.path.join(filter_result_dirpath, '0_flowchart.pdf'))
         for band, srcs in sources.items():
-            srcs.save(f'/Users/adamboesky/Research/long_transients/Data/filter_testing/0_{band}.ecsv')
+            srcs.save(os.path.join(filter_result_dirpath, f'0_{band}.ecsv'))
 
 
     #################################################################
     ########## Filtering for sources detected in just ZTF! ##########
     #################################################################
+    filters = Filters(filter_stat_fname=os.path.join(filter_result_dirpath, '1_filter_stats.csv'))
     print(f'Building flowchart for {CATALOG_KEY[1]} graph...')
     in_ztf_tabs = {band: tab.copy()[tab['Catalog_Flag'] == 1] for band, tab in tables.items()}
     in_pstarr_tabs = {band: tab.copy()[tab['Catalog_Flag'] == 2] for band, tab in tables.items()}
@@ -510,7 +583,7 @@ def filter_tables():
         add_filt(f'Delta Mag > {dmag_sigma} sigma', in_both_tabs, d, init_counts=init_counts, previous_element=in_both_element)
 
         # Converting to sources
-        sources_in_both = {
+        sources_in_both: Dict[str, Sources] = {
             band: Sources(ras=tab['ra'], decs=tab['dec'], field_catalogs=in_both_tabs, verbose=0) for band, tab in in_both_tabs.items()
         }
 
@@ -518,9 +591,10 @@ def filter_tables():
         sources_in_both = filters.filter(sources_in_both, 'at_least_n_bands', n=2)
         add_filt(f'Big dmag in\n>=2 bands', sources_in_both, d, init_counts=init_counts)
 
-        # TESTING!!!
-        for band, srcs in sources_in_both.items():
-            srcs.save(f'/Users/adamboesky/Research/long_transients/Data/filter_testing/1_in_both_{band}_pre_gaia.ecsv')
+        # Store pre-gaia filteration if requested
+        if store_pre_gaia:
+            for band, srcs in sources_in_both.items():
+                srcs.save(os.path.join(filter_result_dirpath, f'1_in_both_{band}_pre_gaia.ecsv'))
 
         # Check for proper motion
         sources_in_both = filters.filter(sources_in_both, 'proper_motion_filter')
@@ -537,17 +611,20 @@ def filter_tables():
         add_filt(f'Delta Mag > {dmag_sigma} sigma', in_ztf_tabs, d, init_counts=init_counts, previous_element=just_ztf_element)
 
         # Converting to sources
-        sources_in_ztf = {
+        sources_in_ztf: Dict[str, Sources] = {
             band: Sources(ras=tab['ra'], decs=tab['dec'], field_catalogs=in_ztf_tabs, verbose=0) for band, tab in in_ztf_tabs.items()
         }
+        breakpoint()
 
         # Check for big dmag in >1 bands
         sources_in_ztf = filters.filter(sources_in_ztf, 'at_least_n_bands', n=2)
         add_filt(f'Big dmag in\n>=2 bands', sources_in_ztf, d, init_counts=init_counts)
+        breakpoint()
 
-        # TESTING!!!
-        for band, srcs in sources_in_ztf.items():
-            srcs.save(f'/Users/adamboesky/Research/long_transients/Data/filter_testing/1_in_ztf_{band}_pre_gaia.ecsv')
+        # Store pre-gaia filteration if requested
+        if store_pre_gaia:
+            for band, srcs in sources_in_ztf.items():
+                srcs.save(os.path.join(filter_result_dirpath, f'1_{band}_pre_gaia.ecsv'))
 
         # Check for proper motion
         sources_in_ztf = filters.filter(sources_in_ztf, 'proper_motion_filter')
@@ -558,14 +635,15 @@ def filter_tables():
         add_filt(f'Parallax', sources_in_ztf, d, init_counts=init_counts)
 
         # Save the image
-        d.save(f'Figures/1_filtering_flowchart.pdf')
+        d.save(os.path.join(filter_result_dirpath, '1_flowchart.pdf'))
         for band, srcs in sources_in_ztf.items():
-            srcs.save(f'/Users/adamboesky/Research/long_transients/Data/filter_testing/1_{band}.ecsv')
+            srcs.save(os.path.join(filter_result_dirpath, f'1_{band}.ecsv'))
 
 
     #######################################################################
     ########## Filtering for sources detected in just PanSTARRS! ##########
     #######################################################################
+    filters = Filters(filter_stat_fname=os.path.join(filter_result_dirpath, '2_filter_stats.csv'))
     print(f'Building flowchart for {CATALOG_KEY[2]} graph...')
     in_ztf_tabs = {band: tab.copy()[tab['Catalog_Flag'] == 1] for band, tab in tables.items()}
     in_pstarr_tabs = {band: tab.copy()[tab['Catalog_Flag'] == 2] for band, tab in tables.items()}
@@ -609,7 +687,7 @@ def filter_tables():
         add_filt(f'Delta Mag > {dmag_sigma} sigma', in_both_tabs, d, init_counts=init_counts, previous_element=in_both_element)
 
         # Converting to sources
-        sources_in_both = {
+        sources_in_both: Dict[str, Sources] = {
             band: Sources(ras=tab['ra'], decs=tab['dec'], field_catalogs=in_both_tabs, verbose=0) for band, tab in in_both_tabs.items()
         }
 
@@ -617,9 +695,10 @@ def filter_tables():
         sources_in_both = filters.filter(sources_in_both, 'at_least_n_bands', n=2)
         add_filt(f'Big dmag in\n>=2 bands', sources_in_both, d, init_counts=init_counts)
 
-        # TESTING!!!
-        for band, srcs in sources_in_both.items():
-            srcs.save(f'/Users/adamboesky/Research/long_transients/Data/filter_testing/2_in_both_{band}_pre_gaia.ecsv')
+        # Store pre-gaia filteration if requested
+        if store_pre_gaia:
+            for band, srcs in sources_in_both.items():
+                srcs.save(os.path.join(filter_result_dirpath, f'2_in_both_{band}_pre_gaia.ecsv'))
 
         # Check for proper motion
         sources_in_both = filters.filter(sources_in_both, 'proper_motion_filter')
@@ -636,7 +715,7 @@ def filter_tables():
         add_filt(f'Delta Mag > {dmag_sigma} sigma', in_pstarr_tabs, d, init_counts=init_counts, previous_element=just_pstarr_element)
 
         # Converting to sources
-        sources_in_pstarr = {
+        sources_in_pstarr: Dict[str, Sources] = {
             band: Sources(ras=tab['ra'], decs=tab['dec'], field_catalogs=in_pstarr_tabs, verbose=0) for band, tab in in_pstarr_tabs.items()
         }
 
@@ -644,9 +723,10 @@ def filter_tables():
         sources_in_pstarr = filters.filter(sources_in_pstarr, 'at_least_n_bands', n=2)
         add_filt(f'Big dmag in\n>=2 bands', sources_in_pstarr, d, init_counts=init_counts)
 
-        # TESTING!!!
-        for band, srcs in sources_in_pstarr.items():
-            srcs.save(f'/Users/adamboesky/Research/long_transients/Data/filter_testing/2_in_ztf_{band}_pre_gaia.ecsv')
+        # Store pre-gaia filteration if requested
+        if store_pre_gaia:
+            for band, srcs in sources_in_pstarr.items():
+                srcs.save(os.path.join(filter_result_dirpath, f'1_{band}_pre_gaia.ecsv'))
 
         # Check for proper motion
         sources_in_pstarr = filters.filter(sources_in_pstarr, 'proper_motion_filter')
@@ -657,10 +737,21 @@ def filter_tables():
         add_filt(f'Parallax', sources_in_pstarr, d, init_counts=init_counts)
 
         # Save the image
-        d.save(f'Figures/2_filtering_flowchart.pdf')
+        d.save(os.path.join(filter_result_dirpath, '2_filtering_flowchart.pdf'))
         for band, srcs in sources_in_pstarr.items():
-            srcs.save(f'/Users/adamboesky/Research/long_transients/Data/filter_testing/2_{band}.ecsv')
+            srcs.save(os.path.join(filter_result_dirpath, f'2_{band}.ecsv'))
+
+
+def filter_fields():
+    """Filter fields!"""
+    for field in ['000806']:
+        print(f'Filtering field {field}...')
+        filter_field(
+            field,
+            overwrite=True,
+            store_pre_gaia=True,
+        )
 
 
 if __name__ == '__main__':
-    filter_tables()
+    filter_fields()
