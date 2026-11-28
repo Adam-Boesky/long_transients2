@@ -666,3 +666,24 @@ def test_a_sub_threshold_measurement_at_three_sigma_is_compared_even_when_fainte
     s = ff.assign_catalogs(pd.DataFrame(list(rows.values()), index=list(rows)), OFF)
     assert list(s.catalog) == [1, 1]
     assert s.loc['forced 4 sigma, fainter than the limit', 'g_ps1_use_forced'] and not s.loc['forced 2 sigma, fainter than the limit', 'g_ps1_use_forced']
+
+
+def test_a_forced_ztf_measurement_resorts_a_ps1_only_object():
+    rows = {'measured': object_row('---', 'DDD'), 'faint': object_row('---', 'DDD'), 'degenerate': object_row('---', 'DDD')}
+    s = ff.assign_catalogs(pd.DataFrame(list(rows.values()), index=list(rows)), OFF)
+    assert list(s.catalog) == [2, 2, 2]
+    targets = ff.forced_targets(s, np.ones(len(s), bool))
+    assert all(targets[b].all() for b in BANDS)
+    phot = pd.DataFrame([dict(index=i, band=b, flag=flag, mag=mag, mag_err=1.0857 / snr, snr=snr)
+                         for i, mag, snr, flag in (('measured', 20.0, 20.0, 0), ('faint', 21.5, 2.0, 0), ('degenerate', 20.0, 20.0, ff_psf_degenerate()))
+                         for b in BANDS]).set_index('index')
+    s2 = ff.assign_catalogs(ff.apply_forced(s, phot), OFF)
+    assert list(s2.catalog) == [0, 2, 2]                                      # D/D -> in_both; L beside D stays in_pstarr; a degenerate blend keeps the limit
+    assert list(s2.r_ztf_status) == ['D', 'L', 'U'] and list(s2.r_ztf_forced) == [True, True, False]
+    assert s2.loc['faint', 'r_ztf_rec75_limit'] < 21.5 and not s2.loc['faint', 'r_ztf_use_meas']   # under S/N 3 and fainter than the limit: the limit stands
+    assert ff.forced_targets(s2, np.ones(len(s2), bool))['r'].tolist() == [False, False, True]
+
+
+def ff_psf_degenerate():
+    from Extracting.psf import FLAG_DEGENERATE
+    return FLAG_DEGENERATE

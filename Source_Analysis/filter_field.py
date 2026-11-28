@@ -161,13 +161,14 @@ class Cuts:
     diffuse_nsigma: float = 3.0               # ... by this many sigma in >= 2 measured bands (the one band if only one has a Kron)
     snr_keep: Optional[float] = None          # optional last step: a candidate's band needs this S/N on every side it measures (off: the site filters on S/N)
     envelope_clip_mad: Optional[float] = 5.0  # envelope sample clipped at this many MAD-sigma of its rolling median (the envelope's own windows)
+    ztf_forced: bool = True                   # `filter_field`: forced ZTF PSF photometry of the in_pstarr candidates, then re-sorted and re-judged (`rejudge_forced`)
 
     def replace(self, **changes) -> 'Cuts':
         return replace(self, **changes)
 
 
 NO_CUTS = Cuts(bright_star_mask=False, ztf_chi_max=None, ps1_chisq_max=None, ps1_require_primary=False, sharp_max=None, sharp_point_only=False, in_ztf_sharp_max=None, in_ztf_chi_max=None, ps1_sky_max=None, ps1_min_nframes=None, isolation_arcsec=None,
-               neighbour_kron=False, diffuse_excess=None, snr_keep=None, envelope_clip_mad=None)
+               neighbour_kron=False, diffuse_excess=None, snr_keep=None, envelope_clip_mad=None, ztf_forced=False)
 
 
 # ----------------------------------------------------------------------------------------------- loading
@@ -1543,11 +1544,113 @@ def filter_prepared(base: pd.DataFrame, cuts: Cuts = Cuts(), verbose: bool = Tru
     return src, envelopes, candidates, waterfalls
 
 
-def filter_field(field_id: int, data_dir: Optional[str] = None, cuts: Cuts = Cuts(), save: bool = True, verbose: bool = True):
+# ----------------------------------------------------------------------------------------------- forced ZTF photometry
+
+PSF_STAR_SNR = (50.0, 500.0)      # well measured, far from SATURATE
+PSF_STAR_CHI, PSF_STAR_SHARP = 1.2, 0.1
+PSF_STAR_ISOLATION = 8.0          # arcsec; in_both has no isolation cut of its own
+PSF_STAR_NAN_DIST = 13.0          # px from a masked pixel: a clean 25 px stamp
+
+
+def psf_stars(src: pd.DataFrame, wf_in_both: 'Waterfall') -> Dict[str, np.ndarray]:
+    """Per band, the PSF stars `Extracting.psf.forced_ztf` builds each image's ePSF from: in_both point sources whose
+    band is still two-sided after the confident checks (so ZTF flags 0, chi <= ztf_chi_max, clear of masked pixels and
+    bright-star masks, clean PS1 band flags and stack; taken before the Gaia steps, which remove stars), and in that
+    band well measured, inside the tight point-source locus, isolated, and clear of masked pixels by a stamp."""
+    reach = wf_in_both.mask(wf_in_both.groups.index('population') - 1)            # the last confident step
+    point = src.point_source.values & (src.catalog.values == 0)
+    lo, hi = PSF_STAR_SNR
+    return {b: reach[b] & point & (src[f'{b}_ztf_snr'].values >= lo) & (src[f'{b}_ztf_snr'].values <= hi)
+               & (src[f'{b}_ztf_chi'].values <= PSF_STAR_CHI) & (np.abs(src[f'{b}_ztf_sharp'].values) <= PSF_STAR_SHARP)
+               & (src.nearest_other_arcsec.values > PSF_STAR_ISOLATION) & (src[f'{b}_ztf_nan_dist'].values > PSF_STAR_NAN_DIST)
+            for b in BANDS}
+
+
+def forced_targets(src: pd.DataFrame, rows: np.ndarray) -> Dict[str, np.ndarray]:
+    """Per band, the `rows` (boolean) where forced ZTF photometry can replace the limit: a point source compared PS1
+    against the ZTF limit with nothing in ZTF's catalog (an extended object is judged in Kron, which a PSF fit is not)."""
+    return {b: rows & src.point_source.values & (src[f'{b}_cat'].values == 2) & ~ztf_detected(src, b) for b in BANDS}
+
+
+def apply_forced(src: pd.DataFrame, phot: pd.DataFrame) -> pd.DataFrame:
+    """Fill the ZTF side of each (row, band) `Extracting.psf.forced_ztf` measured with its forced flux, as a ZTF
+    measurement the rest of the pipeline reads like any other (`ztf_detected`: a finite `{b}_ztf_psf`; D at S/N >=
+    SNR_MIN, else L): `{b}_ztf_psf`, `_psf_err`, `_snr`, flags 0, chi and sharp NaN (no DAOPhot fit), `{b}_ztf_forced`
+    True. A flagged fit (no ePSF, a degenerate blend) or a flux <= 0 leaves the band as it was: the limit stands."""
+    src = src.copy()
+    for b in BANDS:
+        src[f'{b}_ztf_forced'] = False
+        p = phot[(phot.band == b) & (phot.flag == 0) & np.isfinite(phot.mag)]
+        i = src.index.get_indexer(p.index)
+        for col, v in ((f'{b}_ztf_psf', p.mag.values), (f'{b}_ztf_psf_err', p.mag_err.values), (f'{b}_ztf_snr', p.snr.values),
+                       (f'{b}_ztf_flags', 0), (f'{b}_ztf_chi', np.nan), (f'{b}_ztf_sharp', np.nan), (f'{b}_ztf_forced', True)):
+            src.iloc[i, src.columns.get_loc(col)] = v
+    return src
+
+
+FORCED_COLS = ['ztf_forced_flux', 'ztf_forced_flux_err', 'ztf_forced_snr', 'ztf_forced_flag', 'ztf_forced_nearest_arcsec', 'ztf_forced_corr']
+
+
+def rejudge_forced(field_id: int, src: pd.DataFrame, candidates: Dict[str, pd.DataFrame], waterfalls: Dict[str, 'Waterfall'],
+                   envelopes, cuts: Cuts = Cuts(), data_dir: Optional[str] = None, n_jobs: Optional[int] = None):
+    """Forced ZTF photometry of the in_pstarr candidates (`Extracting.psf.forced_ztf`, at the PS1 position jointly with
+    every ZTF detection within 20"), then each re-sorted (`assign_catalogs`) and re-judged (`cut_bands`, `judge_bands`)
+    with the field's envelopes as they are; the forced bands never enter an envelope. ZTF's catalog misses a companion
+    a few arcsec from a brighter object (DAOPhot folds it into the neighbour), so PS1's detection was being compared
+    with a ZTF limit that did not apply. Returns (src, candidates, phot): `src` with `{b}_ztf_forced*` columns and,
+    for the re-judged rows, their new `catalog`, statuses and `outcome` (prefixed 'forced ZTF: '); the candidate
+    tables with the in_pstarr rows replaced by whatever survives, in the catalog it now sorts into."""
+    from Extracting.psf import forced_ztf
+    rows = np.zeros(len(src), bool); rows[src.index.get_indexer(candidates['in_pstarr'].index)] = True
+    targets = forced_targets(src, rows)
+    phot = forced_ztf(field_id, src, targets, psf_stars(src, waterfalls['in_both']), data_dir, n_jobs)
+    cols = {}
+    for b in BANDS:
+        p = phot[phot.band == b].reindex(src.index)
+        for c in ('flux', 'flux_err', 'snr', 'flag', 'nearest_arcsec', 'corr'):
+            cols[f'{b}_ztf_forced_{c}'] = p[c].values
+    src = _attach(src, cols)
+    sub = apply_forced(src[rows], phot)
+    sub = annotate_sigma(assign_catalogs(sub, cuts), envelopes)
+    wfs = {'all': quality_waterfall(sub, cuts)}
+    new = {}
+    for c in CATALOG:
+        wf, reach = cut_bands(sub, c, cuts)
+        new[wf.catalog] = judge_bands(sub, wf, reach, cuts); wfs[wf.catalog] = wf
+    sub = annotate_outcomes(sub, wfs, new)
+    sub['outcome'] = pd.Categorical('forced ZTF: ' + sub.outcome.astype(str))
+    keep = [c for c in sub.columns if c in src.columns]
+    src = src.copy()
+    for c in keep:                                                         # categoricals: widen before writing the new labels in
+        if isinstance(src[c].dtype, pd.CategoricalDtype):
+            src[c] = src[c].astype(object)
+        src.loc[sub.index, c] = sub[c].values
+    for b in BANDS:
+        src[f'{b}_ztf_forced'] = False
+        src.loc[sub.index, f'{b}_ztf_forced'] = sub[f'{b}_ztf_forced'].values
+    for c in [f'{b}_dropped_by' for b in BANDS] + ['outcome']:
+        src[c] = pd.Categorical(src[c])
+    out = {name: cand for name, cand in candidates.items()}
+    out['in_pstarr'] = candidates['in_pstarr'].iloc[:0]
+    for name, cand in new.items():
+        cand = src.loc[cand.index].assign(catalog=name, n_big_dmag_bands=cand.n_big_dmag_bands.values)
+        out[name] = pd.concat([out[name], cand]) if len(cand) else out[name]
+    for name in out:                                                       # every candidate table carries the forced columns
+        out[name] = src.loc[out[name].index].assign(catalog=name, n_big_dmag_bands=out[name].n_big_dmag_bands.values)
+    return src, out, phot
+
+
+def filter_field(field_id: int, data_dir: Optional[str] = None, cuts: Cuts = Cuts(), save: bool = True, verbose: bool = True,
+                 n_jobs: Optional[int] = None):
     """Everything above for one field. Returns (src, envelopes, candidates, waterfalls), the last two keyed by catalog
     name; with `save`, writes them under `<data>/fields/<field>/filter/`."""
     data_dir = data_dir or get_data_path()
     src, envelopes, candidates, waterfalls = filter_prepared(prepare_field(field_id, data_dir), cuts, verbose=verbose)
+    if cuts.ztf_forced and len(candidates['in_pstarr']):
+        if verbose: print(f"Forced ZTF photometry of {len(candidates['in_pstarr'])} in_pstarr candidates")
+        n_before = {k: len(v) for k, v in candidates.items()}
+        src, candidates, phot = rejudge_forced(field_id, src, candidates, waterfalls, envelopes, cuts, data_dir, n_jobs)
+        if verbose: print(f'  candidates {n_before} -> {dict((k, len(v)) for k, v in candidates.items())}')
     if save:
         out = os.path.join(field_dir(field_id, data_dir), 'filter')
         os.makedirs(out, exist_ok=True)
@@ -1621,12 +1724,13 @@ if __name__ == '__main__':
     r = sub.add_parser('run', help='filter one field; writes objects, candidates, stats and envelopes under <data>/fields/<field>/filter/')
     r.add_argument('field', type=int); r.add_argument('--data-dir', default=None)
     r.add_argument('--snr-keep', type=float, default=None, help='also apply the measured-sides S/N step at this value')
+    r.add_argument('--n-jobs', type=int, default=None, help='processes for the forced ZTF photometry (default: SLURM_CPUS_PER_TASK, else 1)')
     e = sub.add_parser('explain', help='the object nearest a position: statuses, magnitudes, the step that dropped each band, outcome')
     e.add_argument('field', type=int); e.add_argument('ra', type=float); e.add_argument('dec', type=float)
     e.add_argument('--data-dir', default=None); e.add_argument('--max-arcsec', type=float, default=2.0)
     a = ap.parse_args()
     if a.cmd == 'run':
-        _src, _env, _cands, _wfs = filter_field(a.field, a.data_dir, Cuts(snr_keep=a.snr_keep), save=True, verbose=True)
+        _src, _env, _cands, _wfs = filter_field(a.field, a.data_dir, Cuts(snr_keep=a.snr_keep), save=True, verbose=True, n_jobs=a.n_jobs)
         print('candidates:', {k: len(v) for k, v in _cands.items()}, flush=True)
     else:
         explain(a.field, a.ra, a.dec, a.data_dir, a.max_arcsec)

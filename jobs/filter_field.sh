@@ -5,7 +5,7 @@
 #
 #SBATCH -J filter_field
 #SBATCH -p shared
-#SBATCH -c 1
+#SBATCH -c 4                       # the forced ZTF photometry runs one reference image per core (SLURM_CPUS_PER_TASK)
 #SBATCH --mem=48G
 #SBATCH -t 0-01:00
 #SBATCH -o /n/holystore01/LABS/berger_lab/Users/aboesky/long_transients2/logs/%x_%A_%a.out
