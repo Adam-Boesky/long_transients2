@@ -261,6 +261,9 @@ export function CutoutGrid({ images, loading, catalog, pixelArcsec,
                         psf={mag(catalog, row.prefix, band, 'PSF')}
                         kron={mag(catalog, row.prefix, band, 'Kron')}
                         limit={limitFor(catalog, row.prefix, band)}
+                        recovery={recoveryFor(catalog, row.prefix, band)}
+                        recoveryPct={recoveryPct(catalog)}
+                        forced={catalog?.[`${row.prefix}_${band}_forced`] === true}
                         onEnlarge={setEnlarged} onSettled={settle} />
             ))}
           </Fragment>
@@ -275,11 +278,12 @@ export function CutoutGrid({ images, loading, catalog, pixelArcsec,
 }
 
 /** One stamp, its band label underneath, and its magnitudes to the right. */
-function BandCell({ url, band, loading, psf, kron, limit, arcsecPerPixel,
-                    drawn, survey, onEnlarge, onSettled }:
+function BandCell({ url, band, loading, psf, kron, limit, recovery, recoveryPct, forced,
+                    arcsecPerPixel, drawn, survey, onEnlarge, onSettled }:
                   { url: string | null; band: string
                     loading?: boolean; psf: Mag; kron: Mag
-                    limit: number | null
+                    limit: number | null; recovery: number | null
+                    recoveryPct: number | null; forced: boolean
                     arcsecPerPixel: number | null; drawn: DrawnRegion[]
                     survey: string
                     onEnlarge: (m: Magnified) => void
@@ -324,11 +328,25 @@ function BandCell({ url, band, loading, psf, kron, limit, arcsecPerPixel,
                     alignSelf: 'stretch',
                     display: 'flex', flexDirection: 'column' }}>
         <MagBlock label="PSF" m={psf} />
+        {/* Forced: measured at a position the survey's own detection did not find (PS1's forced photometry,
+            or our joint PSF fit for ZTF), not a detection. */}
+        {forced && psf && (
+          <div style={{ color: 'var(--danger, #d33)', fontWeight: 600, paddingLeft: 2 }}
+               title="Forced photometry: this survey's catalog has no detection here in this band">
+            forced
+          </div>
+        )}
         <MagBlock label="Kron" m={kron} style={{ marginTop: 5 }} />
-        {/* Dimmer than the two measurements above: this is the depth the
-            stamp reaches, not something measured at this position. */}
+        {/* Dimmer than the two measurements above: these are depths, not
+            something measured at this position. The recovery limit is the one
+            the filter compares against. */}
         <div style={{ marginTop: 'auto', paddingTop: 6, opacity: 0.6,
-                      fontVariantNumeric: 'tabular-nums' }}>
+                      fontVariantNumeric: 'tabular-nums' }}
+             title="The magnitude at which this survey recovers this fraction of point sources here: the limit the filter compares against">
+          <span style={{ opacity: 0.6 }}>{recoveryPct === null ? 'rec' : `${recoveryPct}% rec`} </span>
+          {recovery === null ? '—' : `> ${recovery.toFixed(2)}`}
+        </div>
+        <div style={{ opacity: 0.6, fontVariantNumeric: 'tabular-nums' }}>
           <span style={{ opacity: 0.6 }}>5&sigma; </span>
           {limit === null ? '—' : `> ${limit.toFixed(2)}`}
         </div>
@@ -461,12 +479,27 @@ function mag(catalog: Record<string, unknown> | null | undefined,
   return { value: v, err: typeof e === 'number' && Number.isFinite(e) ? e : null }
 }
 
-/** The 5-sigma limiting magnitude for one (survey, band), or null. */
+const finite = (v: unknown): number | null =>
+  typeof v === 'number' && Number.isFinite(v) ? v : null
+
+/** The 5-sigma limiting magnitude for one (survey, band), or null: ZTF's
+ *  from the reference image's catalog (else its header), PS1's nominal. */
 function limitFor(catalog: Record<string, unknown> | null | undefined,
                   prefix: string, band: string): number | null {
   if (prefix === 'PSTARR') return PS1_5SIGMA[band] ?? null
-  const v = catalog?.[`ZTF_${band}_mag_limit`]
-  return typeof v === 'number' && Number.isFinite(v) ? v : null
+  return finite(catalog?.[`ZTF_${band}_m5`]) ?? finite(catalog?.[`ZTF_${band}_maglim`])
+}
+
+/** The recovery limit the filter compares against for one (survey, band). */
+function recoveryFor(catalog: Record<string, unknown> | null | undefined,
+                     prefix: string, band: string): number | null {
+  return finite(catalog?.[`${prefix}_${band}_mag_limit`])
+}
+
+/** The completeness that limit is drawn at, in percent. */
+function recoveryPct(catalog: Record<string, unknown> | null | undefined): number | null {
+  const v = finite(catalog?.limit_completeness)
+  return v === null ? null : Math.round(100 * v)
 }
 
 function fmt(m: Mag): string {

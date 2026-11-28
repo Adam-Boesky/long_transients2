@@ -71,13 +71,16 @@ def get_cutouts(source_uuid: str,
     if row['ra'] is None or row['dec'] is None:
         return {'source_uuid': source_uuid, 'images': images, 'regions': QUERY_REGIONS}
 
-    qs = f'?stretch={quote(stretch)}&percent={percent}' + (f'&bin={bin}' if bin > 1 else '')
+    qs = f'?stretch={quote(stretch)}&percent={percent}'
     have = _origins(sci, source_uuid)
     for survey in SURVEYS:
         bands = sorted(b for s, b in have if s == survey)
+        # Binning is PanSTARRS-only, so only its URLs carry it: a ZTF stamp keeps its address (and the browser's
+        # cached copy) when the toggle changes.
+        q = qs + (f'&bin={bin}' if bin > 1 and survey == 'panstarrs' else '')
         if bands:
             images[survey] = {
-                b: f'/api/sources/{source_uuid}/cutout/{survey}/{b}.png{qs}'
+                b: f'/api/sources/{source_uuid}/cutout/{survey}/{b}.png{q}'
                 for b in bands}
 
     # The page draws the 10" scale bar itself, and the two surveys do not

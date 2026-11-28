@@ -10,8 +10,14 @@
  *   anything further out starts.
  * - Every URL is fetched at most once: one that settled is never asked for
  *   again, and one in flight is shared rather than re-requested.
- * - Moving on aborts what is no longer near, but never the source now on
- *   screen -- its `<img>` may be waiting on that same response.
+ * - Moving on aborts everything but the source now on screen (its `<img>`
+ *   may be waiting on that same response) until that source's stamps have
+ *   settled: an HTTP/1.1 page gets six connections to the API, and
+ *   neighbours' slow stamps holding them queued the new source's details
+ *   behind its own images. The API still finishes and caches an aborted
+ *   render, so the next round finds it warm.
+ * - At most MAX_IN_FLIGHT prefetches at once, so the page's own requests
+ *   always find a free connection.
  * - Only immutable responses (stamps, light curve) are warmed: anything else
  *   would be fetched again on arrival anyway.
  *
@@ -29,6 +35,7 @@ const MAX_SETTLED = 5000
 const FALLBACK_MS = 8000
 // How far to warm: sources ahead (Next) and behind (Prev) of the one shown.
 const AHEAD = 5
+const MAX_IN_FLIGHT = 3
 const BEHIND = 1
 
 /** Offsets to warm, nearest first, alternating ahead and behind: 1, -1, 2, 3... */
@@ -48,7 +55,8 @@ export function useLookahead(current: string | undefined, ready: boolean,
   useEffect(() => {
     // Stamps differ per stretch, so the owner of a URL carries it.
     const owner = (uuid: string) => `${uuid}|${stretch}|${percent}|${bin}`
-    const keep = new Set([...order, ...(current ? [current] : [])].map(owner))
+    // Until the source on screen has settled, only its own requests stay.
+    const keep = new Set([...(ready ? order : []), ...(current ? [current] : [])].map(owner))
     for (const [url, f] of flights.current) {
       if (!keep.has(f.owner)) {
         f.ac.abort()
@@ -56,10 +64,16 @@ export function useLookahead(current: string | undefined, ready: boolean,
       }
     }
 
-    const warm = (url: string, uuid: string): Promise<void> => {
-      if (settled.current.has(url)) return Promise.resolve()
+    let stale = false
+    const warm = async (url: string, uuid: string): Promise<void> => {
+      if (settled.current.has(url)) return
       const inFlight = flights.current.get(url)
       if (inFlight) return inFlight.done
+      while (flights.current.size >= MAX_IN_FLIGHT) {             // wait for a slot
+        await Promise.race([...flights.current.values()].map((f) => f.done))
+        if (stale) return
+      }
+      if (settled.current.has(url) || flights.current.has(url)) return warm(url, uuid)
       const ac = new AbortController()
       const done = prefetchUrl(url, ac.signal)
         // A failure settles it too: the page's own request is the retry.
@@ -77,7 +91,6 @@ export function useLookahead(current: string | undefined, ready: boolean,
       return done
     }
 
-    let stale = false
     const run = async () => {
       for (const uuid of order) {
         let urls = [lightCurveUrl(uuid)]

@@ -18,8 +18,8 @@ import re
 # Order matters: the first match wins, so `PanSTARR` is tried before the
 # looser prefixes.
 GROUP_RULES: list[tuple[str, str, re.Pattern]] = [
-    ('ztf',       'ZTF',            re.compile(r'^ZTF[_.]')),
-    ('panstarrs', 'Pan-STARRS',     re.compile(r'^(PSTARR|PanSTARR)[_.]')),
+    ('ztf',       'ZTF',            re.compile(r'^(ZTF[_.]|([gri]_)?ztf_)')),           # ZTF_gPSFMag, and the filter's own g_ztf_psf
+    ('panstarrs', 'Pan-STARRS',     re.compile(r'^((PSTARR|PanSTARR)[_.]|([gri]_)?ps1_)')),
     ('wise',      'WISE',           re.compile(r'^wise[_.]')),
     ('simbad',    'SIMBAD',         re.compile(r'^simbad[_.]')),
     ('gaia',      'Gaia',           re.compile(r'^gaia[_.]')),

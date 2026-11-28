@@ -93,6 +93,7 @@ export function ClassifyPage({ member, schema }:
   const [lc, setLc] = useState<LightCurve | null>(null)
   const [spectra, setSpectra] = useState<Spectra | null>(null)
   const [cutouts, setCutouts] = useState<Cutouts | null>(null)
+  const stampsFor = useRef<string | undefined>(undefined)          // the source the grid's stamps belong to
   // The light-curve point whose exposure is open, if any.
   const [epoch, setEpoch] = useState<(EpochClick & { objectid?: string | null }) | null>(null)
   const [ztf, setZtf] = useState<ZtforceResult | null>(null)
@@ -278,7 +279,9 @@ export function ClassifyPage({ member, schema }:
     // are the slowest thing on the page to appear and should not wait for
     // the light curve, and the browser can start fetching the JPEGs the
     // moment the addresses land.
-    setCutouts(null)
+    // Blank the grid only for a new source. A stretch or binning change keeps the stamps on screen until the new
+    // addresses land, and a stamp whose address did not change (ZTF under the PS1 binning toggle) never reloads.
+    if (stampsFor.current !== uuid) { setCutouts(null); stampsFor.current = uuid }
     getCutouts(uuid, { stretch, percent, bin }, ac.signal).then(setCutouts)
       .catch((e) => { if (!isAbort(e)) console.error(e) })
     return () => ac.abort()
