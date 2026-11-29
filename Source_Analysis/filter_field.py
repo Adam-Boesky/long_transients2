@@ -7,11 +7,11 @@ unmatched PS1 object), and every band of it is judged in the same order, each st
 `catalog_flowchart`):
 
   1. quality (`usable_sides`): each survey's side of the band passes its quality checks or is X, unusable for a
-     measurement or a limit. ZTF (`ztf_checks`): outside every Gaia G < 16 star's mask (the circle `bright_star_radius`
+     measurement or a limit. ZTF (`ztf_checks`): outside every Gaia G < BRIGHT_STAR_G_MAX (13.5) star's mask (the circle `bright_star_radius`
      and four diffraction-spike boxes `spike_half_length`, calibrated on ZTF's images), the image covers the
      position, DAOPhot flags = 0, DAOPhot chi <= `ztf_chi_max`, NAN_RADIUS_PX clear
      of masked pixels (at the detection, or at the PS1 position for a non-detection) and, for extended objects, a ZTF
-     Kron aperture at most KRON_MAX_MASKED masked and, where the PSF S/N is at least SNR_MIN, a Kron magnitude. PS1 (`ps1_checks`): not one of MAST's mis-registered polar
+     Kron magnitude where the PSF S/N is at least SNR_MIN (the KRON_MAX_MASKED aperture-masking check is commented out). PS1 (`ps1_checks`): not one of MAST's mis-registered polar
      skycells (`ps1_skycells`; with or without a PS1 object); without a PS1 object, the DR2 catalog covering the
      position (MAST's missing-data boxes, its Dec -30 cut) and some PS1 object measured in the band within
      1' (its stack reaches the position; `field_tables.ps1_neighbourhood`); with one, per band: at least `ps1_min_nframes` stack input
@@ -47,7 +47,7 @@ unmatched PS1 object), and every band of it is judged in the same order, each st
      profile: |sharp| within `in_ztf_sharp_max` and the median DAOPhot chi over its detections (`ztf_chi`) within
      `in_ztf_chi_max` (ZTF's point-source locus; a ZTF-only object outside it is a DAOPhot shred of a galaxy's light,
      which ALLSTAR subtracts only as a PSF at the galaxy's centre); for in_ztf and in_pstarr, optionally no other object of either survey within
-     `isolation_arcsec` (`nearest_other_arcsec`, from the builder) nor inside a brighter object's Kron aperture (`neighbour_kron`): a
+     `isolation_arcsec` (`nearest_other_arcsec`, from the builder): a
      one-sided object that close to another is most often a piece of the same light; for in_pstarr, PS1's own detection
      pass found the object in >= PS1_MIN_STACK_DETECTIONS stacks (nothing else vouches for it); for in_both and in_pstarr,
      neither BAD_STACK nor SUSPECT_STACK (for in_ztf the PS1 side is a limit and these only say the object is faint
@@ -120,18 +120,19 @@ KRON_MAX_MASKED = 0.10          # ZTF Kron aperture fraction masked (neighbours'
 NAN_RADIUS_PX = 5               # a ZTF measurement or limit this close to a masked ZTF pixel is untrustworthy
 GAIA_MATCH_ARCSEC = 5.0
 GAIA_NSIGMA = 5.0               # proper motion or parallax at this significance: a Galactic star
+QUAIA_PM_G0 = 18.25             # proper motion must also exceed 10^(0.4 (G - QUAIA_PM_G0)) mas/yr (Storey-Fisher et al. 2024, Quaia)
 GAIA_OBS_EPOCH = 2021.0
 BAD_STACK, SUSPECT_STACK = 128, 64                        # qualityFlag
 DEFECT, PEAK_ON_SPIKE, SATSTAR = 2048, 1 << 29, 128        # infoFlag
 ON_SPIKE, ON_STARCORE, ON_BURNTOOL, SATSTAR_PROFILE = 8, 16, 32, 4096   # infoFlag2
 PSF_QF_MIN = 0.85               # PS1 psfQfPerfect: PSF-weighted unmasked fraction (Magnier et al. 2020 'generous' threshold)
 PS1_MIN_STACK_DETECTIONS = 2    # where PS1's side is a measurement (in_both, in_pstarr): PS1 detected the object in at least this many stacks
-BRIGHT_STAR_G_MAX = 16.0        # Gaia stars brighter than this get a mask circle and spike boxes
+BRIGHT_STAR_G_MAX = 13.5        # Gaia stars brighter than this get a mask circle and spike boxes (ZTF saturates at ~12.5-13.2 mag per exposure, ZSDS section 11)
 SELF_ARCSEC = 1.0               # a mask star this close to an object is the object itself
 KRON_REACH_ARCSEC = 40.0        # Kron containment is searched out to this radius; real apertures reach ~30"
 SPIKE_PA = (0.0, 90.0, 30.0, 150.0)   # ZTF diffraction spikes: angles (deg, through E) of the four boxes from the detector columns (`ztf_column_pa`)
-SPIKE_WIDTH_ARCSEC = 12.0       # full width of a spike box
-SPIKE_GROWTH, SPIKE_ANCHOR_G = 1.15, 16.0   # spike half-length = R * SPIKE_GROWTH ** (SPIKE_ANCHOR_G - G): R at G = 16, ~4 R at G = 6
+SPIKE_WIDTH_ARCSEC = 4.0        # full width of a spike box (12" before 2026-11-28: ZTF spikes are ~2-3" wide)
+SPIKE_GROWTH, SPIKE_ANCHOR_G = 1.25, 16.0   # spike half-length = R * SPIKE_GROWTH ** (SPIKE_ANCHOR_G - G): R at G = 16, ~9 R at G = 6 (3.9" and 1,050")
 ENVELOPE_MAG_GRID = np.arange(16, 24, 0.25)   # the envelope rows (mean magnitude); each row's window is +-ENVELOPE_HALF_WINDOW
 ENVELOPE_HALF_WINDOW = 0.5      # mag: a row's sample is every object within this of its magnitude (a top-hat window)
 LIMIT_COMPLETENESS = 0.75       # a survey's limit is the magnitude at which it recovers this fraction of point sources (75%: on field 860 PS1 sources there are still visible in binned stamps and ZTF sees 78% of them)
@@ -156,7 +157,6 @@ class Cuts:
     ps1_sky_max: Optional[float] = 1e-7       # a PS1 band with residual sky above this (Jy/arcsec^2) is untrustworthy
     ps1_min_nframes: Optional[int] = 4        # a PS1 band from a stack of fewer input frames is untrustworthy
     isolation_arcsec: Optional[float] = 3.0   # drop in_ztf / in_pstarr objects with any other object this close
-    neighbour_kron: bool = False              # ... or inside a brighter object's Kron aperture (either survey; off: over-strict for hosted sources)
     diffuse_excess: Optional[float] = 0.5     # drop one-sided objects whose detecting survey's light is diffuse: PSF - Kron exceeds this (mag) ...
     diffuse_nsigma: float = 3.0               # ... by this many sigma in >= 2 measured bands (the one band if only one has a Kron)
     snr_keep: Optional[float] = None          # optional last step: a candidate's band needs this S/N on every side it measures (off: the site filters on S/N)
@@ -168,7 +168,7 @@ class Cuts:
 
 
 NO_CUTS = Cuts(bright_star_mask=False, ztf_chi_max=None, ps1_chisq_max=None, ps1_require_primary=False, sharp_max=None, sharp_point_only=False, in_ztf_sharp_max=None, in_ztf_chi_max=None, ps1_sky_max=None, ps1_min_nframes=None, isolation_arcsec=None,
-               neighbour_kron=False, diffuse_excess=None, snr_keep=None, envelope_clip_mad=None, ztf_forced=False)
+               diffuse_excess=None, snr_keep=None, envelope_clip_mad=None, ztf_forced=False)
 
 
 # ----------------------------------------------------------------------------------------------- loading
@@ -353,14 +353,16 @@ def ztf_checks(src: pd.DataFrame, b: str, point: np.ndarray, cuts: Cuts = Cuts()
     judged by; a fainter one without a Kron is a sub-threshold source and its limit stands in."""
     det = ztf_detected(src, b)
     clear = src[f'{b}_ztf_nan_dist'].values > NAN_RADIUS_PX                           # the detection's image, or the limit's
-    kron_ok = src[f'{b}_ztf_kron_masked'].values <= KRON_MAX_MASKED
+    # kron_ok = src[f'{b}_ztf_kron_masked'].values <= KRON_MAX_MASKED      # Kron-masking check off (2026-11-28): see below
     mask = [('ZTF: outside bright-star masks', ~bright_star_masked(src))] if cuts.bright_star_mask else []
     return mask + [('ZTF image covers the position', det | src[f'{b}_ztf_covered'].values),
             ('ZTF: DAOPhot flags = 0', ~det | (src[f'{b}_ztf_flags'].values == 0)),
             *([(f'ZTF: DAOPhot chi <= {cuts.ztf_chi_max:g}', ~det | ~(src[f'{b}_ztf_chi'].values > cuts.ztf_chi_max))]
               if cuts.ztf_chi_max is not None else []),
             (f'ZTF: > {NAN_RADIUS_PX} px from a masked pixel', clear),
-            (f'extended: ZTF Kron aperture <= {100 * KRON_MAX_MASKED:.0f}% masked', ~det | point | kron_ok),
+            # Off (2026-11-28): it removed real galaxies whose aperture only overlapped a neighbour's segment edge
+            # (e.g. 199p872494_n3p399121, 24-32% "masked" with no bad pixel); under review for removal.
+            # (f'extended: ZTF Kron aperture <= {100 * KRON_MAX_MASKED:.0f}% masked', ~det | point | kron_ok),
             (f'extended: ZTF Kron measured for a detection at S/N >= {SNR_MIN:g}', ~det | band_photometry(src, b, 'ztf', point)[3] | ~(src[f'{b}_ztf_snr'].values >= SNR_MIN))]
 
 
@@ -733,8 +735,9 @@ def kde_envelopes(tabs: Dict[str, Table], mag_grid: np.ndarray = ENVELOPE_MAG_GR
     window is the sum of the sub-bins it covers. Rows are normalised later (Envelope_KDE builds the CDF per row).
     A row whose window holds fewer than `min_per_row` objects is unmeasured (NaN) and, with `monotone_from` set, takes
     the nearest measured row; fainter than `monotone_from` (None: off), rows are widened by `widen_faint_rows`. The grid starts at 16 mag: the
-    bright-star mask removes every Gaia G < 16 star, so brighter rows would sample galaxies, not the typical object;
-    brighter sources are judged against the 16 mag row (`Envelope_KDE.sigma` clamps to the grid)."""
+    bright-star mask removed every Gaia G < 16 star when it was set (it now stops at BRIGHT_STAR_G_MAX = 13.5), so
+    brighter rows would sample galaxies, not the typical object; brighter sources are judged against the 16 mag row
+    (`Envelope_KDE.sigma` clamps to the grid)."""
     step = mag_grid[1] - mag_grid[0]
     per_window = int(round(2 * half_bin_width / step))                    # sub-bins per window (4 for 0.5 / 0.25)
     edge0 = mag_grid[0] - half_bin_width
@@ -811,9 +814,15 @@ def _gaia_login():
     return Gaia
 
 
+GAIA_COLUMNS = ('source_id, ra, dec, ref_epoch, parallax, parallax_over_error, pm, pmra, pmdec, pmra_error, pmdec_error, '
+                'astrometric_params_solved, ruwe, phot_g_mean_mag')
+GAIA_PAD_DEG = 0.4              # the field table reaches this far past the images: a G = 4 star's mask (3 R) is ~0.35 deg
+
+
 def _gaia_tile(Gaia, ra0, ra1, dec0, dec1, cap: int, depth: int = 0) -> pd.DataFrame:
-    """One box; split into four if the result hits the row cap (so a truncated answer is never kept)."""
-    q = f'''SELECT TOP {cap} ra, dec, ref_epoch, parallax_over_error, pm, pmra, pmdec, pmra_error, pmdec_error, astrometric_params_solved
+    """One box of gaiadr3.gaia_source (GAIA_COLUMNS); split into four if the result hits the row cap (so a truncated
+    answer is never kept)."""
+    q = f'''SELECT TOP {cap} {GAIA_COLUMNS}
             FROM gaiadr3.gaia_source WHERE ra >= {ra0} AND ra < {ra1} AND dec >= {dec0} AND dec < {dec1}'''
     for attempt in range(3):
         try:
@@ -828,41 +837,41 @@ def _gaia_tile(Gaia, ra0, ra1, dec0, dec1, cap: int, depth: int = 0) -> pd.DataF
     return tab
 
 
-def gaia_table(src: pd.DataFrame, name: str, data_dir: Optional[str] = None, padding_deg: float = 0.05,
-               tile_deg: float = 1.0, cap: int = 500_000, field_id: Optional[int] = None) -> pd.DataFrame:
-    """Gaia DR3 astrometry over the field. Uses the original pipeline's per-field cache `gaia_cache/<field>.ecsv`
-    (`filter_fields.query_gaia_for_field`: same columns, the field's box padded by 0.1 deg) when it exists; otherwise
-    queries in tiles of `tile_deg` (a whole-field query is truncated or refused by the archive), each split further if
-    it reaches `cap` rows, cached as parquet keyed by the sky box."""
-    cache = os.path.join(data_dir or get_data_path(), 'gaia_cache')
-    os.makedirs(cache, exist_ok=True)
-    if field_id is not None:
-        ecsv, pq = os.path.join(cache, f'{int(field_id):06d}.ecsv'), os.path.join(cache, f'{int(field_id):06d}.parquet')
-        if os.path.exists(pq):
-            return pd.read_parquet(pq)
-        if os.path.exists(ecsv):
-            t = Table.read(ecsv, format='ascii.ecsv')
-            tab = pd.DataFrame({c: np.asarray(t[c].filled(np.nan) if hasattr(t[c], 'filled') and t[c].dtype.kind == 'f' else t[c]) for c in t.colnames})
-            tab.to_parquet(pq)                               # a parquet copy: the ECSV takes ~1 min to parse
-            return tab
-    ra0, ra1 = src.ra.min() - padding_deg, src.ra.max() + padding_deg
-    dec0, dec1 = src.dec.min() - padding_deg, src.dec.max() + padding_deg
-    path = os.path.join(cache, f'{name}_{ra0:.2f}_{ra1:.2f}_{dec0:.2f}_{dec1:.2f}_tiled.parquet')
-    if os.path.exists(path):
-        return pd.read_parquet(path)
+def fetch_gaia(ra0: float, ra1: float, dec0: float, dec1: float, tile_deg: float = 1.0, cap: int = 500_000) -> pd.DataFrame:
+    """Every Gaia DR3 source in a sky box (GAIA_COLUMNS), in tiles of `tile_deg` (a whole-field query is truncated or
+    refused by the archive); a box across RA = 0 (ra0 < 0) is fetched in two pieces."""
     Gaia = _gaia_login()
-    ra_edges = np.linspace(ra0, ra1, int(np.ceil((ra1 - ra0) / tile_deg)) + 1)
-    dec_edges = np.linspace(dec0, dec1, int(np.ceil((dec1 - dec0) / tile_deg)) + 1)
-    tiles = [_gaia_tile(Gaia, a0, a1, d0, d1, cap) for a0, a1 in zip(ra_edges[:-1], ra_edges[1:]) for d0, d1 in zip(dec_edges[:-1], dec_edges[1:])]
-    tab = pd.concat(tiles, ignore_index=True)
-    print(f'Gaia: {len(tab):,} sources in {len(tiles)} tiles')
-    tab.to_parquet(path)
-    return tab
+    pieces = [(ra0 % 360, 360.0), (0.0, ra1)] if ra0 < 0 else [(ra0, ra1)]
+    tiles = []
+    for a0, a1 in pieces:
+        ra_edges = np.linspace(a0, a1, int(np.ceil((a1 - a0) / tile_deg)) + 1)
+        dec_edges = np.linspace(dec0, dec1, int(np.ceil((dec1 - dec0) / tile_deg)) + 1)
+        tiles += [_gaia_tile(Gaia, b0, b1, d0, d1, cap) for b0, b1 in zip(ra_edges[:-1], ra_edges[1:]) for d0, d1 in zip(dec_edges[:-1], dec_edges[1:])]
+    return pd.concat(tiles, ignore_index=True)
+
+
+def gaia_path(field_id: int, data_dir: Optional[str] = None) -> str:
+    """The field's Gaia DR3 table: `gaia_cache/<field>_gaia_dr3.parquet`."""
+    return os.path.join(data_dir or get_data_path(), 'gaia_cache', f'{int(field_id):06d}_gaia_dr3.parquet')
+
+
+def gaia_field(field_id: int, data_dir: Optional[str] = None, box: Optional[Tuple[float, float, float, float]] = None) -> pd.DataFrame:
+    """The field's Gaia DR3 table (`gaia_path`), the one Gaia table the filter reads: the astrometry match
+    (`annotate_gaia`) and the bright-star mask (`bright_stars`) both come from it. Without a cache it is fetched over
+    `box` = (ra0, ra1, dec0, dec1) and cached (`tools/prefetch_gaia.py` fills it ahead for the footprint)."""
+    path = gaia_path(field_id, data_dir)
+    if not os.path.exists(path):
+        if box is None:
+            raise FileNotFoundError(f'no Gaia table for field {field_id}: {path} (run tools/prefetch_gaia.py)')
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tab = fetch_gaia(*box)
+        tab.to_parquet(path + '.part'); os.replace(path + '.part', path)
+    return pd.read_parquet(path)
 
 
 def annotate_gaia(src: pd.DataFrame, gaia: pd.DataFrame, max_arcsec: float = GAIA_MATCH_ARCSEC) -> pd.DataFrame:
     """Nearest Gaia DR3 source within `max_arcsec`, positions propagated to GAIA_OBS_EPOCH: `gaia_sep_arcsec`,
-    `gaia_pm`, `gaia_pmra`, `gaia_pmdec`, `gaia_pmra_err`, `gaia_pmdec_err` (mas/yr) and `gaia_parallax_over_error` (the
+    `gaia_g` (its G magnitude), `gaia_pm`, `gaia_pmra`, `gaia_pmdec`, `gaia_pmra_err`, `gaia_pmdec_err` (mas/yr) and `gaia_parallax_over_error` (the
     Gaia cache holds the ratio, not the parallax); NaN without a match or without that quantity. The significances
     the population cut uses are computed from these (`gaia_pm_significance`)."""
     coords = SkyCoord(gaia.ra.values * u.deg, gaia.dec.values * u.deg,
@@ -872,6 +881,7 @@ def annotate_gaia(src: pd.DataFrame, gaia: pd.DataFrame, max_arcsec: float = GAI
     ok = sep.arcsec <= max_arcsec
     take = lambda col: np.where(ok, gaia[col].values[idx], np.nan).astype(np.float32)
     return _attach(src, {'gaia_sep_arcsec': np.where(ok, sep.arcsec, np.nan).astype(np.float32),
+                         'gaia_g': take('phot_g_mean_mag') if 'phot_g_mean_mag' in gaia else np.full(len(src), np.nan, np.float32),
                          'gaia_pm': take('pm'), 'gaia_pmra': take('pmra'), 'gaia_pmdec': take('pmdec'),
                          'gaia_pmra_err': take('pmra_error'), 'gaia_pmdec_err': take('pmdec_error'),
                          'gaia_parallax_over_error': take('parallax_over_error')})
@@ -886,43 +896,44 @@ def gaia_pm_significance(src: pd.DataFrame) -> np.ndarray:
         return np.hypot(pmra, pmdec) / err
 
 
+def quaia_pm_limit(g: np.ndarray) -> np.ndarray:
+    """The proper motion (mas/yr) above which Quaia (Storey-Fisher et al. 2024, ApJ 964, 69) rejects a source as a star:
+    10^(0.4 (G - QUAIA_PM_G0)) as printed in their section III.1: 1 mas/yr at G = 18.25, 2.5 at 19.25, growing with
+    Gaia's astrometric errors for fainter sources. (Their text says the cut "corresponds to mu <~ 2.5 mas/yr" at
+    G = 18.25, which the printed formula reaches only at 19.25; the formula, the stricter reading, is used here.)"""
+    return 10 ** (0.4 * (np.asarray(g, float) - QUAIA_PM_G0))
+
+
 def gaia_population_ok(src: pd.DataFrame) -> Tuple[np.ndarray, np.ndarray]:
-    """(no proper motion at GAIA_NSIGMA, no parallax at GAIA_NSIGMA); True without a Gaia match."""
-    return ~(gaia_pm_significance(src) >= GAIA_NSIGMA), ~(src.gaia_parallax_over_error.values >= GAIA_NSIGMA)
+    """(no proper motion, no parallax); True without a Gaia match. A proper motion counts only if it is significant at
+    GAIA_NSIGMA AND larger than Quaia's G-dependent limit (`quaia_pm_limit`): a variable AGN on an extended host gets a
+    small spurious Gaia motion from its moving light centre (variability-induced motion), significant because Gaia's
+    errors are ~0.1-0.3 mas/yr at G 18-19 (e.g. AT2017dm, 1.3 mas/yr at 5.3 sigma), while real stars at these
+    magnitudes move by several mas/yr or more. Without a Gaia G the significance alone decides. A parallax counts at
+    GAIA_NSIGMA."""
+    pm = np.hypot(src.gaia_pmra.values.astype(float), src.gaia_pmdec.values.astype(float))
+    g = src['gaia_g'].values.astype(float) if 'gaia_g' in src else np.full(len(src), np.nan)
+    lim = quaia_pm_limit(g)
+    large = np.where(np.isfinite(lim), pm > lim, True)
+    return ~((gaia_pm_significance(src) >= GAIA_NSIGMA) & large), ~(src.gaia_parallax_over_error.values >= GAIA_NSIGMA)
 
 
 # ----------------------------------------------------------------------------------------------- bright stars
 
 def bright_star_radius(g: np.ndarray) -> np.ndarray:
-    """Mask radius in arcsec around a star of Gaia G magnitude `g`: the Legacy Surveys DR9 MEDIUM radius
-    (legacypipe `mask_radius_for_mag`), 59" at G = 10, 15" at G = 14, 8" at G = 16."""
-    return 1630.0 * 1.396 ** (-np.asarray(g, float))
+    """Mask radius in arcsec around a star of Gaia G magnitude `g`: 850" x 1.4^-G, 29" at G = 10, 7.6" at G = 14,
+    3.9" at G = 16 (about half the Legacy Surveys DR9 MEDIUM radius, legacypipe `mask_radius_for_mag`, which removed
+    clean sources next to unsaturated G ~ 15 stars on ZTF's coadds)."""
+    return 850.0 * 1.4 ** (-np.asarray(g, float))
 
 
-def fetch_bright_stars(ra0: float, ra1: float, dec0: float, dec1: float) -> pd.DataFrame:
-    """Gaia DR2 stars with G < BRIGHT_STAR_G_MAX in a sky box (`source_id`, `ra`, `dec`, `phot_g_mean_mag`) from the
-    Gaia archive; a box across RA = 0 (ra0 < 0 or ra1 > 360) is fetched in two pieces."""
-    Gaia = _gaia_login()
-    pieces = [(ra0 % 360, 360.0), (0.0, ra1 % 360)] if ra0 < 0 or ra1 > 360 else [(ra0, ra1)]
-    tabs = []
-    for a0, a1 in pieces:
-        q = f"""SELECT source_id, ra, dec, phot_g_mean_mag FROM gaiadr2.gaia_source
-                WHERE phot_g_mean_mag < {BRIGHT_STAR_G_MAX} AND ra >= {a0} AND ra <= {a1} AND dec >= {dec0} AND dec <= {dec1}"""
-        tabs.append(Gaia.launch_job_async(q).get_results().to_pandas())
-    return pd.concat(tabs, ignore_index=True)
-
-
-def bright_stars(field_id: int, data_dir: Optional[str] = None, box: Optional[Tuple[float, float, float, float]] = None) -> pd.DataFrame:
-    """Gaia stars with G < BRIGHT_STAR_G_MAX over the field (`ra`, `dec`, `phot_g_mean_mag`), from the per-field cache
-    `gaia_cache/<field>_bright_G16_dr2.parquet`; without one, fetched over `box` = (ra0, ra1, dec0, dec1) and cached."""
-    path = os.path.join(data_dir or get_data_path(), 'gaia_cache', f'{int(field_id):06d}_bright_G16_dr2.parquet')
-    if not os.path.exists(path):
-        if box is None:
-            raise FileNotFoundError(f'no bright-star cache for field {field_id}: {path}')
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        fetch_bright_stars(*box).to_parquet(path)
-    stars = pd.read_parquet(path, columns=['ra', 'dec', 'phot_g_mean_mag'])
-    return stars[stars.phot_g_mean_mag < BRIGHT_STAR_G_MAX].reset_index(drop=True)
+def bright_stars(field_id: int, data_dir: Optional[str] = None, box: Optional[Tuple[float, float, float, float]] = None,
+                 gaia: Optional[pd.DataFrame] = None) -> pd.DataFrame:
+    """Gaia stars with G < BRIGHT_STAR_G_MAX over the field (`ra`, `dec`, `phot_g_mean_mag`), from the field's Gaia
+    DR3 table (`gaia_field`, or `gaia` if given)."""
+    gaia = gaia_field(field_id, data_dir, box) if gaia is None else gaia
+    stars = gaia[gaia.phot_g_mean_mag < BRIGHT_STAR_G_MAX]
+    return stars[['ra', 'dec', 'phot_g_mean_mag']].reset_index(drop=True)
 
 
 def annotate_skycells(src: pd.DataFrame) -> pd.DataFrame:
@@ -1122,8 +1133,6 @@ def real_checks(src: pd.DataFrame, catalog: int, cuts: Cuts = Cuts()) -> List[Tu
     if isolation_arcsec is not None and catalog in (1, 2):                 # neighbour cuts before sharpness: what they
         checks.append((f'no other object within {isolation_arcsec:g}"',    # catch (fragments, pieces of other objects)
                        ~(src.nearest_other_arcsec.values <= isolation_arcsec)))   # is attributed to them in the waterfalls
-    if cuts.neighbour_kron and catalog in (1, 2):
-        checks.append(("outside every brighter object's Kron aperture", ~src.inside_brighter_kron.values))
     if sharp_max is not None:
         label = f'ZTF: S/N²-weighted |sharp| <= {sharp_max}' + (' (point sources)' if cuts.sharp_point_only else '')
         checks.append((label, ~sharpness_fails(src, src.point_source.values, cuts)))
@@ -1462,9 +1471,10 @@ def prepare_field(field_id: int, data_dir: Optional[str] = None) -> pd.DataFrame
     brighter object's Kron aperture. `nearest_other_arcsec` comes with the merged table."""
     data_dir = data_dir or get_data_path()
     base = load_merged(field_id, data_dir)
-    stars = bright_stars(field_id, data_dir, box=field_box(base))
+    gaia = gaia_field(field_id, data_dir, box=field_box(base, pad_deg=GAIA_PAD_DEG))
+    stars = bright_stars(field_id, data_dir, gaia=gaia)
     stars['column_pa'] = ztf_column_pa(field_id, stars.ra.values, stars.dec.values, data_dir)
-    base = annotate_gaia(base, gaia_table(base, f'field{int(field_id):06d}', data_dir, field_id=field_id))
+    base = annotate_gaia(base, gaia)
     return annotate_neighbours(annotate_bright_stars(annotate_skycells(base), stars))
 
 

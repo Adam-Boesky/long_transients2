@@ -40,7 +40,7 @@ catalogs); PS1 residual sky threshold (24 in_both, ordinary objects just over 1e
   point sources. The tighter (0.2, 2) pair dropped 92 % but also the two in_ztf AGN-DB matches that could be real
   nuclei (z = 0.75 QSO at 0.18/2.03, z = 0.76 at 0.12/2.4). The PS1 side has no sharpness; psfChiSq (99 % of in_both
   point sources 4.0, in_pstarr candidates 95 % 2.8) is too weak to tune. TODO: rerun 860 and the 24 fields; stamps of
-  the 6 removed AGN-DB matches from Cannon; Kron containment (`neighbour_kron`) on top would leave ~8 per field
+  the 6 removed AGN-DB matches from Cannon; Kron containment (`inside_brighter_kron`; the `neighbour_kron` switch was removed 2026-11-28) on top would leave ~8 per field
   instead of ~40.
 - Rebuild the follow-up site DB on the current candidate tables (the site serves the 2026-11-26 catalog).
 - 234p588979_71p430729 is now a candidate; 210p089826 and 183p543919 fail the sigma rule against the PS1 limit;

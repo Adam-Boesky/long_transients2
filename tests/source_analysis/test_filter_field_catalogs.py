@@ -426,17 +426,19 @@ def test_kron_containment_and_the_star_mask_use_exact_angles_far_from_the_fields
         src[f'{b}_ztf_psf'] = [16.0, 21.0, 20.0, 20.0, 20.0]; src[f'{b}_ps1_psf'] = np.nan
         src[f'{b}_ztf_kron_rap'] = [3.0, np.nan, np.nan, np.nan, np.nan]; src[f'{b}_ps1_kron_rad'] = np.nan
     assert list(ff.annotate_neighbours(src).inside_brighter_kron[:2]) == [False, True]
-    stars = pd.DataFrame({'ra': [150.0], 'dec': [dec0], 'phot_g_mean_mag': [18.0]})   # mask radius 4" at G = 18
-    obj = pd.DataFrame({'ra': [150.0 + east(6.0), 150.0 + east(3.0)], 'dec': [dec0, dec0]})
+    stars = pd.DataFrame({'ra': [150.0], 'dec': [dec0], 'phot_g_mean_mag': [14.0]})
+    R = float(ff.bright_star_radius(14.0))
+    obj = pd.DataFrame({'ra': [150.0 + east(1.5 * R), 150.0 + east(0.75 * R)], 'dec': [dec0, dec0]})
     d = ff.annotate_bright_stars(pd.concat([obj, src[['ra', 'dec']].iloc[2:]], ignore_index=True), stars).bright_star_d_over_R.values
-    assert d[0] == pytest.approx(6.0 / 4.0, abs=0.01) and d[1] == pytest.approx(3.0 / 4.0, abs=0.01)
+    assert d[0] == pytest.approx(1.5, abs=0.01) and d[1] == pytest.approx(0.75, abs=0.01)
 
 
 def test_an_object_is_not_masked_by_its_own_star_entry():
-    src = pd.DataFrame({'ra': [150.0, 150.0], 'dec': [30.0, 30.0 + 4.0 / 3600]})
-    stars = pd.DataFrame({'ra': [150.0], 'dec': [30.0], 'phot_g_mean_mag': [18.0]})      # the first object itself, as a PS1 point source
+    R = float(ff.bright_star_radius(14.0))
+    src = pd.DataFrame({'ra': [150.0, 150.0], 'dec': [30.0, 30.0 + R / 3600]})
+    stars = pd.DataFrame({'ra': [150.0], 'dec': [30.0], 'phot_g_mean_mag': [14.0]})      # the first object itself, as a PS1 point source
     d = ff.annotate_bright_stars(src, stars).bright_star_d_over_R.values
-    assert np.isinf(d[0]) and d[1] == pytest.approx(1.0, abs=0.01)                      # 4" away in units of the 18 mag radius (4")
+    assert np.isinf(d[0]) and d[1] == pytest.approx(1.0, abs=0.01)                      # one mask radius away
 
 
 def test_a_limit_only_supports_a_change_in_the_direction_it_constrains():
@@ -525,14 +527,14 @@ def test_spike_boxes_mask_along_the_four_position_angles_out_to_the_half_length_
     def at(d_arcsec, pa, across=0.0):                                               # a position d along PA with an offset across
         th = np.radians(pa); dx = d_arcsec * np.sin(th) + across * np.cos(th); dy = d_arcsec * np.cos(th) - across * np.sin(th)
         return 150.0 + dx / 3600 / cosd, dec0 + dy / 3600
-    pts = [at(0.8 * L, 0), at(0.8 * L, 90), at(0.8 * L, 30), at(0.8 * L, 150),              # along each spike, beyond the circle: masked
-           at(1.2 * L, 0), at(0.8 * L, 60), at(0.8 * L, 0, across=W)]                      # past the tip, between spikes, off to the side: not
+    pts = [at(0.7 * L, 0), at(0.7 * L, 90), at(0.7 * L, 30), at(0.7 * L, 150),              # along each spike, beyond the circle: masked
+           at(1.2 * L, 0), at(0.7 * L, 60), at(0.7 * L, 0, across=W)]                      # past the tip, between spikes, off to the side: not
     src = pd.DataFrame({'ra': [p[0] for p in pts], 'dec': [p[1] for p in pts]})
     stars = pd.DataFrame({'ra': [150.0], 'dec': [dec0], 'phot_g_mean_mag': [G]})
     out = ff.annotate_bright_stars(src, stars)
     assert list(out.in_star_spike) == [True, True, True, True, False, False, False]
     assert list(ff.bright_star_masked(out)) == [True, True, True, True, False, False, False]
-    assert out.bright_star_d_over_R.iloc[0] == pytest.approx(0.8 * L / R, rel=1e-3) and 0.8 * L / R > 1   # along the spike but outside the circle: the box did it
+    assert out.bright_star_d_over_R.iloc[0] == pytest.approx(0.7 * L / R, rel=1e-3) and 0.7 * L / R > 1   # along the spike but outside the circle: the box did it
     turned = ff.annotate_bright_stars(src, stars.assign(column_pa=60.0))           # detector turned 60 deg: boxes along 60, 150, 90, 30 (210)
     assert list(turned.in_star_spike) == [False, True, True, True, False, True, False]
 
@@ -687,3 +689,16 @@ def test_a_forced_ztf_measurement_resorts_a_ps1_only_object():
 def ff_psf_degenerate():
     from Extracting.psf import FLAG_DEGENERATE
     return FLAG_DEGENERATE
+
+
+def test_a_proper_motion_must_be_significant_and_above_the_quaia_limit():
+    # AT2017dm-like AGN (1.29 mas/yr at 5.3 sigma, G 18.9), a star (12 mas/yr at 40 sigma), a faint star under Quaia's
+    # limit at G 20.5 (5 mas/yr < 7.9), a fast but insignificant motion, and a significant motion with no Gaia G
+    src = pd.DataFrame({'gaia_pmra': [1.015, 12.0, 5.0, 8.0, 3.0], 'gaia_pmdec': [-0.802, 0.0, 0.0, 0.0, 0.0],
+                        'gaia_pmra_err': [0.271, 0.3, 0.5, 4.0, 0.3], 'gaia_pmdec_err': [0.188, 0.3, 0.5, 4.0, 0.3],
+                        'gaia_g': [18.9, 17.0, 20.5, 18.0, np.nan], 'gaia_parallax_over_error': [0.5, 0.0, 0.0, 0.0, 6.0]})
+    assert ff.gaia_pm_significance(src)[0] == pytest.approx(5.3, abs=0.1)
+    assert float(ff.quaia_pm_limit(18.25)) == pytest.approx(1.0) and float(ff.quaia_pm_limit(20.25)) == pytest.approx(10 ** 0.8)
+    pm_ok, plx_ok = ff.gaia_population_ok(src)
+    assert list(pm_ok) == [True, False, True, True, False]       # without G, significance alone decides
+    assert list(plx_ok) == [True, True, True, True, False]

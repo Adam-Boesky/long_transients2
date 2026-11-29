@@ -1,11 +1,12 @@
-"""Cache the Gaia DR2 G < 16 stars of every field for the bright-star mask: `gaia_cache/<field>_bright_G16_dr2.parquet`.
+"""Cache every field's Gaia DR3 table, the one Gaia table the filter reads (astrometry match and bright-star mask):
+`gaia_cache/<field>_gaia_dr3.parquet` (`filter_field.gaia_path`).
 
 The box is the union of the field's reference-image footprints (the r-band headers, any band where r is missing),
-padded for the brightest stars' spikes, and the query is the one the filter uses when a field has no cache
-(`filter_field.fetch_bright_stars`). Fields with a cache are skipped, so a rerun resumes.
+padded by GAIA_PAD_DEG for the brightest stars' masks, and the query is the one the filter uses when a field has no
+table (`filter_field.fetch_gaia`). Fields with a table are skipped, so a rerun resumes.
 
-    python tools/prefetch_bright_stars.py                 # the whole footprint, in manifest order
-    python tools/prefetch_bright_stars.py --fields 345 370
+    python tools/prefetch_gaia.py                 # the whole footprint, in manifest order
+    python tools/prefetch_gaia.py --fields 345 370
 """
 import argparse
 import glob
@@ -22,10 +23,9 @@ from astropy.wcs import WCS
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from Extracting.utils import get_data_path  # noqa: E402
 from Extracting.ztf_products import product_dir  # noqa: E402
-from Source_Analysis.filter_field import BRIGHT_STAR_G_MAX, fetch_bright_stars, field_box  # noqa: E402
+from Source_Analysis.filter_field import BRIGHT_STAR_G_MAX, GAIA_PAD_DEG, fetch_gaia, field_box, gaia_path  # noqa: E402
 
 MANIFEST = Path(__file__).resolve().parents[1] / 'Extracting' / 'footprint' / 'irsa_deep_quadrants.csv'
-PAD_DEG = 0.4                  # 3 R of a G = 4 star is ~0.35 deg; the mask reaches that far outside the images
 
 
 def footprint_corners(field: int, ztf_dir: str) -> pd.DataFrame:
@@ -55,14 +55,15 @@ def main():
     cache = os.path.join(data_dir, 'gaia_cache'); os.makedirs(cache, exist_ok=True)
     fields = a.fields or sorted(pd.read_csv(MANIFEST)['field'].unique())
     for field in fields:
-        out = os.path.join(cache, f'{field:06d}_bright_G16_dr2.parquet')
+        out = gaia_path(field, data_dir)
         if os.path.exists(out):
             continue
-        box = field_box(footprint_corners(field, os.path.join(data_dir, 'ztf_data')), pad_deg=PAD_DEG)
-        stars = fetch_bright_stars(*box)
-        stars.to_parquet(out)
-        print(f'BRIGHT_OK field {field}: box {tuple(round(x, 2) for x in box)} -> {len(stars):,} stars G < {BRIGHT_STAR_G_MAX:g}', flush=True)
-    print('BRIGHT_DONE', flush=True)
+        box = field_box(footprint_corners(field, os.path.join(data_dir, 'ztf_data')), pad_deg=GAIA_PAD_DEG)
+        tab = fetch_gaia(*box)
+        tab.to_parquet(out + '.part'); os.replace(out + '.part', out)
+        print(f'GAIA_OK field {field}: box {tuple(round(x, 2) for x in box)} -> {len(tab):,} sources, '
+              f'{int((tab.phot_g_mean_mag < BRIGHT_STAR_G_MAX).sum()):,} with G < {BRIGHT_STAR_G_MAX:g}', flush=True)
+    print('GAIA_DONE', flush=True)
 
 
 if __name__ == '__main__':

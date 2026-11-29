@@ -132,8 +132,6 @@ def check_value(src: pd.DataFrame, label: str, b: str, i: int) -> str:
         return f"psfQf {num(f'{b}_ps1_psfQfPerfect', '.2f')}"
     if label.startswith('no other object within'):
         return f'{r.nearest_other_arcsec:.1f}″'
-    if 'Kron aperture' in label:
-        return 'in a brighter Kron'
     if 'sharp' in label:
         return f'|sharp| {abs(ff.ztf_sharpness(src.iloc[[i]])[0]):.2f}'
     if 'median DAOPhot chi' in label:

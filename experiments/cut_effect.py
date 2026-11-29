@@ -7,7 +7,7 @@ effects through the catalog sorting included. Optionally the |sigma| checks use 
 removed_<catalog>.csv (every removed object with its key columns) and stamps_<catalog>.png (ZTF | PS1 for up to
 --n random removed objects, in the band with the largest |sigma|).
 
-  python experiments/cut_effect.py 860 neighbour_kron
+  python experiments/cut_effect.py 860 diffuse_excess
   python experiments/cut_effect.py 860 ztf_chi_max --m90 --ps1-deteff Data/fields/000860/review/experiments/ps1_stack_deteff_860.parquet
   python experiments/cut_effect.py 860 isolation_arcsec --value 2.0 --catalogs in_ztf
 """
