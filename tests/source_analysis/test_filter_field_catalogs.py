@@ -184,6 +184,7 @@ def test_the_sharpness_cut_is_object_wide_on_the_snr_weighted_mean():
     assert survivors(0, None) == [True, True, False]
     assert survivors(0, 0.5) == [True, False, False]                  # removed whole, not band by band
     assert survivors(2, 0.5) == [False, False, True]                  # nothing to judge without a ZTF detection
+    assert not any('sharp' in step for step in ff.run_branch(s, 2, OFF.replace(sharp_max=0.5))[1].steps)   # in_pstarr: no sharpness check
 
 
 def test_in_ztf_needs_a_point_source_profile_and_the_other_catalogs_do_not():
@@ -198,7 +199,9 @@ def test_in_ztf_needs_a_point_source_profile_and_the_other_catalogs_do_not():
     survive = lambda wf: list(sum(wf.mask(LAST_CONFIDENT(wf))[b] for b in BANDS) > 0)
     ztf = ff.run_branch(s, 1, cuts)[1]
     assert survive(ztf)[:4] == [True, False, False, True]
-    assert 'ZTF: S/N²-weighted |sharp| <= 0.25 (point-source locus)' in ztf.steps and 'ZTF: median DAOPhot chi <= 2.5 (point-source locus)' in ztf.steps
+    assert 'ZTF: S/N²-weighted |sharp| <= 0.25 (point-source locus, point sources)' in ztf.steps and 'ZTF: median DAOPhot chi <= 2.5 (point-source locus, point sources)' in ztf.steps
+    everyone = ff.run_branch(s, 1, cuts.replace(in_ztf_locus_point_only=False))[1]
+    assert survive(everyone)[:4] == [True, False, False, True] and 'ZTF: S/N²-weighted |sharp| <= 0.25 (point-source locus)' in everyone.steps
     both = ff.run_branch(s, 0, cuts)[1]
     assert survive(both)[4] and not any('point-source locus' in step for step in both.steps)
     assert survive(ff.run_branch(s, 1, OFF)[1])[:4] == [True, True, True, True]
@@ -296,7 +299,7 @@ def test_the_nframes_cut_is_off_by_default_and_marks_a_few_frame_ps1_band_untrus
     assert 'PS1: stack nFrames >= 4' in wf.steps
 
 
-def test_isolation_cut_removes_one_sided_objects_with_any_other_object_within_3_arcsec_only():
+def test_isolation_cut_removes_one_survey_objects_with_any_other_object_within_3_arcsec():
     rows = {'in_ztf, other at 2"': {**object_row('DDD', '---'), 'nearest_other_arcsec': 2.0},
             'in_ztf, other at 0.5"': {**object_row('DDD', '---'), 'nearest_other_arcsec': 0.5},
             'in_ztf, other at 5"': {**object_row('DDD', '---'), 'nearest_other_arcsec': 5.0},
@@ -308,6 +311,14 @@ def test_isolation_cut_removes_one_sided_objects_with_any_other_object_within_3_
     assert alive(2, 3.0) == [False] * 5 and alive(2, None) == [False, False, False, True, False]
     assert alive(0, 3.0) == [False, False, False, False, True]                # in_both is never cut
 
+
+def test_a_culled_in_ztf_object_is_dropped_but_culling_never_touches_in_both():
+    rows = {'in_ztf': object_row('DDD', '---'), 'in_ztf, culled': {**object_row('DDD', '---'), **{f'{b}_ztf_culled': True for b in BANDS}},
+            'in_both, culled flag': {**object_row('DDD', 'DDD'), **{f'{b}_ztf_culled': True for b in BANDS}}}
+    s = ff.assign_catalogs(pd.DataFrame(list(rows.values()), index=list(rows)), OFF)
+    alive = lambda catalog, on: list(sum(ff.cut_bands(s, catalog, OFF.replace(in_ztf_reject_culled=on))[0].mask(-1)[b] for b in BANDS) > 0)
+    assert alive(1, True) == [True, False, False] and alive(1, False) == [True, True, False]
+    assert alive(0, True) == [False, False, True]
 
 def _reference_field(rng, n=6000, kron_offset=0.0):
     """ZTF objects over 18-24 mag, PS1 recovering a fraction of them that falls from 1 at 21 to 0 at 23, and the
@@ -579,13 +590,13 @@ def test_the_proper_motion_cut_uses_the_components_errors_in_quadrature():
     assert list(pm_ok) == [False, True, True] and list(plx_ok) == [True, True, True]   # no Gaia match passes
 
 
-def test_a_ztf_detection_with_a_failed_psf_fit_is_unusable_point_source_or_not():
+def test_a_ztf_detection_with_a_failed_psf_fit_is_unusable_if_a_point_source():
     rows = {'good': object_row('DDD', '---'), 'chi 7 in r': object_row('DDD', '---')}
     src = pd.DataFrame(list(rows.values()), index=list(rows))
     src.loc['chi 7 in r', 'r_ztf_chi'] = 7.0
-    for point in (True, False):
-        ok = dict(ff.ztf_checks(src, 'r', np.full(2, point), ff.Cuts()))['ZTF: DAOPhot chi <= 6']
-        assert list(ok) == [True, False]
+    for point, expect in ((True, [True, False]), (False, [True, True])):          # an extended object's PSF fit fails by nature
+        assert list(dict(ff.ztf_checks(src, 'r', np.full(2, point), ff.Cuts()))['ZTF: DAOPhot chi <= 6 (point sources)']) == expect
+        assert list(dict(ff.ztf_checks(src, 'r', np.full(2, point), ff.Cuts(chi_point_only=False)))['ZTF: DAOPhot chi <= 6']) == [True, False]
     assert not any('chi' in label for label, _ in ff.ztf_checks(src, 'r', np.ones(2, bool), OFF))
 
 
@@ -594,8 +605,9 @@ def test_a_ps1_band_with_a_failed_psf_fit_is_unusable():
     src = pd.DataFrame(list(rows.values()), index=list(rows))
     src.loc['chi2 40 in r', 'r_ps1_psfChiSq'] = 40.0
     src.loc['no ps1', 'r_ps1_psfChiSq'] = 100.0
-    ok = dict(ff.ps1_checks(src, 'r', ff.point_source(src), ff.Cuts()))['PS1: psfChiSq <= 36']
+    ok = dict(ff.ps1_checks(src, 'r', ff.point_source(src), ff.Cuts()))['PS1: psfChiSq <= 36 (point sources)']
     assert list(ok) == [True, False, True]
+    assert list(dict(ff.ps1_checks(src, 'r', np.zeros(3, bool), ff.Cuts()))['PS1: psfChiSq <= 36 (point sources)']) == [True, True, True]
     assert not any('psfChiSq' in label for label, _ in ff.ps1_checks(src, 'r', ff.point_source(src), OFF))
 
 
@@ -608,29 +620,6 @@ def test_a_ps1_object_seen_only_in_a_neighbouring_skycell_is_unusable_in_every_b
         assert list(ok) == [True, False, True]
     assert not any('primary skycell' in label for label, _ in ff.ps1_checks(src, 'r', ff.point_source(src), OFF))
 
-
-
-def test_diffuse_light_is_a_confident_check_of_the_one_sided_catalogs_on_the_detecting_side():
-    def with_kron(row, side, excess):                # PSF - Kron = excess in every band of that survey, errors 0.1 each
-        return {**row, **{f'{b}_{side}_kron': row[f'{b}_{side}_psf'] - excess for b in BANDS}, **{f'{b}_{side}_kron_err': 0.1 for b in BANDS}}
-    rows = {'sheet': with_kron(object_row('---', 'DDD'), 'ps1', 1.5),            # (1.5 - 0.5) / 0.14 = 7 sigma
-            'galaxy': with_kron(object_row('---', 'DDD'), 'ps1', 0.8),           # extended, but only 2 sigma over 0.5
-            'star': with_kron(object_row('---', 'DDD'), 'ps1', 0.0),
-            'no kron': object_row('---', 'DDD'),
-            'in_both sheet': with_kron(with_kron(object_row('DDD', 'DDD'), 'ps1', 1.5), 'ztf', 1.5),
-            'ztf sheet': with_kron(object_row('DDD', 'LLL'), 'ztf', 1.5),
-            'ztf star': with_kron(object_row('DDD', 'LLL'), 'ztf', 0.0)}
-    s = ff.assign_catalogs(pd.DataFrame(list(rows.values()), index=list(rows)), OFF)
-    assert list(s.catalog) == [2, 2, 2, 2, 0, 1, 1]
-    assert list(ff.diffuse_light(s, 'ps1', ff.Cuts())) == [True, False, False, False, True, False, False]
-    assert list(ff.diffuse_light(s, 'ztf', ff.Cuts())) == [False, False, False, False, True, True, False]     # the in_both sheet is a sheet on both sides
-    ps1_label, ztf_label = (f'{n}: light not diffuse ((PSF - Kron - 0.5)/σ <= 3)' for n in ('PS1', 'ZTF'))
-    survivors = lambda wf, label: list(sum(wf.mask(wf.steps.index(label))[b] for b in BANDS) > 0)
-    assert survivors(ff.run_branch(s, 2, ff.Cuts(isolation_arcsec=None))[1], ps1_label)[:4] == [False, True, True, True]
-    assert survivors(ff.run_branch(s, 1, ff.Cuts(isolation_arcsec=None))[1], ztf_label)[5:] == [False, True]
-    assert all(label not in ff.run_branch(s, 0, ff.Cuts())[1].steps for label in (ps1_label, ztf_label))   # in_both's extended objects are galaxies
-    assert ps1_label not in ff.run_branch(s, 2, OFF)[1].steps and ztf_label not in ff.run_branch(s, 1, OFF)[1].steps
-    assert not ff.diffuse_light(s, 'ps1', OFF).any()
 
 
 def test_each_object_is_judged_against_the_envelope_of_its_own_morphology():
@@ -653,21 +642,22 @@ def test_the_envelope_clip_follows_a_rolling_median_and_removes_only_far_outlier
     mag = rng.uniform(17, 23, n); d = rng.normal(0.02 * (mag - 17), 0.05 + 0.03 * (mag - 17))    # a drifting, widening population
     d[:20] += 3.0                                                                               # twenty far outliers
     med, mad = ff.rolling_median_mad(mag, d)
-    assert np.allclose(med, 0.02 * (ff.ENVELOPE_MAG_GRID - 17), atol=0.03) and np.all(np.diff(mad[4:-4]) > -0.01)   # tracks the drift and the widening
+    in_range = ff.ENVELOPE_MAG_GRID >= 17                                                       # the grid starts brighter than the sample
+    assert np.allclose(med[in_range], 0.02 * (ff.ENVELOPE_MAG_GRID[in_range] - 17), atol=0.03) and np.all(np.diff(mad[in_range][4:-4]) > -0.01)   # tracks the drift and the widening
     rows = [{**object_row('DDD', 'DDD'), **{f'{b}_ztf_psf': m + x / 2 for b in BANDS}, **{f'{b}_ps1_psf': m - x / 2 for b in BANDS}} for m, x in zip(mag, d)]
     s = ff.assign_catalogs(pd.DataFrame(rows), OFF)
     keep = ff.clip_envelope_sample(s, {b: np.ones(n, bool) for b in BANDS}, 5.0)['g']
     assert not keep[:20].any() and keep[20:].mean() > 0.999                                    # the outliers go, the population stays
 
 
-def test_a_sub_threshold_measurement_at_three_sigma_is_compared_even_when_fainter_than_the_limit(src):   # `src` for its stack-limit patch
-    rows = {'forced 4 sigma, fainter than the limit': object_row('DDD', 'LLL'), 'forced 2 sigma, fainter than the limit': object_row('DDD', 'LLL')}
-    for b in BANDS:                                                              # PS1 limit 22.0 (STACK_M90): forced fluxes at 22.5
+def test_a_sub_threshold_measurement_is_used_only_when_brighter_than_the_limit(src):   # `src` for its stack-limit patch
+    rows = {'forced 4 sigma, fainter than the limit': object_row('DDD', 'LLL'), 'forced 4 sigma, brighter than the limit': object_row('DDD', 'LLL')}
+    for b in BANDS:                                                              # PS1 limit 22.0 (STACK_M90)
         rows['forced 4 sigma, fainter than the limit'].update({f'{b}_ps1_flux': 3.8e-6, f'{b}_ps1_flux_err': 0.95e-6, f'{b}_ps1_snr': 4.0, f'{b}_ps1_psf': 22.45})
-        rows['forced 2 sigma, fainter than the limit'].update({f'{b}_ps1_flux': 3.8e-6, f'{b}_ps1_flux_err': 1.9e-6, f'{b}_ps1_snr': 2.0, f'{b}_ps1_psf': 22.45})
+        rows['forced 4 sigma, brighter than the limit'].update({f'{b}_ps1_flux': 6.0e-6, f'{b}_ps1_flux_err': 1.5e-6, f'{b}_ps1_snr': 4.0, f'{b}_ps1_psf': 21.95})
     s = ff.assign_catalogs(pd.DataFrame(list(rows.values()), index=list(rows)), OFF)
     assert list(s.catalog) == [1, 1]
-    assert s.loc['forced 4 sigma, fainter than the limit', 'g_ps1_use_forced'] and not s.loc['forced 2 sigma, fainter than the limit', 'g_ps1_use_forced']
+    assert not s.loc['forced 4 sigma, fainter than the limit', 'g_ps1_use_forced'] and s.loc['forced 4 sigma, brighter than the limit', 'g_ps1_use_forced']
 
 
 def test_a_forced_ztf_measurement_resorts_a_ps1_only_object():
@@ -682,7 +672,7 @@ def test_a_forced_ztf_measurement_resorts_a_ps1_only_object():
     s2 = ff.assign_catalogs(ff.apply_forced(s, phot), OFF)
     assert list(s2.catalog) == [0, 2, 2]                                      # D/D -> in_both; L beside D stays in_pstarr; a degenerate blend keeps the limit
     assert list(s2.r_ztf_status) == ['D', 'L', 'U'] and list(s2.r_ztf_forced) == [True, True, False]
-    assert s2.loc['faint', 'r_ztf_rec75_limit'] < 21.5 and not s2.loc['faint', 'r_ztf_use_meas']   # under S/N 3 and fainter than the limit: the limit stands
+    assert s2.loc['faint', 'r_ztf_rec75_limit'] < 21.5 and not s2.loc['faint', 'r_ztf_use_meas']   # fainter than the limit: the limit stands
     assert ff.forced_targets(s2, np.ones(len(s2), bool))['r'].tolist() == [False, False, True]
 
 
@@ -702,3 +692,35 @@ def test_a_proper_motion_must_be_significant_and_above_the_quaia_limit():
     pm_ok, plx_ok = ff.gaia_population_ok(src)
     assert list(pm_ok) == [True, False, True, True, False]       # without G, significance alone decides
     assert list(plx_ok) == [True, True, True, True, False]
+
+
+def _extended(row):
+    """`row` made extended: PSF - Kron = 1 mag in every band on both sides, Kron errors 0.1."""
+    for b in BANDS:
+        for s in ('ztf', 'ps1'):
+            row.update({f'{b}_{s}_kron': row[f'{b}_{s}_psf'] - 1.0 if np.isfinite(row[f'{b}_{s}_psf']) else np.nan, f'{b}_{s}_kron_err': 0.1})
+    return row
+
+
+def test_an_object_culled_by_the_kron_deblending_is_a_point_source():
+    rows = {'extended': _extended(object_row('DDD', 'DDD')), 'extended, culled in r': {**_extended(object_row('DDD', 'DDD')), 'r_ztf_culled': True}}
+    src = pd.DataFrame(list(rows.values()), index=list(rows))
+    assert list(ff.point_source(src)) == [False, True]
+
+
+def test_the_kron_masking_check_applies_to_extended_objects_only():
+    rows = {'clean': _extended(object_row('DDD', 'DDD')), 'masked 30%': {**_extended(object_row('DDD', 'DDD')), 'r_ztf_kron_masked': 0.3}}
+    src = pd.DataFrame(list(rows.values()), index=list(rows))
+    label = 'extended: ZTF Kron aperture <= 10% masked'
+    assert list(dict(ff.ztf_checks(src, 'r', np.zeros(2, bool), ff.Cuts()))[label]) == [True, False]
+    assert list(dict(ff.ztf_checks(src, 'r', np.ones(2, bool), ff.Cuts()))[label]) == [True, True]
+    assert not any('masked' in l and 'Kron' in l for l, _ in ff.ztf_checks(src, 'r', np.zeros(2, bool), OFF))
+
+
+def test_a_side_brighter_than_the_saturation_limit_is_unusable():
+    rows = {'20 mag': object_row('DDD', 'DDD'), '14 mag': object_row('DDD', 'DDD')}
+    src = pd.DataFrame(list(rows.values()), index=list(rows))
+    src.loc['14 mag', ['r_ztf_psf', 'r_ps1_psf']] = 14.0
+    point = np.ones(2, bool)
+    assert list(dict(ff.ztf_checks(src, 'r', point, OFF))['ZTF: PSF mag >= 15']) == [True, False]
+    assert list(dict(ff.ps1_checks(src, 'r', point, OFF))['PS1: PSF mag >= 15']) == [True, False]

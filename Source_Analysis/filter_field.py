@@ -9,9 +9,10 @@ unmatched PS1 object), and every band of it is judged in the same order, each st
   1. quality (`usable_sides`): each survey's side of the band passes its quality checks or is X, unusable for a
      measurement or a limit. ZTF (`ztf_checks`): outside every Gaia G < BRIGHT_STAR_G_MAX (13.5) star's mask (the circle `bright_star_radius`
      and four diffraction-spike boxes `spike_half_length`, calibrated on ZTF's images), the image covers the
-     position, DAOPhot flags = 0, DAOPhot chi <= `ztf_chi_max`, NAN_RADIUS_PX clear
-     of masked pixels (at the detection, or at the PS1 position for a non-detection) and, for extended objects, a ZTF
-     Kron magnitude where the PSF S/N is at least SNR_MIN (the KRON_MAX_MASKED aperture-masking check is commented out). PS1 (`ps1_checks`): not one of MAST's mis-registered polar
+     position, DAOPhot flags = 0, PSF magnitude >= BRIGHT_MAG_MIN, for point sources DAOPhot chi <= `ztf_chi_max`,
+     NAN_RADIUS_PX clear of masked pixels (at the detection, or at the PS1 position for a non-detection) and, for
+     extended objects, a ZTF Kron magnitude where the PSF S/N is at least SNR_MIN and a Kron aperture at most
+     `kron_masked_max` masked (other basins, bad pixels). PS1 (`ps1_checks`): not one of MAST's mis-registered polar
      skycells (`ps1_skycells`; with or without a PS1 object); without a PS1 object, the DR2 catalog covering the
      position (MAST's missing-data boxes, its Dec -30 cut) and some PS1 object measured in the band within
      1' (its stack reaches the position; `field_tables.ps1_neighbourhood`); with one, per band: at least `ps1_min_nframes` stack input
@@ -19,8 +20,8 @@ unmatched PS1 object), and every band of it is judged in the same order, each st
      sky at most `ps1_sky_max`, none of the DEFECT / PEAK_ON_SPIKE / ON_SPIKE / ON_STARCORE / ON_BURNTOOL / SATSTAR /
      SATSTAR_PROFILE flags (PS1_BAND_FLAGS), a measurement in the band (forced photometry counts), for an extended
      object detected at PSF S/N >= SNR_MIN a Kron magnitude (`band_photometry`, the photometry it is judged by; a
-     fainter one without a Kron is sub-threshold and its limit stands in), psfQfPerfect >
-     PSF_QF_MIN, PSF-fit reduced chi^2 (psfChiSq) <= `ps1_chisq_max` and, with `ps1_require_primary`, a stack row
+     fainter one without a Kron is sub-threshold and its limit stands in), PSF magnitude >= BRIGHT_MAG_MIN, psfQfPerfect >
+     PSF_QF_MIN, for point sources PSF-fit reduced chi^2 (psfChiSq) <= `ps1_chisq_max` and, with `ps1_require_primary`, a stack row
      from the object's primary skycell;
   2. detection (`detection_status`): on a usable side, D a measurement at S/N >= SNR_MIN, L one below it (a ZTF
      detection under SNR_MIN, a PS1 measurement, forced fluxes <= 0 included), U nothing measured (no ZTF detection, no
@@ -32,7 +33,7 @@ unmatched PS1 object), and every band of it is judged in the same order, each st
      is used instead); 2 PS1 against the ZTF limit (L or U with D); -1 nothing (an X, or neither side D). The object's
      catalog (`object_catalog`) is the kind its bands carry: at least two two-sided bands -> `in_both` (its one-sided
      bands are dropped), or one two-sided band with at least one D/L band (the undetected side still a measurement:
-     the forced flux stands in, brighter than the limit or at S/N >= FORCED_SNR_MIN, else the limit; a D/U band says
+     the forced flux stands in where brighter than the limit, else the limit; a D/U band says
      the survey has no object there, which can be a catalog miss, and is dropped) -> `in_both`; else at least two
      one-sided bands all of one kind and no two-sided band -> `in_ztf` / `in_pstarr`; anything else is not comparable
      (-1, `catalog_reason`) and leaves here. Each survey's limit is the magnitude at which it recovers
@@ -43,21 +44,19 @@ unmatched PS1 object), and every band of it is judged in the same order, each st
      where no stack exists in the band or its recovery never reaches LIMIT_COMPLETENESS (survey edge, crowding), and
      such a band is uncovered by PS1 (`ps1_checks`): without a PS1 detection in it nothing is compared;
   4. confident (`real_checks`, object-wide): optionally a ZTF sharpness (`ztf_sharpness`) within
-     `sharp_max` for point sources; for in_ztf, where ZTF alone vouches for the object, optionally a point source's
-     profile: |sharp| within `in_ztf_sharp_max` and the median DAOPhot chi over its detections (`ztf_chi`) within
+     `sharp_max` for in_both and in_ztf point sources (in_pstarr has only sub-threshold ZTF detections, whose sharp is noise); for in_ztf, optionally (`in_ztf_reject_culled`) a ZTF detection the culling kept
+     (`ztf_culled`: a peak on a brighter object's light, which psphot drops); for in_ztf, where ZTF alone vouches for the object, optionally a point source's
+     profile (point sources only with `in_ztf_locus_point_only`): optionally |sharp| within `in_ztf_sharp_max` (off by default) and the median DAOPhot chi over its detections (`ztf_chi`) within
      `in_ztf_chi_max` (ZTF's point-source locus; a ZTF-only object outside it is a DAOPhot shred of a galaxy's light,
-     which ALLSTAR subtracts only as a PSF at the galaxy's centre); for in_ztf and in_pstarr, optionally no other object of either survey within
-     `isolation_arcsec` (`nearest_other_arcsec`, from the builder): a
-     one-sided object that close to another is most often a piece of the same light; for in_pstarr, PS1's own detection
+     which ALLSTAR subtracts only as a PSF at the galaxy's centre); for in_pstarr, PS1's own detection
      pass found the object in >= PS1_MIN_STACK_DETECTIONS stacks (nothing else vouches for it); for in_both and in_pstarr,
      neither BAD_STACK nor SUSPECT_STACK (for in_ztf the PS1 side is a limit and these only say the object is faint
-     there); for the one-sided
-     catalogs, optionally that the detecting survey's light is not diffuse (`diffuse_light`, ZTF's side for in_ztf,
-     PS1's for in_pstarr): PSF - Kron exceeding `diffuse_excess` by `diffuse_nsigma` in >= 2 measured bands is a
-     sheet of scattered light, not an object (a source the other survey cannot see at all is not a galaxy; in_both's
-     extended objects, seen by both, are left alone);
+     there); last, for in_ztf and in_pstarr, optionally no other object of either survey within `isolation_arcsec`
+     (`nearest_other_arcsec`, from the builder): a one-survey object that close to another is most often a piece of
+     the same light or a failed cross-match;
   5. population: no Gaia proper motion or parallax at 5 sigma;
-  6. calibrate, once, from what survives 4 and 5 in every catalog: the limits above and, per band, one KDE envelope
+  6. calibrate, once, from what survives 4 in every catalog (the Gaia checks of 5 do not apply to the envelope sample:
+     they remove nearly every bright point source, which the envelopes need): the limits above and, per band, one KDE envelope
      per morphology (MORPHOLOGIES: point sources' PSF dmag, extended objects' Kron dmag; `kde_envelopes` from each
      population's two-sided bands, optionally clipped of outliers first, `clip_envelope_sample`: beyond
      `envelope_clip_mad` MAD-sigma of the rolling median of dmag, measured on the envelope's own windows). One envelope for both
@@ -111,16 +110,19 @@ CATALOG = {0: 'in_both', 1: 'in_ztf', 2: 'in_pstarr'}
 NOT_COMPARABLE = 'not comparable'   # objects with no catalog (-1): fewer than two comparable bands, or of mixed kinds
 REASONS = ('fewer than two measured bands', 'no comparable band', 'one comparable band', 'one two-sided band', 'mixed one-sided kinds')
 SNR_MIN = 5.0                   # sorts each side into detected (D) or not (L): sets catalogs and comparisons
-FORCED_SNR_MIN = 3.0            # a sub-threshold measurement (L) at this S/N is compared as a measurement even when fainter than the limit
 SIGMA_BOUNDARY = 3.0
 PSF_KRON_CUT = 0.05             # literature point/extended cut on PSF - Kron (Chambers et al. 2016)
 PSF_KRON_NSIGMA = 3.0           # extended if the combined excess over the cut exceeds this many sigma
+                                # error-scaled precedents: PS1 IPP wiki StarGalaxySeparation (Schlafly & Magnier), (Kron - PSF - offset) / sigma;
+                                # Koposov et al. 2015, ApJ 805, 130 (DES), |spread_model| < 0.003 + spreaderr_model
 MORPHOLOGIES = ('point', 'extended')   # the populations with their own dmag envelopes (`morphology`)
-KRON_MAX_MASKED = 0.10          # ZTF Kron aperture fraction masked (neighbours' basins, bad pixels) above which Kron is contaminated
+BRIGHT_MAG_MIN = 15.0           # a side whose PSF magnitude is brighter than this is unusable: ZTF saturates at 12.5-13.2 mag per exposure, PS1's stacks near 13-14
 NAN_RADIUS_PX = 5               # a ZTF measurement or limit this close to a masked ZTF pixel is untrustworthy
-GAIA_MATCH_ARCSEC = 5.0
+GAIA_MATCH_ARCSEC = 1.5          # the site's association radius (source_db.constants.MATCH_RADIUS_ARCSEC); 5" let a moving star's
+                                # neighbours be called stars, and on field 860 nothing is matched between 1 and 2"
 GAIA_NSIGMA = 5.0               # proper motion or parallax at this significance: a Galactic star
-QUAIA_PM_G0 = 18.25             # proper motion must also exceed 10^(0.4 (G - QUAIA_PM_G0)) mas/yr (Storey-Fisher et al. 2024, Quaia)
+QUAIA_PM_G0 = 18.25             # proper motion must also exceed 10^(0.4 (G - QUAIA_PM_G0)) mas/yr: Quaia's star cut,
+                                # Storey-Fisher et al. 2024, ApJ 964, 69, section 3.1 (arXiv:2306.17749)
 GAIA_OBS_EPOCH = 2021.0
 BAD_STACK, SUSPECT_STACK = 128, 64                        # qualityFlag
 DEFECT, PEAK_ON_SPIKE, SATSTAR = 2048, 1 << 29, 128        # infoFlag
@@ -132,8 +134,8 @@ SELF_ARCSEC = 1.0               # a mask star this close to an object is the obj
 KRON_REACH_ARCSEC = 40.0        # Kron containment is searched out to this radius; real apertures reach ~30"
 SPIKE_PA = (0.0, 90.0, 30.0, 150.0)   # ZTF diffraction spikes: angles (deg, through E) of the four boxes from the detector columns (`ztf_column_pa`)
 SPIKE_WIDTH_ARCSEC = 4.0        # full width of a spike box (12" before 2026-11-28: ZTF spikes are ~2-3" wide)
-SPIKE_GROWTH, SPIKE_ANCHOR_G = 1.25, 16.0   # spike half-length = R * SPIKE_GROWTH ** (SPIKE_ANCHOR_G - G): R at G = 16, ~9 R at G = 6 (3.9" and 1,050")
-ENVELOPE_MAG_GRID = np.arange(16, 24, 0.25)   # the envelope rows (mean magnitude); each row's window is +-ENVELOPE_HALF_WINDOW
+SPIKE_GROWTH, SPIKE_ANCHOR_G = 1.21, 16.0   # spike half-length = R * SPIKE_GROWTH ** (SPIKE_ANCHOR_G - G): R at G = 16, ~7 R at G = 6 (3.9" and 760")
+ENVELOPE_MAG_GRID = np.arange(BRIGHT_MAG_MIN, 24, 0.25)   # the envelope rows (mean magnitude); each row's window is +-ENVELOPE_HALF_WINDOW
 ENVELOPE_HALF_WINDOW = 0.5      # mag: a row's sample is every object within this of its magnitude (a top-hat window)
 LIMIT_COMPLETENESS = 0.75       # a survey's limit is the magnitude at which it recovers this fraction of point sources (75%: on field 860 PS1 sources there are still visible in binned stamps and ZTF sees 78% of them)
 REC_LIMIT_COL = f'rec{round(100 * LIMIT_COMPLETENESS)}_limit'   # the limit columns' suffix, `limit_col`: {b}_ztf_rec75_limit
@@ -149,16 +151,19 @@ class Cuts:
     bright_star_mask: bool = True             # a ZTF side inside a Gaia G < BRIGHT_STAR_G_MAX star's mask circle or spike boxes is X
     ztf_chi_max: Optional[float] = 6.0        # a ZTF detection whose DAOPhot chi exceeds this is X (ZTF recommends chi > 4 as bad for single epochs)
     ps1_chisq_max: Optional[float] = 36.0     # a PS1 band whose PSF-fit reduced chi^2 exceeds this is X (ztf_chi_max squared: DAOPhot chi ~ sqrt(chi^2_nu))
+    chi_point_only: bool = True               # ... both for point sources only: a PSF fit to an extended object fails by nature
+    kron_masked_max: Optional[float] = 0.10   # an extended object's ZTF band whose Kron aperture is more than this masked is X (SExtractor FLAGS bit 1 uses 10%)
     ps1_require_primary: bool = True          # a PS1 object with no stack row in its primary skycell (seen only in a neighbour's overlap) is X
     sharp_max: Optional[float] = 0.5          # drop objects whose S/N^2-weighted DAOPhot |sharp| exceeds this
     sharp_point_only: bool = True             # ... point sources only: extended objects are broad by nature
-    in_ztf_sharp_max: Optional[float] = 0.25  # drop in_ztf objects whose S/N^2-weighted |sharp| exceeds this (ZSDS: |sharp| <~ 0.5 for a point source) ...
+    in_ztf_sharp_max: Optional[float] = None  # drop in_ztf objects whose S/N^2-weighted |sharp| exceeds this; off: `sharp_max` (0.5, ZSDS) judges them as it does in_both
+                                              # (0.25 on field 860 removed only peaks culled onto a neighbour's wing, which we keep as possible offset transients) ...
     in_ztf_chi_max: Optional[float] = 2.5     # ... or whose median DAOPhot chi over its ZTF detections exceeds this (ZSDS: chi <~ 1.5): off the point-source locus
+    in_ztf_locus_point_only: bool = True      # ... both for point sources only
+    in_ztf_reject_culled: bool = True         # drop in_ztf objects whose ZTF detection the culling absorbed (a peak on a brighter object's light; psphot drops such peaks)
     ps1_sky_max: Optional[float] = 1e-7       # a PS1 band with residual sky above this (Jy/arcsec^2) is untrustworthy
     ps1_min_nframes: Optional[int] = 4        # a PS1 band from a stack of fewer input frames is untrustworthy
-    isolation_arcsec: Optional[float] = 3.0   # drop in_ztf / in_pstarr objects with any other object this close
-    diffuse_excess: Optional[float] = 0.5     # drop one-sided objects whose detecting survey's light is diffuse: PSF - Kron exceeds this (mag) ...
-    diffuse_nsigma: float = 3.0               # ... by this many sigma in >= 2 measured bands (the one band if only one has a Kron)
+    isolation_arcsec: Optional[float] = 3.0   # drop in_ztf and in_pstarr objects with any other object this close
     snr_keep: Optional[float] = None          # optional last step: a candidate's band needs this S/N on every side it measures (off: the site filters on S/N)
     envelope_clip_mad: Optional[float] = 5.0  # envelope sample clipped at this many MAD-sigma of its rolling median (the envelope's own windows)
     ztf_forced: bool = True                   # `filter_field`: forced ZTF PSF photometry of the in_pstarr candidates, then re-sorted and re-judged (`rejudge_forced`)
@@ -167,8 +172,8 @@ class Cuts:
         return replace(self, **changes)
 
 
-NO_CUTS = Cuts(bright_star_mask=False, ztf_chi_max=None, ps1_chisq_max=None, ps1_require_primary=False, sharp_max=None, sharp_point_only=False, in_ztf_sharp_max=None, in_ztf_chi_max=None, ps1_sky_max=None, ps1_min_nframes=None, isolation_arcsec=None,
-               diffuse_excess=None, snr_keep=None, envelope_clip_mad=None, ztf_forced=False)
+NO_CUTS = Cuts(bright_star_mask=False, ztf_chi_max=None, ps1_chisq_max=None, kron_masked_max=None, ps1_require_primary=False, sharp_max=None, sharp_point_only=False, in_ztf_sharp_max=None, in_ztf_chi_max=None, ps1_sky_max=None, ps1_min_nframes=None, isolation_arcsec=None,
+               in_ztf_reject_culled=False, snr_keep=None, envelope_clip_mad=None, ztf_forced=False)
 
 
 # ----------------------------------------------------------------------------------------------- loading
@@ -276,35 +281,23 @@ def _over_in_two_bands(S: np.ndarray, nsigma: float) -> np.ndarray:
     return (n_meas > 0) & (n_over >= np.minimum(2, n_meas))
 
 
-def diffuse_light(src: pd.DataFrame, side: str, cuts: Cuts = Cuts()) -> np.ndarray:
-    """One survey's light at the object is diffuse: (PSF - Kron - diffuse_excess) / sigma on that side ('ztf' or 'ps1')
-    exceeds diffuse_nsigma in >= 2 measured bands (the one band if only one has a Kron). The morphology statistic with a
-    larger offset, one survey at a time: on field 860 real galaxies (in_both's extended objects) centre on PS1 PSF - Kron
-    ~ 0.9 at r ~ 22 while the in_pstarr objects that are sheets of scattered light in the stacks (no single-epoch
-    detections, model half-light radii of 30-50") sit at 1.2-2; the cut takes the latter and, by construction, nothing
-    point-like. On ZTF's side it is the same test for symmetry (nothing in field 860's in_ztf reaches it: ZTF's 2" PSF
-    swallows most of a galaxy, and a neighbour-masked Kron aperture only makes Kron fainter). False without a Kron
-    anywhere. Off (`diffuse_excess` None): all False."""
-    if cuts.diffuse_excess is None:
-        return np.zeros(len(src), bool)
-    S = []
-    for b in BANDS:
-        excess = src[f'{b}_{side}_psf'].values - src[f'{b}_{side}_kron'].values - cuts.diffuse_excess
-        var = src[f'{b}_{side}_psf_err'].values ** 2 + src[f'{b}_{side}_kron_err'].values ** 2
-        ok = np.isfinite(excess) & (var > 0)
-        S.append(np.where(ok, excess / np.sqrt(np.where(ok, var, 1.0)), -np.inf))
-    return _over_in_two_bands(np.array(S), cuts.diffuse_nsigma)
-
-
 def morphology(src: pd.DataFrame) -> np.ndarray:
     """'point' or 'extended' per object, from `point_source`."""
     return np.where(src.point_source.values, MORPHOLOGIES[0], MORPHOLOGIES[1])
 
 
+def ztf_culled(src: pd.DataFrame) -> np.ndarray:
+    """The ZTF Kron deblending absorbed the object's detection into a brighter neighbour's basin in some band
+    (`{b}_ztf_culled`, `kron.segment`): a peak on another object's light, with no Kron of its own."""
+    return np.logical_or.reduce([np.nan_to_num(src[f'{b}_ztf_culled'].values.astype(float)) > 0 if f'{b}_ztf_culled' in src else np.zeros(len(src), bool)
+                                 for b in BANDS])
+
+
 def point_source(src: pd.DataFrame) -> np.ndarray:
-    """One morphology per object: extended when `extendedness` exceeds PSF_KRON_NSIGMA in >= 2 of the measured bands
-    (in the one band if only one is measured)."""
-    return ~_over_in_two_bands(np.array([extendedness(src, b) for b in BANDS]), PSF_KRON_NSIGMA)
+    """One morphology per object: a point source if culled (`ztf_culled`: a peak inside another object's light, the way
+    a transient sits on its host), else extended when `extendedness` exceeds PSF_KRON_NSIGMA in >= 2 of the measured
+    bands (in the one band if only one is measured)."""
+    return ztf_culled(src) | ~_over_in_two_bands(np.array([extendedness(src, b) for b in BANDS]), PSF_KRON_NSIGMA)
 
 
 def band_photometry(src: pd.DataFrame, b: str, side: str, point: Optional[np.ndarray] = None) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
@@ -346,24 +339,28 @@ def ztf_checks(src: pd.DataFrame, b: str, point: np.ndarray, cuts: Cuts = Cuts()
     stands for the reference image's limit at the PS1 position, so it needs the image and valid pixels there (without
     a PS1 object it has nothing to be compared with, and only coverage is checked). With `cuts.bright_star_mask`,
     first the position outside every bright star's mask: ZTF's data there (detections, limits) belong to the star's
-    halo or spikes. PS1 judges its own side near stars with its spike and star-core flags (`ps1_checks`). With
-    `cuts.ztf_chi_max`, a detection's DAOPhot chi (PSF-fit residual RMS over the expected) at most that, for point
-    sources and extended objects alike: above it the PSF fit failed (galaxy shreds, blends, bleed columns). Last, an
-    extended object detected at PSF S/N >= SNR_MIN has a Kron magnitude (`band_photometry`), the magnitude it is
-    judged by; a fainter one without a Kron is a sub-threshold source and its limit stands in."""
+    halo or spikes. PS1 judges its own side near stars with its spike and star-core flags (`ps1_checks`). A detection
+    brighter than BRIGHT_MAG_MIN is unusable (saturation). With `cuts.ztf_chi_max`, a detection's DAOPhot chi
+    (PSF-fit residual RMS over the expected) at most that, for point sources only with `cuts.chi_point_only`: above it
+    the PSF fit failed (blends, bleed columns). Last, an extended object detected at PSF S/N >= SNR_MIN has a Kron
+    magnitude (`band_photometry`), the magnitude it is judged by (a fainter one without a Kron is a sub-threshold
+    source and its limit stands in), and, with `cuts.kron_masked_max`, a Kron aperture at most that fraction masked
+    (other objects' basins, bad pixels): beyond it the Kron flux is mostly a guess."""
     det = ztf_detected(src, b)
     clear = src[f'{b}_ztf_nan_dist'].values > NAN_RADIUS_PX                           # the detection's image, or the limit's
-    # kron_ok = src[f'{b}_ztf_kron_masked'].values <= KRON_MAX_MASKED      # Kron-masking check off (2026-11-28): see below
+    chi_any = ~point if cuts.chi_point_only else np.zeros(len(src), bool)               # objects exempt from the chi check
     mask = [('ZTF: outside bright-star masks', ~bright_star_masked(src))] if cuts.bright_star_mask else []
     return mask + [('ZTF image covers the position', det | src[f'{b}_ztf_covered'].values),
             ('ZTF: DAOPhot flags = 0', ~det | (src[f'{b}_ztf_flags'].values == 0)),
-            *([(f'ZTF: DAOPhot chi <= {cuts.ztf_chi_max:g}', ~det | ~(src[f'{b}_ztf_chi'].values > cuts.ztf_chi_max))]
+            (f'ZTF: PSF mag >= {BRIGHT_MAG_MIN:g}', ~det | ~(src[f'{b}_ztf_psf'].values < BRIGHT_MAG_MIN)),
+            *([(f'ZTF: DAOPhot chi <= {cuts.ztf_chi_max:g}' + (' (point sources)' if cuts.chi_point_only else ''),
+                ~det | chi_any | ~(src[f'{b}_ztf_chi'].values > cuts.ztf_chi_max))]
               if cuts.ztf_chi_max is not None else []),
             (f'ZTF: > {NAN_RADIUS_PX} px from a masked pixel', clear),
-            # Off (2026-11-28): it removed real galaxies whose aperture only overlapped a neighbour's segment edge
-            # (e.g. 199p872494_n3p399121, 24-32% "masked" with no bad pixel); under review for removal.
-            # (f'extended: ZTF Kron aperture <= {100 * KRON_MAX_MASKED:.0f}% masked', ~det | point | kron_ok),
-            (f'extended: ZTF Kron measured for a detection at S/N >= {SNR_MIN:g}', ~det | band_photometry(src, b, 'ztf', point)[3] | ~(src[f'{b}_ztf_snr'].values >= SNR_MIN))]
+            (f'extended: ZTF Kron measured for a detection at S/N >= {SNR_MIN:g}', ~det | band_photometry(src, b, 'ztf', point)[3] | ~(src[f'{b}_ztf_snr'].values >= SNR_MIN)),
+            *([(f'extended: ZTF Kron aperture <= {100 * cuts.kron_masked_max:g}% masked',
+                ~det | point | ~(src[f'{b}_ztf_kron_masked'].values > cuts.kron_masked_max))]
+              if cuts.kron_masked_max is not None else [])]
 
 
 def ps1_checks(src: pd.DataFrame, b: str, point: np.ndarray, cuts: Cuts = Cuts()) -> List[Tuple[str, np.ndarray]]:
@@ -379,7 +376,8 @@ def ps1_checks(src: pd.DataFrame, b: str, point: np.ndarray, cuts: Cuts = Cuts()
     or a crowded one in the Galactic plane, gives nothing a limit could stand in for). With `cuts.ps1_sky_max`, then a
     residual sky at most that (a band without a sky value passes); with
     `cuts.ps1_min_nframes`, then a stack of at least that many input frames (nFrames 0, i.e. no stack input, fails);
-    then, with `cuts.ps1_chisq_max`, a PSF-fit reduced chi^2 at most that (a band without one passes); last, with
+    a PSF magnitude no brighter than BRIGHT_MAG_MIN (saturation); then, with `cuts.ps1_chisq_max`, a PSF-fit reduced
+    chi^2 at most that (a band without one passes; point sources only with `cuts.chi_point_only`); last, with
     `cuts.ps1_require_primary`, the object having a stack row in its primary skycell (`ps1_n_primary_rows`, rows with
     infoFlag3 STACK_PRIMARY): PS1 notes an object can be missed in its primary skycell and appear only in a
     neighbour's overlap; standard primary-only selections drop these, and at 18-21 mag in field 860 they are mostly
@@ -399,8 +397,10 @@ def ps1_checks(src: pd.DataFrame, b: str, point: np.ndarray, cuts: Cuts = Cuts()
     return (stack + sky + frames + [(label, none | ~_bits(src[f'{b}_ps1_{col}'].values, bit)) for label, col, bit in PS1_BAND_FLAGS]
             + [('PS1: measured in the band', none | src[f'{b}_ps1_meas'].values),
                (f'extended: PS1 Kron measured for a detection at S/N >= {SNR_MIN:g}', none | measured | ~(src[f'{b}_ps1_snr'].values >= SNR_MIN)),
+               (f'PS1: PSF mag >= {BRIGHT_MAG_MIN:g}', none | ~(src[f'{b}_ps1_psf'].values < BRIGHT_MAG_MIN)),
                (f'PS1: psfQfPerfect > {PSF_QF_MIN}', none | (src[f'{b}_ps1_psfQfPerfect'].values > PSF_QF_MIN))]
-            + ([(f'PS1: psfChiSq <= {cuts.ps1_chisq_max:g}', none | ~(src[f'{b}_ps1_psfChiSq'].values > cuts.ps1_chisq_max))]
+            + ([(f'PS1: psfChiSq <= {cuts.ps1_chisq_max:g}' + (' (point sources)' if cuts.chi_point_only else ''),
+                 none | (~point if cuts.chi_point_only else False) | ~(src[f'{b}_ps1_psfChiSq'].values > cuts.ps1_chisq_max))]
                if cuts.ps1_chisq_max is not None else [])
             + ([('PS1: a row from the primary skycell', none | (src.ps1_n_primary_rows.values > 0))]
                if cuts.ps1_require_primary else []))
@@ -529,10 +529,9 @@ def assign_catalogs(src: pd.DataFrame, cuts: Cuts = Cuts()) -> pd.DataFrame:
     (`compared_magnitudes`, `band_photometry`); `catalog` and `catalog_reason` from `object_catalog`. An in_both object keeps only its
     two-sided bands (`{b}_cat` 0); its one-sided bands are dropped (-1), as is every band of an object that is not
     comparable. On the undetected side of a one-sided band, either survey uses its own sub-threshold measurement
-    where it has one brighter than its limit or at S/N >= FORCED_SNR_MIN (`{b}_ps1_use_forced`, `{b}_ztf_use_meas`
-    True; PS1's forced photometry, a ZTF detection under SNR_MIN), else the limit (`{b}_ps1_rec75_limit`,
-    `{b}_ztf_rec75_limit`). A measurement brighter than the limit says more than the limit; one at a few sigma is a
-    measurement of the source, however faint, where the limit would only bound it. An in_both object with a single
+    where it has one brighter than its limit (`{b}_ps1_use_forced`, `{b}_ztf_use_meas` True; PS1's forced
+    photometry, a ZTF detection under SNR_MIN), else the limit (`{b}_ps1_rec75_limit`, `{b}_ztf_rec75_limit`): the
+    brighter of the two, so the comparison is never more significant than the limit allows. An in_both object with a single
     two-sided band keeps its D/L bands, compared the same way (its D/U bands, where PS1 has no object, are dropped).
 
     Extended objects (`point_source`) are judged on Kron photometry throughout, point sources on PSF; a side without
@@ -550,9 +549,9 @@ def assign_catalogs(src: pd.DataFrame, cuts: Cuts = Cuts()) -> pd.DataFrame:
         keep_l = (n_two == 1) & (((cat == 1) & (p == 'L')) | ((cat == 2) & (z == 'L')))     # an in_both with one two-sided band keeps its D/L bands
         cat[(catalog == 0) & (cat > 0) & ~keep_l] = -1        # in_both: two-sided bands, plus D/L bands beside a single two-sided one
         cat[catalog < 0] = -1                                 # not comparable: nothing is compared
-        (z_mag, _, z_snr, _), (p_mag, _, p_snr, _) = band_photometry(src, b, 'ztf', point), band_photometry(src, b, 'ps1', point)
-        forced = (cat == 1) & (p == 'L') & np.isfinite(p_mag) & ((p_mag < src[limit_col('ps1', b)].values) | (p_snr >= FORCED_SNR_MIN))
-        z_meas = (cat == 2) & (z == 'L') & np.isfinite(z_mag) & ((z_mag < src[limit_col('ztf', b)].values) | (z_snr >= FORCED_SNR_MIN))
+        (z_mag, *_), (p_mag, *_) = band_photometry(src, b, 'ztf', point), band_photometry(src, b, 'ps1', point)
+        forced = (cat == 1) & (p == 'L') & np.isfinite(p_mag) & (p_mag < src[limit_col('ps1', b)].values)
+        z_meas = (cat == 2) & (z == 'L') & np.isfinite(z_mag) & (z_mag < src[limit_col('ztf', b)].values)
         cols.update({
             f'{b}_ztf_status': z, f'{b}_ps1_status': p, f'{b}_cat': cat,
             f'{b}_extendedness': extendedness(src, b),
@@ -1125,34 +1124,31 @@ def real_checks(src: pd.DataFrame, catalog: int, cuts: Cuts = Cuts()) -> List[Tu
     as a PSF at its centre, so a galaxy's remaining light is fit as more objects, broad and with large residuals);
     calibrated on field 860's in_both point sources (99th percentiles |sharp| 0.25, chi 2.4 at S/N 10-20) and the
     thresholds ZTF's own documentation and users apply to these columns. Where the PS1 side is a measurement (in_both, in_pstarr), neither BAD_STACK nor SUSPECT_STACK (qualityFlag:
-    at most one good measurement). For in_ztf the PS1 side is a limit and these only say the object is faint there. For the one-sided catalogs the detecting survey's light must
-    not be diffuse (`diffuse_light`): what one survey cannot see at all and the other sees only as an extended sheet is
-    scattered light, not an object that appeared or vanished."""
+    at most one good measurement). For in_ztf the PS1 side is a limit and these only say the object is faint there."""
     checks = []
     sharp_max, isolation_arcsec = cuts.sharp_max, cuts.isolation_arcsec
-    if isolation_arcsec is not None and catalog in (1, 2):                 # neighbour cuts before sharpness: what they
-        checks.append((f'no other object within {isolation_arcsec:g}"',    # catch (fragments, pieces of other objects)
-                       ~(src.nearest_other_arcsec.values <= isolation_arcsec)))   # is attributed to them in the waterfalls
-    if sharp_max is not None:
+    if sharp_max is not None and catalog in (0, 1):                     # in_pstarr: ZTF sharp only at S/N < 5, noise-dominated
         label = f'ZTF: S/N²-weighted |sharp| <= {sharp_max}' + (' (point sources)' if cuts.sharp_point_only else '')
         checks.append((label, ~sharpness_fails(src, src.point_source.values, cuts)))
+    if catalog == 1 and cuts.in_ztf_reject_culled:                         # ZTF alone vouches for it: its peak must be its own,
+        checks.append(('ZTF: not culled (a peak of a brighter object\'s light)', ~ztf_culled(src)))   # not one psphot's culling absorbs
     if catalog == 1:                                                       # ZTF alone vouches for the object: a point source's profile
+        exempt, tag = (~src.point_source.values, ', point sources') if cuts.in_ztf_locus_point_only else (np.zeros(len(src), bool), '')
         if cuts.in_ztf_sharp_max is not None:
-            checks.append((f'ZTF: S/N²-weighted |sharp| <= {cuts.in_ztf_sharp_max:g} (point-source locus)',
-                           ~(np.abs(ztf_sharpness(src)) > cuts.in_ztf_sharp_max)))
+            checks.append((f'ZTF: S/N²-weighted |sharp| <= {cuts.in_ztf_sharp_max:g} (point-source locus{tag})',
+                           exempt | ~(np.abs(ztf_sharpness(src)) > cuts.in_ztf_sharp_max)))
         if cuts.in_ztf_chi_max is not None:
-            checks.append((f'ZTF: median DAOPhot chi <= {cuts.in_ztf_chi_max:g} (point-source locus)',
-                           ~(ztf_chi(src) > cuts.in_ztf_chi_max)))
+            checks.append((f'ZTF: median DAOPhot chi <= {cuts.in_ztf_chi_max:g} (point-source locus{tag})',
+                           exempt | ~(ztf_chi(src) > cuts.in_ztf_chi_max)))
     if catalog == 2:                                                       # PS1's own detection pass, where nothing else vouches for the object
         checks.append((f'PS1: nStackDetections >= {PS1_MIN_STACK_DETECTIONS}',
                        src.ps1_nStackDetections.values >= PS1_MIN_STACK_DETECTIONS))
     if catalog in (0, 2):                                                  # PS1's own verdict on its stack, wherever its side is a measurement
         checks.append(('PS1: not BAD_STACK', ~_bits(src.ps1_qualityFlag.values, BAD_STACK)))          # <= 1 good or suspect measurement
         checks.append(('PS1: not SUSPECT_STACK', ~_bits(src.ps1_qualityFlag.values, SUSPECT_STACK)))  # <= 1 good measurement
-    if cuts.diffuse_excess is not None and catalog in (1, 2):               # a sheet of scattered light, not an object
-        side, name = ('ztf', 'ZTF') if catalog == 1 else ('ps1', 'PS1')
-        checks.append((f'{name}: light not diffuse ((PSF - Kron - {cuts.diffuse_excess:g})/σ <= {cuts.diffuse_nsigma:g})',
-                       ~diffuse_light(src, side, cuts)))
+    if isolation_arcsec is not None and catalog in (1, 2):                 # last: the waterfall credits it only with what
+        checks.append((f'no other object within {isolation_arcsec:g}"',    # the checks above let through
+                       ~(src.nearest_other_arcsec.values <= isolation_arcsec)))
     return checks
 
 
@@ -1202,10 +1198,10 @@ def quality_waterfall(src: pd.DataFrame, cuts: Cuts = Cuts()) -> Waterfall:
     return wf
 
 
-def cut_bands(src: pd.DataFrame, catalog: int, cuts: Cuts = Cuts()) -> Tuple[Waterfall, Dict[str, np.ndarray]]:
+def cut_bands(src: pd.DataFrame, catalog: int, cuts: Cuts = Cuts(), population: bool = True) -> Tuple[Waterfall, Dict[str, np.ndarray]]:
     """One catalog's chain from its comparable objects up to the |sigma| cut, every cut its own waterfall step:
-    the confident checks, then the population checks. Returns (waterfall, {band: rows still in}), the bands that
-    reach the |sigma| step. An object leaves as soon as fewer than two bands remain."""
+    the confident checks, then (with `population`) the population checks. Returns (waterfall, {band: rows still in}),
+    the bands that reach the |sigma| step. An object leaves as soon as fewer than two bands remain."""
     name = CATALOG.get(catalog, NOT_COMPARABLE)
     wf = Waterfall(name)
     rows = src['catalog'].values == catalog
@@ -1220,7 +1216,7 @@ def cut_bands(src: pd.DataFrame, catalog: int, cuts: Cuts = Cuts()) -> Tuple[Wat
             m[b] &= alive
         wf.add(label, m, 'confident')
     keep = alive.copy()
-    for label, ok in population_checks(src):
+    for label, ok in (population_checks(src) if population else []):
         keep &= ok
         wf.add(label, {b: keep & m[b] for b in BANDS}, 'population')
     return wf, {b: keep & m[b] for b in BANDS}
@@ -1528,12 +1524,14 @@ def filter_prepared(base: pd.DataFrame, cuts: Cuts = Cuts(), verbose: bool = Tru
     the `snr_keep` step, on a `prepare_field` table (left unmodified). Returns (src, envelopes, candidates,
     waterfalls); `waterfalls` also holds 'all', the shared stage (`quality_waterfall`).
 
-    The envelope sample is the S/N >= SNR_MIN population that reaches the |sigma| step (`snr_keep` comes after), clipped
-    by `clip_envelope_sample` when `cuts.envelope_clip_mad` is set."""
+    The envelope sample is the population that passes the confident checks, before the Gaia checks (they remove nearly
+    every point source brighter than ~19 mag, leaving the bright envelope rows empty), clipped by
+    `clip_envelope_sample` when `cuts.envelope_clip_mad` is set."""
     src = assign_catalogs(base, cuts)
     waterfalls = {'all': quality_waterfall(src, cuts)}
     cut = {c: cut_bands(src, c, cuts) for c in CATALOG}
-    reach_any = {b: np.logical_or.reduce([reach[b] for _, reach in cut.values()]) for b in BANDS}
+    pre_gaia = [cut_bands(src, c, cuts, population=False)[1] for c in CATALOG]
+    reach_any = {b: np.logical_or.reduce([reach[b] for reach in pre_gaia]) for b in BANDS}
     envelopes = {}
     morph = morphology(src)
     for m in MORPHOLOGIES:                                                 # each population's own sample, clipped on its own

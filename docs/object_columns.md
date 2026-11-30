@@ -154,7 +154,7 @@ Every `merged` column (errors and S/N with a 0.01 mag floor, `floor_err`), plus:
 |---|---|
 | `{b}_ps1_meas` | finite PS1 flux with error > 0 (forced included) |
 | `{b}_ps1_snr` | PS1 flux / error |
-| `gaia_sep_arcsec` | to the nearest Gaia DR3 source within 5″ (`annotate_gaia`) |
+| `gaia_sep_arcsec` | to the nearest Gaia DR3 source within 1.5″ (`annotate_gaia`) |
 | `gaia_pm`, `gaia_pmra`, `gaia_pmdec` | N (Gaia DR3), mas/yr |
 | `gaia_pmra_err`, `gaia_pmdec_err` | N (Gaia DR3), mas/yr |
 | `gaia_parallax_over_error` | N (Gaia DR3) |

@@ -33,7 +33,7 @@ QUERY_REGIONS = (
      'radius_arcsec': MATCH_RADIUS_ARCSEC},
     {'key': 'gaia', 'label': 'Gaia',
      'help': 'the Gaia match used for the parallax and proper-motion cuts',
-     'radius_arcsec': 5.0},
+     'radius_arcsec': MATCH_RADIUS_ARCSEC},
     {'key': 'wise_beam', 'label': 'WISE beam',
      'help': 'neighbours inside this radius blend into the same WISE source',
      'radius_arcsec': 8.0},
