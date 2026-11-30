@@ -55,6 +55,7 @@ Data/fields/<field>/
 | `zkron_sky` | sky radius, arcsec |
 | `zkron_flag` | bits: 1 no radius, 2 floor, 4 faint cap, 8 truncated, 16 flux ≤ 0; −1 not measured |
 | `zkron_masked` | masked fraction of the Kron aperture |
+| `zkron_culled` | absorbed into another seed's basin by the Kron deblending: no Kron |
 | `zkron_floor_arcsec` | the quadrant's R1 floor |
 | `n_duplicates_dropped` | overlap duplicates dropped from the table |
 
@@ -128,6 +129,7 @@ Every ZTF object with its PS1 match, then every unmatched PS1 object. Values as 
 | `{b}_ztf_kron`, `{b}_ztf_kron_err` | our Kron magnitude and error |
 | `{b}_ztf_kron_masked` | masked fraction of the Kron aperture |
 | `{b}_ztf_kron_rap` | Kron aperture radius, arcsec |
+| `{b}_ztf_culled` | the Kron deblending absorbed the detection into a brighter object's basin (`kron.segment`): no Kron; the filter calls the object a point source |
 | `{b}_ps1_detected` | not forced photometry |
 | `{b}_ps1_psf`, `{b}_ps1_psf_err` | N (`PSFMag`, `PSFMagErr`) |
 | `{b}_ps1_kron`, `{b}_ps1_kron_err` | N (`KronMag`, `KronMagErr`) |

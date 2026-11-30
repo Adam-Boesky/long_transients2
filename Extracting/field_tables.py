@@ -1,15 +1,19 @@
 """Per-field source tables from the per-quadrant ZTF reference products and the PS1 catalog.
 
 Order, per field:
-  1. per band: each quadrant's DAOPhot catalog (`refpsfcat`) with our Kron photometry attached, concatenated over
-     the quadrants, then deduplicated in the overlap strips (the 3200 px reference
-     images are larger than the 3072 x 3080 px quadrants, so neighbouring images overlap by ~1-2');
+  1. per band: each quadrant's DAOPhot catalog (`refpsfcat`), concatenated over the quadrants, then deduplicated in
+     the overlap strips (the 3200 px reference images are larger than the 3072 x 3080 px quadrants, so neighbouring
+     images overlap by ~1-2');
   2. the bands merged into objects: every band pair matched by mutual nearest neighbour at MATCH_ARCSEC, the pairs
      linked into objects (no band order), each object at the S/N-weighted mean position of its detections;
   3. the PS1 stack catalog (`ps1_stack`: our mirror of MAST's stack table, cleaned to one row per object) for the
      partitions under the field, restricted to objects inside some reference image; from the untrimmed partitions, PS1's
      coverage and stack frames around every ZTF and PS1 object (`ps1_neighbourhood`);
   4. objects matched to PS1 by mutual nearest neighbour at MATCH_ARCSEC (`match_ps1`);
+  4b. our Kron photometry (`kron_pass`), per quadrant and band, with psphot-style deblending: every detection whose
+     object matches PS1, and every bright Gaia star, seeds a basin; the other detections are culled by psphot's rule
+     (`kron.cull_peaks`), and an object kept in any band seeds a basin in every band where ZTF detected it; culled
+     detections get no Kron (`zkron_culled`);
   5. the merged table (`merge_tables`): every ZTF object with its match, then every unmatched PS1 object.
 Every step works on one homogeneous table; nothing downstream needs to know about quadrants. A table holds only its
 own data and the row indices of the tables it was made from, never anything about tables made from it.
@@ -44,7 +48,8 @@ M5_SNR = (4.5, 5.5)                # the catalog's 5-sigma depth: median mag of 
                                    # reference pipeline's own MAGLIM medians over 3.0-5.5 and lands ~0.35 mag fainter)
 DEPTH_COLS = ('maglim_header', 'gpctsig', 'medpunc', 'mag_5sigma')   # per image: header MAGLIM, GPCTSIG, MEDPUNC, and the catalog's 5-sigma depth
 PSF_COLS = {'ra': 'ra', 'dec': 'dec', 'xpos': 'x', 'ypos': 'y', 'mag': 'mag', 'sigmag': 'magerr', 'snr': 'snr', 'chi': 'chi', 'sharp': 'sharp', 'flags': 'flags'}
-KRON_COLS = {'mag': 'zkron', 'magerr': 'zkron_err', 'r1': 'zkron_r1', 'r_ap': 'zkron_rap', 'sky_radius': 'zkron_sky', 'flag': 'zkron_flag', 'masked_frac': 'zkron_masked'}
+KRON_COLS = {'mag': 'zkron', 'magerr': 'zkron_err', 'r1': 'zkron_r1', 'r_ap': 'zkron_rap', 'sky_radius': 'zkron_sky', 'flag': 'zkron_flag', 'masked_frac': 'zkron_masked',
+             'culled': 'zkron_culled'}
 
 
 def field_dir(field: int, data_dir: Optional[str] = None) -> str:
@@ -95,15 +100,16 @@ def mutual_nearest(ra1, dec1, ra2, dec2, radius_arcsec: float = MATCH_ARCSEC) ->
 
 # ----------------------------------------------------------------------------------------------- per band, per quadrant
 
-def band_catalog(field: int, ccd: int, qid: int, band: str, data_dir: Optional[str] = None, with_kron: bool = True,
-                 overwrite: bool = False) -> pd.DataFrame:
-    """One quadrant's DAOPhot catalog in one band, with our Kron photometry attached; cached under the field
-    directory."""
+def band_catalog(field: int, ccd: int, qid: int, band: str, data_dir: Optional[str] = None, overwrite: bool = False) -> pd.DataFrame:
+    """One quadrant's DAOPhot catalog in one band (`qrow`: the refpsfcat row), cached under the field directory. Kron
+    photometry is added later (`kron_pass`): its deblending needs the PS1 match."""
     data_dir = data_dir or get_data_path()
     out_dir = os.path.join(field_dir(field, data_dir), 'quadrants')
     path = os.path.join(out_dir, f'ztf_{quadrant_name(ccd, qid)}_{band}.parquet')
     if os.path.exists(path) and not overwrite:
-        cat = pd.read_parquet(path)
+        cat = pd.read_parquet(path).drop(columns=[*KRON_COLS.values(), 'zkron_floor_arcsec'], errors='ignore')
+        if 'qrow' not in cat:
+            cat['qrow'] = np.arange(len(cat))
         if 'sky' not in cat or any(c not in cat for c in DEPTH_COLS):   # a cache from before these columns: add them, keep the rest
             im = load_refimg(refimg_path(os.path.join(data_dir, 'ztf_data'), field, ccd, qid, band))
             if 'sky' not in cat:
@@ -122,6 +128,7 @@ def band_catalog(field: int, ccd: int, qid: int, band: str, data_dir: Optional[s
     cat['mag'] += magzp                                   # refpsfcat magnitudes are instrumental; MAGZP calibrates them (Supplement section 7.3)
     cat['magzp'] = magzp
     cat['ccd'], cat['qid'] = int(ccd), int(qid)
+    cat['qrow'] = np.arange(len(cat))
     im = load_refimg(refimg_path(ztf_dir, field, ccd, qid, band))
     if abs(im.zero_point - magzp) > 1e-6 or im.header.get('NMATCHES') != hdul_nmatches:   # the deep references are rebuilt on a rolling basis
         raise RuntimeError(f'{refimg_path(ztf_dir, field, ccd, qid, band, "refpsfcat")}: catalog and image come from different reference builds '
@@ -133,13 +140,6 @@ def band_catalog(field: int, ccd: int, qid: int, band: str, data_dir: Optional[s
     cat['sky'] = residual_sky(im, cat.x.values, cat.y.values)
     for c, v in image_depth(im.header, cat.mag.values, cat.snr.values).items():
         cat[c] = v
-    if with_kron:
-        frame = kron.prepare(im, cat.ra.values, cat.dec.values)
-        kron.moment_floor(frame, np.nan_to_num(cat.snr.values, nan=0.0))
-        res = kron.kron_photometry(frame)
-        for src, col in KRON_COLS.items():
-            cat[col] = res[src].values
-        cat['zkron_floor_arcsec'] = frame.r_min * im.pixel_scale
     os.makedirs(out_dir, exist_ok=True)
     cat.to_parquet(path)
     return cat
@@ -538,6 +538,7 @@ def merge_tables(bands: Dict[str, pd.DataFrame], obj: pd.DataFrame, ps1: pd.Data
             f'{b}_ztf_flags': np.nan_to_num(take('flags'), nan=0).astype(np.int16),
             f'{b}_ztf_kron': take('zkron'), f'{b}_ztf_kron_err': take('zkron_err'),
             f'{b}_ztf_kron_masked': take('zkron_masked').astype(np.float32), f'{b}_ztf_kron_rap': take('zkron_rap').astype(np.float32),
+            f'{b}_ztf_culled': np.nan_to_num(take('zkron_culled'), nan=0).astype(bool),
         })
         cols[f'{b}_ps1_detected'] = from_ps1(ps1[f'{b}_detected'].values.astype(bool), False)
         for kind, col in (('psf', 'PSFMag'), ('psf_err', 'PSFMagErr'), ('kron', 'KronMag'), ('kron_err', 'KronMagErr'),
@@ -579,24 +580,164 @@ def match_ps1(obj: pd.DataFrame, ps1: pd.DataFrame, radius_arcsec: float = MATCH
     return pd.DataFrame({'ztf_obj': k, 'ps1': j[k], 'sep_arcsec': sep[k]})
 
 
+# ----------------------------------------------------------------------------------------------- Kron
+
+def bright_star_table(field: int, ref: pd.DataFrame, data_dir: Optional[str] = None) -> pd.DataFrame:
+    """The field's bright Gaia stars (the filter's mask stars: `filter_field.bright_stars`) with their mask radii, the
+    seeds of the stars' basins (`kron.segment`)."""
+    from Source_Analysis import filter_field as ff
+    gaia = ff.gaia_field(field, data_dir, box=ff.field_box(ref, pad_deg=ff.GAIA_PAD_DEG))
+    stars = ff.bright_stars(field, data_dir, gaia=gaia)
+    return stars.assign(radius_arcsec=ff.bright_star_radius(stars.phot_g_mean_mag.values))
+
+
+def _kron_cache(field, ccd, qid, band, data_dir, kind):
+    return os.path.join(field_dir(field, data_dir), 'quadrants', f'{kind}_{quadrant_name(ccd, qid)}_{band}.parquet')
+
+
+def _digest(*arrays) -> str:
+    import hashlib
+    h = hashlib.sha1()
+    for a in arrays:
+        h.update(np.ascontiguousarray(a).tobytes())
+    return h.hexdigest()
+
+
+def _quadrant_rows(cat: pd.DataFrame, band_tab: pd.DataFrame, ccd: int, qid: int) -> np.ndarray:
+    """For each row of a quadrant's catalog, its row in the deduplicated band table: itself if kept, else (a duplicate
+    dropped in an overlap strip) the kept twin within MATCH_ARCSEC; -1 if none."""
+    out = np.full(len(cat), -1)
+    mine = np.flatnonzero((band_tab.ccd.values == ccd) & (band_tab.qid.values == qid))
+    out[band_tab.qrow.values[mine]] = mine
+    lost = np.flatnonzero(out < 0)
+    if len(lost):
+        d, j = cKDTree(sky_xyz(band_tab.ra.values, band_tab.dec.values)).query(sky_xyz(cat.ra.values[lost], cat.dec.values[lost]))
+        ok = chord_to_arcsec(d) < MATCH_ARCSEC
+        out[lost[ok]] = j[ok]
+    return out
+
+
+def _cull_job(args):
+    """Pass 1 for one quadrant and band: which detections survive psphot's culling, with the in_both detections always
+    kept. Cached, keyed by its inputs."""
+    field, ccd, qid, band, data_dir, inboth, stars, overwrite = args
+    path = _kron_cache(field, ccd, qid, band, data_dir, 'cull')
+    key = _digest(inboth, stars[['ra', 'dec', 'radius_arcsec']].values)
+    if os.path.exists(path) and not overwrite:
+        old = pd.read_parquet(path)
+        if old.attrs.get('key') == key or ('key' in old and old.key.iloc[0] == key):
+            return old.kept.values
+    cat = band_catalog(field, ccd, qid, band, data_dir)
+    im = load_refimg(refimg_path(os.path.join(data_dir or get_data_path(), 'ztf_data'), field, ccd, qid, band))
+    fr = kron.prepare(im, cat.ra.values, cat.dec.values, do_segment=False)
+    sm, rms = kron.segmentation_image(fr)
+    kept = kron.cull_peaks(fr, sm, rms, inboth, ~inboth, stars) | (inboth & fr.inside)
+    pd.DataFrame({'kept': kept, 'key': key}).to_parquet(path + '.part'); os.replace(path + '.part', path)
+    return kept
+
+
+def _kron_job(args):
+    """Pass 2 for one quadrant and band: the culling segmentation seeded at `seeds` and the stars, then Kron for every
+    detection it does not cull. Cached, keyed by its inputs."""
+    field, ccd, qid, band, data_dir, seeds, stars, overwrite = args
+    path = _kron_cache(field, ccd, qid, band, data_dir, 'kron')
+    key = _digest(seeds, stars[['ra', 'dec', 'radius_arcsec']].values)
+    if os.path.exists(path) and not overwrite:
+        old = pd.read_parquet(path)
+        if 'key' in old and old.key.iloc[0] == key:
+            return old.drop(columns='key')
+    cat = band_catalog(field, ccd, qid, band, data_dir)
+    im = load_refimg(refimg_path(os.path.join(data_dir or get_data_path(), 'ztf_data'), field, ccd, qid, band))
+    fr = kron.prepare(im, cat.ra.values, cat.dec.values, seeds=seeds, stars=stars)
+    kron.moment_floor(fr, np.nan_to_num(cat.snr.values, nan=0.0), blended=fr.culled)
+    res = kron.kron_photometry(fr)
+    out = pd.DataFrame({col: res[src].values for src, col in KRON_COLS.items()})
+    out['zkron_culled'] = out['zkron_culled'].astype(bool)
+    out['zkron_floor_arcsec'] = fr.r_min * im.pixel_scale
+    out.assign(key=key).to_parquet(path + '.part'); os.replace(path + '.part', path)
+    return out
+
+
+def kron_pass(field: int, bands: Dict[str, pd.DataFrame], obj: pd.DataFrame, matches: pd.DataFrame, stars: pd.DataFrame,
+              data_dir: Optional[str] = None, n_jobs: int = 1, overwrite: bool = False) -> Dict[str, pd.DataFrame]:
+    """Kron photometry (KRON_COLS) on the band tables, in two passes over the reference images. Pass 1: on each image,
+    psphot's culling (`kron.cull_peaks`) of the detections whose object has no PS1 match, with the matched ones and the
+    `stars` always kept. Pass 2: the segmentation (`kron.segment`) seeded at every matched detection, every detection
+    whose object survived pass 1 in any band, and the stars' cores; every other detection is culled (absorbed into
+    the basin it lies in: `zkron_culled`, no Kron). Each image's own catalog seeds it, duplicates in the overlap
+    strips included; the band tables take the row they kept. Returns the band tables with the Kron columns."""
+    matched = np.zeros(len(obj), bool); matched[matches.ztf_obj.values] = True
+    row_obj = {}
+    for b in BANDS:                                                          # band-table row -> object
+        ro = np.full(len(bands[b]), -1); has = obj[f'{b}_idx'].values >= 0
+        ro[obj[f'{b}_idx'].values[has]] = np.flatnonzero(has); row_obj[b] = ro
+    images = [(b, ccd, qid) for b in BANDS for ccd, qid in sorted(set(zip(bands[b].ccd.values, bands[b].qid.values)))]
+    rows = {}
+    for b, ccd, qid in images:
+        q = _quadrant_rows(band_catalog(field, ccd, qid, b, data_dir), bands[b], ccd, qid)
+        o = np.where(q >= 0, row_obj[b][np.clip(q, 0, None)], -1)
+        rows[(b, ccd, qid)] = (q, o)
+    run = _pool_map(n_jobs)
+    kept = run(_cull_job, [(field, ccd, qid, b, data_dir, (rows[(b, ccd, qid)][1] >= 0) & matched[np.clip(rows[(b, ccd, qid)][1], 0, None)],
+                            stars, overwrite) for b, ccd, qid in images])
+    kept_any = np.zeros(len(obj), bool)
+    for (b, ccd, qid), k in zip(images, kept):
+        o = rows[(b, ccd, qid)][1]
+        kept_any[o[k & (o >= 0)]] = True
+    seeds = []
+    for (b, ccd, qid), k in zip(images, kept):
+        o = rows[(b, ccd, qid)][1]
+        seeds.append(k | ((o >= 0) & kept_any[np.clip(o, 0, None)]))
+    res = run(_kron_job, [(field, ccd, qid, b, data_dir, s, stars, overwrite) for (b, ccd, qid), s in zip(images, seeds)])
+    out = {}
+    for b in BANDS:
+        tab = bands[b].copy()
+        cols = {c: np.full(len(tab), np.nan) for c in [*KRON_COLS.values(), 'zkron_floor_arcsec']}
+        cols['zkron_culled'] = np.zeros(len(tab), bool)
+        for (bb, ccd, qid), r in zip(images, res):
+            if bb != b:
+                continue
+            q = rows[(b, ccd, qid)][0]
+            own = np.flatnonzero((q >= 0) & (tab.ccd.values[np.clip(q, 0, None)] == ccd) & (tab.qid.values[np.clip(q, 0, None)] == qid))
+            for c in cols:                                                   # only the rows this image kept in the band table
+                cols[c][q[own]] = r[c].values[own]
+        for c, v in cols.items():
+            tab[c] = v
+        tab['zkron_flag'] = np.nan_to_num(tab['zkron_flag'], nan=-1).astype(int)
+        out[b] = tab
+    return out
+
+
+def _pool_map(n_jobs: int):
+    def run(fn, jobs):
+        if n_jobs > 1:
+            from multiprocessing import get_context
+            with get_context('fork').Pool(n_jobs, maxtasksperchild=1) as pool:
+                return pool.map(fn, jobs, chunksize=1)
+        return [fn(j) for j in jobs]
+    return run
+
+
 # ----------------------------------------------------------------------------------------------- driver
 
 def build_field(field: int, quadrants: Sequence[Tuple[int, int]], data_dir: Optional[str] = None, overwrite: bool = False, n_jobs: int = 1):
     """Steps 1 to 5 for one field. Writes ztf_<b>.parquet, ztf.parquet, ps1.parquet and merged.parquet under the field
-    directory and returns (bands, ztf, ps1, merged). Each table holds only its own data plus the row indices of the
+    directory and returns (bands, ztf, ps1, merged). The Kron pass reads the field's Gaia table (`filter_field.gaia_field`). Each table holds only its own data plus the row indices of the
     tables it was made from (`{b}_idx` on ztf, `ztf_idx` / `ps1_idx` on merged)."""
     out = field_dir(field, data_dir)
     os.makedirs(out, exist_ok=True)
     bands = {b: field_band(field, quadrants, b, data_dir, n_jobs=n_jobs, overwrite=overwrite) for b in BANDS}
-    for b, cat in bands.items():
-        cat.to_parquet(os.path.join(out, f'ztf_{b}.parquet'))
     obj = merge_bands(bands)
     full = ps1_partitions(field, quadrants, data_dir)
     cov = ztf_coverage(np.r_[obj.ra.values, full.ra.values], np.r_[obj.dec.values, full.dec.values], field, quadrants, data_dir, n_jobs)   # one sweep over the images for both
     obj = pd.concat([obj.reset_index(drop=True), cov.iloc[:len(obj)].drop(columns='on_image').reset_index(drop=True)], axis=1)
     ps1, ps1_full = ps1_field(field, quadrants, data_dir, n_jobs=n_jobs, full=full, cov=cov.iloc[len(obj):].reset_index(drop=True))
     obj = pd.concat([obj, ps1_neighbourhood(obj.ra.values, obj.dec.values, ps1_full)], axis=1)   # what PS1 has at each ZTF object
-    merged = merge_tables(bands, obj, ps1, match_ps1(obj, ps1))
+    matches = match_ps1(obj, ps1)
+    bands = kron_pass(field, bands, obj, matches, bright_star_table(field, obj, data_dir), data_dir, n_jobs=n_jobs, overwrite=overwrite)
+    for b, cat in bands.items():
+        cat.to_parquet(os.path.join(out, f'ztf_{b}.parquet'))
+    merged = merge_tables(bands, obj, ps1, matches)
     obj.to_parquet(os.path.join(out, 'ztf.parquet'))
     ps1.to_parquet(os.path.join(out, 'ps1.parquet'))
     merged.to_parquet(os.path.join(out, 'merged.parquet'))

@@ -2,8 +2,10 @@
 so the ZTF Kron magnitudes are an independent measurement that can be compared with PS1's afterwards.
 
 Per image: background and per-pixel noise, a copy smoothed by 0.9 sigma_PSF (used only for the radius), and a
-segmentation seeded at the known positions (marker watershed on the smoothed image above threshold), so deblending
-follows the catalog and every position owns a segment. The floor on the radius is the median plain first moment,
+segmentation that mirrors psphot's deblending (`segment`): a compact marker watershed of a 0.6 sigma_PSF-smoothed copy
+above 1 sigma, seeded at the positions the caller keeps (`seeds`) and at the cores of bright stars; a position that is
+not a seed is absorbed into the basin it lies in (no Kron of its own, `culled`), and leftover above-threshold positions
+get basins in a second pass. Which positions to keep is the caller's choice; `cull_peaks` is psphot's rule for it. The floor on the radius is the median plain first moment,
 inside a 4 sigma_PSF window, of every source with S/N >= 2 PSF_SN_LIM. Per source, twice:
   window W   = the sky radius (log-spaced annuli, robust median profile, stop where the slope flattens below the sky
                model's sigma or the profile reaches the sky) on the first pass, then
@@ -28,6 +30,8 @@ References
   Beucher & Meyer 1993, in Mathematical Morphology in Image Processing, ch. 12: marker-controlled watershed, as
     implemented in skimage.segmentation.watershed and used by photutils.segmentation.deblend_sources.
   Bertin & Arnouts 1996, A&AS 117, 393: the filtered-image threshold convention for the segmentation mask.
+  Neubert & Protzel 2014, ICPR, 996: the compact watershed (skimage `compactness`).
+  IPP:psModules/src/objects/pmFootprintCullPeaks.c and psphot/src/psphotCullPeaks.c: the peak culling (`cull_peaks`).
 Differences from psphot that remain: neighbours are masked by segment rather than removed by subtracting their fitted
 models, and the surface-brightness window, faint cap and floor are evaluated in this image's own units.
 """
@@ -38,7 +42,7 @@ import numpy as np
 import pandas as pd
 import sep
 from numba import njit
-from scipy.ndimage import gaussian_filter
+from scipy.ndimage import find_objects, gaussian_filter, label as nd_label
 from skimage.segmentation import watershed
 
 from .images import Image
@@ -76,7 +80,11 @@ SMOOTH_SIGMA_PSF = 0.9      # smoothing sigma in units of sigma_PSF (psphot.conf
 SMOOTH_TRUNCATE = 2.0       # kernel truncated at this many sigma (psphot.config KRON_SMOOTH_NSIGMA)
 FAINT_PEAK_SNR = 10.0       # below this peak S/N, R1 is capped at the window (psphotKronRadiusMeasure: sqrt(detValue) < 10)
 FLOOR_SNR = 40.0            # sources with S/N above this set the floor (psphotSourceStats.c: 2 * PSF_SN_LIM, PSF_SN_LIM = 20)
-SEG_THRESH_SIGMA = 1.0      # pixels above this many sigma (smoothed image) belong to a segment (our choice; cf. DETECT_THRESH)
+SEG_THRESH_SIGMA = 1.0      # pixels above this many sigma (segmentation image) belong to a segment; psphot's footprints (FOOTPRINT_CULL_NSIGMA_MIN = 1)
+SEG_SMOOTH_SIGMA_PSF = 0.6  # segmentation image smoothed by this many sigma_PSF (tuned by eye on field 860)
+SEG_COMPACTNESS = 0.01      # compact watershed, in units of the segmentation image's rms per pixel of distance (tuned on field 860)
+CULL_NSIGMA = 4.0           # a peak survives culling if it stands this many sigma above its saddle to every brighter kept peak (FOOTPRINT_CULL_NSIGMA_DELTA)
+STAR_CORE_TOUCH_PX = 3.0    # a bright star's masked core is the masked blob inside its mask circle that comes within this of its position
 SKY_NSTEP = 25              # sky-radius profile: log-spaced annuli from 4 sigma_PSF to MAX_RADIUS (psphotRadialProfileWings.c NSTEP)
 SKY_MIN_DR_ARCSEC = 0.5     # minimum annulus width (psphotRadialProfileWings.c MIN_DR = 2 PS1 px)
 SKY_NSIGMA = 1.0            # profile has reached the sky when its annular median is within this many sigma of zero (NSIGMA = 1.0)
@@ -91,7 +99,7 @@ class KronFrame:
     smooth: np.ndarray       # sub smoothed, padded
     var: np.ndarray          # per-pixel variance, padded
     bad: np.ndarray          # bad pixels, padded
-    segmap: np.ndarray       # 0 = sky, k = source k-1 (into the positions given to `prepare`), padded
+    segmap: np.ndarray       # 0 = sky, k = source k-1 (into the positions given to `prepare`), > n a bright star's basin, padded
     pad: int
     x: np.ndarray            # padded pixel coordinates of the sources
     y: np.ndarray
@@ -101,10 +109,14 @@ class KronFrame:
     sigma_smooth: float      # per-pixel rms of the smoothed image
     sky_slope_min: float     # rms of the background model (psphot.config SKY_SLOPE_MIN: "the sigma of the sky model")
     r_min: float = np.nan    # floor on R1 (px)
+    culled: Optional[np.ndarray] = None   # positions absorbed into another seed's basin: no Kron of their own
 
 
-def prepare(image: Image, ra: np.ndarray, dec: np.ndarray) -> KronFrame:
-    """Background, noise, smoothed copy (psphotKronIterateReadout: psImageSmoothNoMask) and a catalog-seeded segmentation."""
+def prepare(image: Image, ra: np.ndarray, dec: np.ndarray, seeds: Optional[np.ndarray] = None, stars: Optional[pd.DataFrame] = None,
+            do_segment: bool = True) -> KronFrame:
+    """Background, noise, smoothed copy (psphotKronIterateReadout: psImageSmoothNoMask) and the segmentation (`segment`)
+    seeded at `seeds` (boolean over the positions; default every position) and the `stars` cores; `do_segment=False`
+    leaves the segmap empty (for `cull_peaks`, which needs only the pixels)."""
     bkg = background(image)
     bad = image.bad
     back = bkg.back()
@@ -114,9 +126,8 @@ def prepare(image: Image, ra: np.ndarray, dec: np.ndarray) -> KronFrame:
     sigma_psf = image.fwhm_px / 2.3548
     smooth = gaussian_filter(sub, SMOOTH_SIGMA_PSF * sigma_psf, truncate=SMOOTH_TRUNCATE).astype(np.float64)
     sigma_sky = float(bkg.globalrms)
-    rstd = lambda a: float(1.4826 * np.nanmedian(np.abs(a - np.nanmedian(a))))
-    sigma_smooth = rstd(smooth[~bad])
-    sky_slope_min = rstd(back[~bad])
+    sigma_smooth = _rstd(smooth[~bad])
+    sky_slope_min = _rstd(back[~bad])
 
     # pad every array by the largest possible cutout so edge sources get centred, in-bounds cutouts; padding is masked
     pad = int(np.ceil(KRON_FACTOR * MAX_RADIUS_ARCSEC / image.pixel_scale)) + 2
@@ -124,21 +135,128 @@ def prepare(image: Image, ra: np.ndarray, dec: np.ndarray) -> KronFrame:
     x, y = (np.asarray(v, float) + pad for v in image.wcs.world_to_pixel_values(np.asarray(ra, float), np.asarray(dec, float)))
     ny, nx = image.shape
     inside = np.isfinite(x) & np.isfinite(y) & (x >= pad) & (x < nx + pad) & (y >= pad) & (y < ny + pad)
+    frame = KronFrame(image=image, sub=P(sub, 0.0), smooth=P(smooth, 0.0), var=P(var, np.nan), bad=P(bad, True),
+                      segmap=np.zeros((ny + 2 * pad, nx + 2 * pad), np.int32), pad=pad, x=x, y=y, inside=inside, sigma_psf=sigma_psf,
+                      sigma_sky=sigma_sky, sigma_smooth=sigma_smooth, sky_slope_min=sky_slope_min)
+    if do_segment:
+        segment(frame, np.ones(len(x), bool) if seeds is None else seeds, stars)
+    return frame
 
-    # Marker-controlled watershed (Beucher & Meyer 1993; skimage), as photutils' deblend_sources does but with the
-    # catalog positions as markers: every above-threshold pixel drains to the known position whose basin it is in.
-    smooth_p, bad_p = P(smooth, 0.0), P(bad, True)
-    markers = np.zeros(smooth_p.shape, np.int32)
-    xi, yi = np.round(x[inside]).astype(int), np.round(y[inside]).astype(int)
-    ids = np.flatnonzero(inside) + 1
-    markers[yi, xi] = np.where(markers[yi, xi] == 0, ids, markers[yi, xi])     # first source wins a shared pixel
-    above = (smooth_p > SEG_THRESH_SIGMA * sigma_smooth) & ~bad_p
-    above[yi, xi] = True
-    segmap = watershed(-smooth_p, markers, mask=above).astype(np.int32)
 
-    return KronFrame(image=image, sub=P(sub, 0.0), smooth=smooth_p, var=P(var, np.nan), bad=bad_p, segmap=segmap, pad=pad,
-                     x=x, y=y, inside=inside, sigma_psf=sigma_psf, sigma_sky=sigma_sky, sigma_smooth=sigma_smooth,
-                     sky_slope_min=sky_slope_min)
+def _rstd(a: np.ndarray) -> float:
+    return float(1.4826 * np.nanmedian(np.abs(a - np.nanmedian(a))))
+
+
+# ----------------------------------------------------------------------------------------------- segmentation
+
+def segmentation_image(frame: KronFrame) -> Tuple[np.ndarray, float]:
+    """(the padded background-subtracted image smoothed by SEG_SMOOTH_SIGMA_PSF sigma_PSF, its robust per-pixel rms over
+    usable pixels): what the footprints, the culling and the watershed all work on."""
+    sm = gaussian_filter(frame.sub, SEG_SMOOTH_SIGMA_PSF * frame.sigma_psf, truncate=SMOOTH_TRUNCATE)
+    return sm, _rstd(sm[~frame.bad])
+
+
+def _pixel(frame: KronFrame) -> Tuple[np.ndarray, np.ndarray]:
+    return np.round(np.nan_to_num(frame.x)).astype(int), np.round(np.nan_to_num(frame.y)).astype(int)
+
+
+def _star_pixels(frame: KronFrame, stars: Optional[pd.DataFrame]) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Padded pixel positions and mask radii (px) of the `stars` (columns ra, dec, radius_arcsec) on the image,
+    brightest (largest radius) first."""
+    if stars is None or not len(stars):
+        return np.zeros(0), np.zeros(0), np.zeros(0)
+    s = stars.sort_values('radius_arcsec', ascending=False)
+    sx, sy = (np.asarray(v, float) + frame.pad for v in frame.image.wcs.world_to_pixel_values(s.ra.values, s.dec.values))
+    ny, nx = frame.image.shape
+    on = np.isfinite(sx) & np.isfinite(sy) & (sx >= frame.pad) & (sy >= frame.pad) & (sx < nx + frame.pad) & (sy < ny + frame.pad)
+    return sx[on], sy[on], s.radius_arcsec.values[on] / frame.image.pixel_scale
+
+
+def cull_peaks(frame: KronFrame, sm: np.ndarray, rms: float, always: np.ndarray, candidates: np.ndarray,
+               stars: Optional[pd.DataFrame] = None, nsigma: float = CULL_NSIGMA) -> np.ndarray:
+    """psphot's peak culling (IPP:psModules/src/objects/pmFootprintCullPeaks.c), on the segmentation image `sm`.
+    Footprints are the connected pixels above SEG_THRESH_SIGMA rms. The `candidates` are taken brightest first; one is
+    culled if the connected region above max(peak - nsigma sigma, SEG_THRESH_SIGMA rms) that holds it, within its
+    footprint, also holds a brighter kept peak, by any path. Kept peaks: the `always` positions (never culled), the
+    stars' positions (brighter than anything) and the candidates kept so far. sigma is the pixel noise at the peak,
+    scaled to the smoothed image. Returns the boolean `kept` over the positions (False outside `candidates`)."""
+    n = len(frame.x); ins = frame.inside
+    xi, yi = _pixel(frame)
+    peak = np.full(n, np.nan); peak[ins] = sm[yi[ins], xi[ins]]
+    v = np.full(n, np.nan); v[ins] = frame.var[yi[ins], xi[ins]]
+    sig = np.sqrt(np.where(np.isfinite(v), v, frame.sigma_sky ** 2)) * rms / frame.sigma_sky
+    fp, _ = nd_label((sm > SEG_THRESH_SIGMA * rms) & ~frame.bad)
+    boxes = find_objects(fp)
+    fid = np.zeros(n, np.int64); fid[ins] = fp[yi[ins], xi[ins]]
+    kept_in = {}                                                   # footprint -> [(x, y, peak)] of its kept peaks
+    for k in np.flatnonzero(np.asarray(always, bool) & ins & (fid > 0)):
+        kept_in.setdefault(fid[k], []).append((xi[k], yi[k], peak[k]))
+    sx, sy, _ = _star_pixels(frame, stars)
+    for x_, y_ in zip(np.round(sx).astype(int), np.round(sy).astype(int)):
+        if fp[y_, x_] > 0:
+            kept_in.setdefault(fp[y_, x_], []).append((x_, y_, np.inf))
+    keep = np.zeros(n, bool)
+    cand = np.flatnonzero(ins & np.asarray(candidates, bool))
+    for k in cand[np.argsort(-np.nan_to_num(peak[cand], nan=-np.inf), kind='stable')]:
+        f_ = fid[k]
+        if f_ == 0:                                                # below the footprint threshold: nothing to be culled into
+            keep[k] = True; continue
+        brighter = [(x_, y_) for x_, y_, pk in kept_in.get(f_, []) if pk > peak[k]]
+        if brighter:
+            sl = boxes[f_ - 1]
+            region, _ = nd_label((sm[sl] > max(peak[k] - nsigma * sig[k], SEG_THRESH_SIGMA * rms)) & (fp[sl] == f_))
+            mine = region[yi[k] - sl[0].start, xi[k] - sl[1].start]
+            if mine > 0 and any(region[y_ - sl[0].start, x_ - sl[1].start] == mine for x_, y_ in brighter):
+                continue
+        keep[k] = True
+        kept_in.setdefault(f_, []).append((xi[k], yi[k], peak[k]))
+    return keep
+
+
+def segment(frame: KronFrame, seeds: np.ndarray, stars: Optional[pd.DataFrame] = None,
+            sm: Optional[np.ndarray] = None, rms: Optional[float] = None) -> np.ndarray:
+    """The segmentation, set on the frame (`frame.segmap`, `frame.culled`). A compact marker watershed
+    (SEG_COMPACTNESS) of the segmentation image over its pixels above SEG_THRESH_SIGMA rms, with markers at the `seeds`
+    (label k + 1) and at each bright star's core (label n + 1 + its rank, brightest first): the masked blob inside the
+    star's mask circle that comes within STAR_CORE_TOUCH_PX of its position, never pixels a brighter star took; without
+    one, the unmasked pixels within STAR_CORE_TOUCH_PX. A position that is not a seed and lies in a basin is absorbed
+    (`culled`: no Kron). Above-threshold positions left in no basin get their own in a second watershed of the
+    unclaimed pixels. Returns `culled`."""
+    if sm is None:
+        sm, rms = segmentation_image(frame)
+    n = len(frame.x); ins = frame.inside; seeds = np.asarray(seeds, bool) & ins
+    xi, yi = _pixel(frame)
+    above = (sm > SEG_THRESH_SIGMA * rms) & ~frame.bad
+    markers = np.zeros(sm.shape, np.int32)
+    k = np.flatnonzero(seeds)
+    markers[yi[k[::-1]], xi[k[::-1]]] = k[::-1] + 1                # the first seed wins a shared pixel
+    claimed = np.zeros(sm.shape, bool)
+    sx, sy, sr = _star_pixels(frame, stars)
+    for rank, (x, y, R) in enumerate(zip(sx, sy, sr)):
+        x0, x1 = int(np.floor(x - R)), int(np.ceil(x + R)) + 1
+        y0, y1 = int(np.floor(y - R)), int(np.ceil(y + R)) + 1
+        sl = (slice(max(y0, 0), min(y1, sm.shape[0])), slice(max(x0, 0), min(x1, sm.shape[1])))
+        yy, xx = np.ogrid[sl[0].start:sl[0].stop, sl[1].start:sl[1].stop]
+        r2 = (xx - x) ** 2 + (yy - y) ** 2
+        disc, near = r2 <= R * R, r2 <= STAR_CORE_TOUCH_PX ** 2
+        blob, _ = nd_label(frame.bad[sl] & disc)
+        ids = np.unique(blob[near & (blob > 0)])
+        core = np.isin(blob, ids[ids > 0]) & ~claimed[sl]
+        if not core.any():
+            core = near & disc & ~frame.bad[sl] & ~claimed[sl]
+        if core.any():
+            markers[sl][core] = n + 1 + rank; above[sl][core] = True; claimed[sl][core] = True
+    above[yi[k], xi[k]] = True
+    seg = watershed(-sm, markers, mask=above, compactness=SEG_COMPACTNESS * rms).astype(np.int32)
+    at = np.zeros(n, np.int64); at[ins] = seg[yi[ins], xi[ins]]
+    culled = ins & ~seeds & (at > 0)
+    second = ins & ~seeds & (at == 0) & above[yi.clip(0, sm.shape[0] - 1), xi.clip(0, sm.shape[1] - 1)]
+    if second.any():
+        k2 = np.flatnonzero(second); m2 = np.zeros(sm.shape, np.int32); m2[yi[k2[::-1]], xi[k2[::-1]]] = k2[::-1] + 1
+        free = seg == 0
+        seg = np.where(free, watershed(-sm, m2, mask=above & free, compactness=SEG_COMPACTNESS * rms).astype(np.int32), seg)
+    frame.segmap, frame.culled = seg, culled
+    return culled
 
 
 def _cutout(frame: KronFrame, k: int, half: int):
@@ -440,17 +558,43 @@ def measure_all(frame: KronFrame, idx: np.ndarray) -> pd.DataFrame:
 
 
 def kron_photometry(frame: KronFrame, which: Optional[np.ndarray] = None) -> pd.DataFrame:
-    """`measure` for every source (or those in the boolean `which`), through the compiled loop (`measure_all`), with
-    magnitudes. Radii and windows in arcsec."""
+    """`measure` for every source (or those in the boolean `which`) not culled by the segmentation, through the
+    compiled loop (`measure_all`), with magnitudes. Radii and windows in arcsec. A source owns the basin at its
+    position: its own seed's, or, where it shares one (a seed hidden under another at the same pixel, a star's core),
+    that basin, measured in turn with each owner's neighbours masked."""
     if not np.isfinite(frame.r_min):
         raise ValueError('call moment_floor(frame, snr) first')
     n = len(frame.x)
-    idx = np.flatnonzero(which) if which is not None else np.arange(n)
-    out = measure_all(frame, idx).reindex(np.arange(n))
+    want = np.ones(n, bool) if which is None else np.asarray(which, bool).copy()
+    if frame.culled is not None:
+        want &= ~frame.culled
+    idx = np.flatnonzero(want)
+    xi, yi = _pixel(frame)
+    at = np.zeros(len(idx), np.int64); ok = frame.inside[idx]; at[ok] = frame.segmap[yi[idx[ok]], xi[idx[ok]]]
+    own = pd.DataFrame({'k': idx, 'L': at})
+    own['round'] = np.where(own.L.values > 0, own.groupby('L').cumcount().values, 0)
+    if (own['round'] == 0).all() and (own.L.values[own.L.values > 0] == own.k.values[own.L.values > 0] + 1).all():
+        res = measure_all(frame, idx)                              # every source owns its own seed's basin
+    else:
+        base = (n + 1 + np.arange(frame.segmap.max() + 1)).astype(np.int32)   # every label someone else's ...
+        base[0] = 0
+        parts = []
+        for _, g in own.groupby('round'):
+            lut = base.copy(); mine = g[g.L > 0]
+            lut[mine.L.values] = (mine.k.values + 1).astype(np.int32)       # ... except the basins this round's sources own
+            parts.append(measure_all(_with_segmap(frame, lut[frame.segmap]), g.k.values))
+        res = pd.concat(parts)
+    out = res.reindex(np.arange(n))
     out['flag'] = out['flag'].fillna(-1).astype(int)
     for c in ('sky_radius', 'window', 'r1', 'r_ap'):
         out[c] *= frame.image.pixel_scale
     mag, magerr = img_flux_to_ab_mag(out['flux'].values, frame.image.zero_point, fluxerr=out['fluxerr'].values)
     out['mag'] = np.where(out['flux'].values > 0, mag, np.nan)
     out['magerr'] = np.where(out['flux'].values > 0, magerr, np.nan)
+    out['culled'] = frame.culled if frame.culled is not None else np.zeros(n, bool)
     return out
+
+
+def _with_segmap(frame: KronFrame, segmap: np.ndarray) -> KronFrame:
+    from dataclasses import replace
+    return replace(frame, segmap=np.ascontiguousarray(segmap))

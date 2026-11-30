@@ -1,5 +1,6 @@
 """kron.measure_all (the compiled loop) against the per-source reference functions."""
 import numpy as np
+import pandas as pd
 import pytest
 from astropy.io import fits
 from astropy.wcs import WCS
@@ -50,3 +51,48 @@ def test_kron_photometry_runs_a_subset_and_reports_the_rest_unmeasured(frame):
     out = kron.kron_photometry(frame, which)
     assert len(out) == len(frame.x) and np.isfinite(out['mag'].values[:5]).any() and out['flag'].values[5:].tolist() == [-1] * (len(frame.x) - 5)
     assert np.isnan(out['mag'].values[5:]).all()
+
+
+def _image(data, w):
+    return Image(band='r', name='synthetic', data=data.astype(np.float32), wcs=w, zero_point=26.0, fwhm_px=2.4, pixel_scale=1.0, gain=6.0,
+                 mag_limit=None, header=fits.Header())
+
+
+@pytest.fixture(scope='module')
+def galaxy_and_peaks():
+    """A broad galaxy with a faint bump on its flank (inside its light) and a separate faint star well away from it."""
+    rng = np.random.default_rng(5)
+    ny = nx = 200
+    yy, xx = np.mgrid[0:ny, 0:nx]
+    g = lambda x, y, f, s: f / (2 * np.pi * s ** 2) * np.exp(-((xx - x) ** 2 + (yy - y) ** 2) / (2 * s ** 2))
+    data = rng.normal(100.0, 2.0, (ny, nx)) + g(100, 100, 2e5, 6.0) + g(104, 100, 150, 1.0) + g(40, 40, 3e3, 1.0)
+    w = WCS(naxis=2); w.wcs.ctype = ['RA---TAN', 'DEC--TAN']; w.wcs.crval = [10.0, 20.0]; w.wcs.crpix = [nx / 2, ny / 2]; w.wcs.cdelt = [-1.0 / 3600, 1.0 / 3600]
+    ra, dec = w.pixel_to_world_values(np.array([100.0, 104.0, 40.0]), np.array([100.0, 100.0, 40.0]))
+    return _image(data, w), ra, dec
+
+
+def test_peak_culling_drops_a_bump_inside_brighter_light_and_keeps_a_separate_source(galaxy_and_peaks):
+    im, ra, dec = galaxy_and_peaks
+    fr = kron.prepare(im, ra, dec, do_segment=False)
+    sm, rms = kron.segmentation_image(fr)
+    always = np.array([True, False, False])
+    kept = kron.cull_peaks(fr, sm, rms, always, ~always)
+    assert list(kept) == [False, False, True]                      # the bump goes; the separate star stays; `always` is not a candidate
+
+
+def test_the_segmentation_absorbs_non_seeds_and_kron_skips_them(galaxy_and_peaks):
+    im, ra, dec = galaxy_and_peaks
+    fr = kron.prepare(im, ra, dec, seeds=np.array([True, False, True]))
+    assert list(fr.culled) == [False, True, False]
+    kron.moment_floor(fr, np.full(3, 100.0), blended=fr.culled)
+    out = kron.kron_photometry(fr)
+    assert np.isfinite(out.mag[0]) and np.isfinite(out.mag[2]) and np.isnan(out.mag[1]) and list(out.culled) == [False, True, False]
+
+
+def test_a_bright_star_core_seeds_its_own_basin(galaxy_and_peaks):
+    im, ra, dec = galaxy_and_peaks
+    data = im.data.copy(); data[97:104, 97:104] = np.nan                    # the galaxy's saturated core, masked
+    star = pd.DataFrame({'ra': [ra[0]], 'dec': [dec[0]], 'radius_arcsec': [10.0]})
+    fr = kron.prepare(_image(data, im.wcs), ra, dec, seeds=np.array([False, False, True]), stars=star)
+    x, y = int(round(fr.x[1])), int(round(fr.y[1]))
+    assert fr.segmap[y, x] == len(ra) + 1 and fr.culled[1]                  # the bump drains into the star's basin
