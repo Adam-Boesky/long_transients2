@@ -132,3 +132,40 @@ def test_ps1_neighbourhood_reports_coverage_and_the_median_frames_of_the_nearest
     out = ft.ps1_neighbourhood(np.array([10.0, 50.0]), np.array([20.0, 0.0]), ps1)
     assert out.r_ps1_nframes_local[0] == 8 and np.isnan(out.r_ps1_nframes_local[1])    # the far 2-frame object is no neighbour
     assert out.r_ps1_covered[0] and not out.r_ps1_covered[1] and not out.g_ps1_covered[0]
+
+
+def test_match_ps1_gives_a_kept_peak_first_claim_and_still_matches_a_lone_culled_one():
+    from Extracting.field_tables import match_ps1
+    a = 1 / 3600
+    # PS1 object 0 at the origin: a culled fragment 0.4" away, the kept peak 0.8" away; PS1 object 1 only has a culled
+    # detection 0.5" away, which must still match in round 2
+    obj = pd.DataFrame({'ra': [10 + 0.4 * a, 10 - 0.8 * a, 20 + 0.5 * a], 'dec': [5.0, 5.0, 5.0]})
+    ps1 = pd.DataFrame({'ra': [10.0, 20.0], 'dec': [5.0, 5.0]})
+    plain = match_ps1(obj, ps1)
+    assert dict(zip(plain.ps1, plain.ztf_obj)) == {0: 0, 1: 2}                 # nearest: the fragment takes PS1 0
+    two = match_ps1(obj, ps1, kept=np.array([False, True, False]))
+    assert dict(zip(two.ps1, two.ztf_obj)) == {0: 1, 1: 2}                     # the kept peak first; the lone culled one too
+
+
+def test_kept_objects_needs_two_bands_unless_the_object_has_only_one():
+    obj = pd.DataFrame({'g_idx': [0, 1, 2, -1], 'r_idx': [0, 1, -1, -1], 'i_idx': [0, -1, -1, 0]})
+    kept = {'g': np.array([True, True, True]), 'r': np.array([True, False]), 'i': np.array([False])}
+    # object 0: kept in g and r of three; 1: in g of two; 2: in its only band; 3: culled in its only band
+    assert ft.kept_objects(obj, kept).tolist() == [True, False, True, False]
+
+
+def test_merge_bands_gives_the_kept_detection_the_band_slot_and_still_attaches_a_lone_culled_one():
+    a = 1 / 3600
+    g = pd.DataFrame({'ra': [10.0, 20.0], 'dec': [0.0, 0.0], 'snr': [10.0, 10.0]})
+    i = pd.DataFrame({'ra': [10.0], 'dec': [0.0], 'snr': [10.0]})
+    # r lists the first source twice: a culled row 0.3" from g and i, the kept peak 1.2" away; the second source's r is culled
+    r = pd.DataFrame({'ra': [10.0 + 0.3 * a, 10.0 + 1.2 * a, 20.0], 'dec': [0.0, 0.0, 0.0], 'snr': [10.0, 10.0, 10.0]})
+    kept = {'g': np.array([True, True]), 'r': np.array([False, True, False]), 'i': np.array([True])}
+    o = ft.merge_bands({'g': g, 'r': r, 'i': i}, kept=kept)
+    first = o[(o.g_idx == 0)].iloc[0]
+    assert (first.r_idx, first.i_idx) == (1, 0)                              # the kept r peak, not the nearer culled one
+    assert o[o.g_idx == 1].r_idx.iloc[0] == 2                                # a culled row fills an empty band
+    lone = o[o.r_idx == 0].iloc[0]
+    assert (lone.g_idx, lone.i_idx) == (-1, -1) and len(o) == 3
+    plain = ft.merge_bands({'g': g, 'r': r, 'i': i})                         # without `kept`: the nearer r row
+    assert plain[plain.g_idx == 0].r_idx.iloc[0] == 0

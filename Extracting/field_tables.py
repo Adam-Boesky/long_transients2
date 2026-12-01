@@ -4,15 +4,20 @@ Order, per field:
   1. per band: each quadrant's DAOPhot catalog (`refpsfcat`), concatenated over the quadrants, then deduplicated in
      the overlap strips (the 3200 px reference images are larger than the 3072 x 3080 px quadrants, so neighbouring
      images overlap by ~1-2');
-  2. the bands merged into objects: every band pair matched by mutual nearest neighbour at MATCH_ARCSEC, the pairs
+  2. the bands merged into objects (`merge_bands`), the detections psphot's culling keeps with no PS1 seeds first
+     (`cull_detections`: a real peak, not one on a brighter object's light), then the culled ones into the bands
+     those objects lack: every band pair matched by mutual nearest neighbour at MATCH_ARCSEC, the pairs
      linked into objects (no band order), each object at the S/N-weighted mean position of its detections;
   3. the PS1 stack catalog (`ps1_stack`: our mirror of MAST's stack table, cleaned to one row per object) for the
      partitions under the field, restricted to objects inside some reference image; from the untrimmed partitions, PS1's
      coverage and stack frames around every ZTF and PS1 object (`ps1_neighbourhood`);
-  4. objects matched to PS1 by mutual nearest neighbour at MATCH_ARCSEC (`match_ps1`);
-  4b. our Kron photometry (`kron_pass`), per quadrant and band, with psphot-style deblending: every detection whose
-     object matches PS1, and every bright Gaia star, seeds a basin; the other detections are culled by psphot's rule
-     (`kron.cull_peaks`), and an object kept in any band seeds a basin in every band where ZTF detected it; culled
+  4. objects matched to PS1 by mutual nearest neighbour at MATCH_ARCSEC (`match_ps1`), in two rounds: first only the
+     objects that culling keeps (`kept_objects`), then the rest with the PS1 objects left over, so a fragment slightly
+     closer to a PS1 object than its real peak cannot take the match (and a faint peak culled only for want of a seed
+     still matches);
+  4b. our Kron photometry (`kron_pass`), per quadrant and band, with psphot-style deblending: every bright Gaia star
+     seeds a basin, and so does an object, in every band where ZTF detected it, if it matches PS1 or the culling of
+     step 2 keeps it (`kept_objects`: its peak kept in at least MIN_KEPT_BANDS bands, or in its one band); the other
      detections get no Kron (`zkron_culled`);
   5. the merged table (`merge_tables`): every ZTF object with its match, then every unmatched PS1 object.
 Every step works on one homogeneous table; nothing downstream needs to know about quadrants. A table holds only its
@@ -22,7 +27,7 @@ import argparse
 import glob
 import os
 import warnings
-from typing import Dict, Iterable, Optional, Sequence, Tuple
+from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
@@ -37,7 +42,9 @@ from .images import load_refimg
 from .utils import chord, chord_to_arcsec, get_data_path, sky_xyz
 from .ztf_products import product_dir, refimg_path
 
-MATCH_ARCSEC = 1.0
+MATCH_ARCSEC = 1.5                 # band-to-band and ZTF-PS1 match radius. At 1" a source whose centroid differs by 1-1.5" between bands (elongated galaxies) or between the surveys stayed two objects: 30 of field 860's 56 isolation-free in_ztf candidates
+DEDUPE_ARCSEC = 1.0                # two rows of one band this close, in overlapping images, are one detection
+MIN_KEPT_BANDS = 2                 # an object is kept by the culling if its peak survives in this many bands (psphotStack forces only sources detected in >= 2 filters); on field 860 a peak surviving in one of several bands is mostly a streak, spike or galaxy fragment
 REF_SIZE_PX = 3200                 # reference-image side (Explanatory Supplement section 7.2)
 CLEAN_PX = 5                       # a position this far from a masked pixel counts as clean when choosing among covering images
 DIST_STEP_PX = 0.25                # the cached distance-to-mask map is uint8 in these steps, rounded up, so `d > n` for whole n is exact
@@ -50,6 +57,7 @@ DEPTH_COLS = ('maglim_header', 'gpctsig', 'medpunc', 'mag_5sigma')   # per image
 PSF_COLS = {'ra': 'ra', 'dec': 'dec', 'xpos': 'x', 'ypos': 'y', 'mag': 'mag', 'sigmag': 'magerr', 'snr': 'snr', 'chi': 'chi', 'sharp': 'sharp', 'flags': 'flags'}
 KRON_COLS = {'mag': 'zkron', 'magerr': 'zkron_err', 'r1': 'zkron_r1', 'r_ap': 'zkron_rap', 'sky_radius': 'zkron_sky', 'flag': 'zkron_flag', 'masked_frac': 'zkron_masked',
              'culled': 'zkron_culled'}
+KRON_EXTRA = ('zkron_floor_arcsec', 'zkron_basin_px')   # per detection, beside the photometry: the Kron moment floor and its segmentation basin's area (pixels)
 
 
 def field_dir(field: int, data_dir: Optional[str] = None) -> str:
@@ -107,7 +115,7 @@ def band_catalog(field: int, ccd: int, qid: int, band: str, data_dir: Optional[s
     out_dir = os.path.join(field_dir(field, data_dir), 'quadrants')
     path = os.path.join(out_dir, f'ztf_{quadrant_name(ccd, qid)}_{band}.parquet')
     if os.path.exists(path) and not overwrite:
-        cat = pd.read_parquet(path).drop(columns=[*KRON_COLS.values(), 'zkron_floor_arcsec'], errors='ignore')
+        cat = pd.read_parquet(path).drop(columns=[*KRON_COLS.values(), *KRON_EXTRA], errors='ignore')
         if 'qrow' not in cat:
             cat['qrow'] = np.arange(len(cat))
         if 'sky' not in cat or any(c not in cat for c in DEPTH_COLS):   # a cache from before these columns: add them, keep the rest
@@ -160,7 +168,7 @@ def residual_sky(im, x: np.ndarray, y: np.ndarray) -> np.ndarray:
 
 # ----------------------------------------------------------------------------------------------- per band, per field
 
-def dedupe_band(cat: pd.DataFrame, radius_arcsec: float = MATCH_ARCSEC) -> pd.DataFrame:
+def dedupe_band(cat: pd.DataFrame, radius_arcsec: float = DEDUPE_ARCSEC) -> pd.DataFrame:
     """Drop the duplicate of every source that appears in two quadrants' overlap strips: of a mutual-nearest pair from
     different quadrants within the radius, keep the row farther from its image edge. Repeats for corner triples."""
     cat = cat.reset_index(drop=True)
@@ -215,46 +223,74 @@ def field_band(field: int, quadrants: Iterable[Tuple[int, int]], band: str, data
 
 # ----------------------------------------------------------------------------------------------- objects
 
-def merge_bands(cats: Dict[str, pd.DataFrame], radius_arcsec: float = MATCH_ARCSEC) -> pd.DataFrame:
-    """ZTF objects from the band tables, independent of any band order: every pair of bands is matched by mutual
-    nearest neighbour within the radius, the pairs are the edges of a graph whose connected components are the objects,
-    and a component that holds two rows of one band (possible in a blend, through a third band) loses its longest edge
-    until every object has at most one row per band. An object's position is the S/N-weighted mean of its detections
-    (PS1's convention for its objects). Columns: ra, dec, and per band `{b}_idx` (row in the band
-    table, -1 if absent) and `{b}_sep` (the row's separation from the object position, arcsec); the photometry stays
-    in the band tables."""
+def _link_bands(ra, dec, band, nodes, radius_arcsec: float) -> Tuple[int, np.ndarray]:
+    """(number of groups, group of each of `nodes`): the nodes of every pair of bands matched by mutual nearest neighbour
+    within the radius, the pairs the edges of a graph whose connected components are the groups; a component that holds
+    two nodes of one band (possible in a blend, through a third band) loses its longest edge until none does."""
     from scipy.sparse import coo_matrix
     from scipy.sparse.csgraph import connected_components
+    n = len(nodes); codes = np.unique(band[nodes])
+    of = [np.flatnonzero(band[nodes] == c) for c in codes]                 # positions in `nodes`, per band
+    edges = []                                                             # (node, node, separation) over every band pair
+    for i, a in enumerate(of):
+        for b in of[i + 1:]:
+            j, sep = mutual_nearest(ra[nodes[a]], dec[nodes[a]], ra[nodes[b]], dec[nodes[b]], radius_arcsec)
+            k = np.flatnonzero(j >= 0)
+            edges.append(np.c_[a[k], b[j[k]], sep[k]])
+    e = np.concatenate(edges) if edges else np.zeros((0, 3))
+    while True:
+        g = coo_matrix((np.ones(len(e)), (e[:, 0].astype(int), e[:, 1].astype(int))), shape=(n, n))
+        n_obj, comp = connected_components(g, directed=False)
+        two = pd.DataFrame({'comp': comp, 'band': band[nodes]}).duplicated().values   # a second row of some band in its component
+        bad = np.unique(comp[two])
+        if len(bad) == 0:
+            return n_obj, comp
+        ec = comp[e[:, 0].astype(int)]
+        drop = pd.Series(e[:, 2]).groupby(ec).idxmax().loc[bad].values         # the longest edge of each bad component
+        e = np.delete(e, drop, axis=0)
+
+
+def _mean_position(ra, dec, w, comp, n_obj) -> Tuple[np.ndarray, np.ndarray]:
+    """The weighted mean position of each group of points."""
+    sums = np.zeros((n_obj, 3)); np.add.at(sums, comp, sky_xyz(ra, dec) * w[:, None])
+    sums /= np.linalg.norm(sums, axis=1)[:, None]
+    return (np.degrees(np.arctan2(sums[:, 1], sums[:, 0])) + 360) % 360, np.degrees(np.arcsin(np.clip(sums[:, 2], -1, 1)))
+
+
+def merge_bands(cats: Dict[str, pd.DataFrame], radius_arcsec: float = MATCH_ARCSEC,
+                kept: Optional[Dict[str, np.ndarray]] = None) -> pd.DataFrame:
+    """ZTF objects from the band tables, independent of any band order (`_link_bands`), at most one row per band each.
+    With `kept` (per band, the rows that survive psphot's culling: `cull_detections`), in two rounds, as PS1 associates
+    only the peaks its culling kept: the kept rows are linked first; then a culled row joins the object within the
+    radius that has no row of its band yet (mutual nearest), and the culled rows left over are linked among themselves.
+    So where one band lists a source twice, the peak the culling kept is the one the object holds. An object's position
+    is the S/N-weighted mean of its detections (PS1's convention for its objects). Columns: ra, dec, and per band
+    `{b}_idx` (row in the band table, -1 if absent) and `{b}_sep` (the row's separation from the object position,
+    arcsec); the photometry stays in the band tables."""
     present = [b for b in BANDS if b in cats]
     offset = {}; n = 0
     for b in present:
         offset[b] = n; n += len(cats[b])
     ra = np.concatenate([cats[b].ra.values for b in present]); dec = np.concatenate([cats[b].dec.values for b in present])
     snr = np.concatenate([cats[b].snr.values for b in present]); band = np.concatenate([np.full(len(cats[b]), k) for k, b in enumerate(present)])
-    edges = []                                                             # (node, node, separation) over every band pair
-    for i, a in enumerate(present):
-        for b in present[i + 1:]:
-            j, sep = mutual_nearest(cats[a].ra, cats[a].dec, cats[b].ra, cats[b].dec, radius_arcsec)
-            k = np.flatnonzero(j >= 0)
-            edges.append(np.c_[k + offset[a], j[k] + offset[b], sep[k]])
-    e = np.concatenate(edges) if edges else np.zeros((0, 3))
-    while True:
-        g = coo_matrix((np.ones(len(e)), (e[:, 0].astype(int), e[:, 1].astype(int))), shape=(n, n))
-        n_obj, comp = connected_components(g, directed=False)
-        two = pd.DataFrame({'comp': comp, 'band': band}).duplicated().values     # a second row of some band in its component
-        bad = np.unique(comp[two])
-        if len(bad) == 0:
-            break
-        ec = comp[e[:, 0].astype(int)]
-        drop = pd.Series(e[:, 2]).groupby(ec).idxmax().loc[bad].values         # the longest edge of each bad component
-        e = np.delete(e, drop, axis=0)
-    # one row per object, members by band
     w = np.where(np.isfinite(snr) & (snr > 0), snr, 1.0)
-    xyz = sky_xyz(ra, dec) * w[:, None]
-    sums = np.zeros((n_obj, 3)); np.add.at(sums, comp, xyz)
-    norm = np.linalg.norm(sums, axis=1); sums /= norm[:, None]
-    obj_ra = (np.degrees(np.arctan2(sums[:, 1], sums[:, 0])) + 360) % 360
-    obj_dec = np.degrees(np.arcsin(np.clip(sums[:, 2], -1, 1)))
+    if kept is None:
+        n_obj, comp = _link_bands(ra, dec, band, np.arange(n), radius_arcsec)
+    else:
+        keep = np.concatenate([np.asarray(kept[b], bool) for b in present])
+        first = np.flatnonzero(keep); comp = np.full(n, -1)
+        n_obj, comp[first] = _link_bands(ra, dec, band, first, radius_arcsec)
+        o_ra, o_dec = _mean_position(ra[first], dec[first], w[first], comp[first], n_obj)
+        for k in range(len(present)):                                      # culled rows fill the objects' empty bands
+            has = np.zeros(n_obj, bool); has[comp[first[band[first] == k]]] = True
+            free = np.flatnonzero(~has); cul = np.flatnonzero(~keep & (band == k))
+            j, _ = mutual_nearest(ra[cul], dec[cul], o_ra[free], o_dec[free], radius_arcsec)
+            comp[cul[j >= 0]] = free[j[j >= 0]]
+        rest = np.flatnonzero(comp < 0)
+        n_rest, c = _link_bands(ra, dec, band, rest, radius_arcsec)
+        comp[rest] = n_obj + c; n_obj += n_rest
+    # one row per object, members by band
+    obj_ra, obj_dec = _mean_position(ra, dec, w, comp, n_obj)
     obj = pd.DataFrame({'ra': obj_ra, 'dec': obj_dec})
     for k, b in enumerate(present):
         rows = np.flatnonzero(band == k)
@@ -492,14 +528,21 @@ def ps1_field(field: int, quadrants: Iterable[Tuple[int, int]], data_dir: Option
 
 # ----------------------------------------------------------------------------------------------- merged table
 
-def merge_tables(bands: Dict[str, pd.DataFrame], obj: pd.DataFrame, ps1: pd.DataFrame, matches: pd.DataFrame) -> pd.DataFrame:
+def _julian_year(mjd: np.ndarray) -> np.ndarray:
+    return 2000.0 + (np.asarray(mjd, float) - 51544.5) / 365.25
+
+
+def merge_tables(bands: Dict[str, pd.DataFrame], obj: pd.DataFrame, ps1: pd.DataFrame, matches: pd.DataFrame,
+                 kept: np.ndarray) -> pd.DataFrame:
     """One row per object: every ZTF object (with its PS1 match, if any) followed by every unmatched PS1 object, both
     surveys' values side by side as measured or catalogued (no error floor; the filter applies it). Per band, the ZTF
     values come from the detection's row in `ztf_{b}`, and the image the band is judged in (`{b}_ccd`, `{b}_qid`,
     `{b}_ztf_nan_dist`, `{b}_ztf_maglim_header`, `{b}_ztf_gpctsig`, `{b}_ztf_medpunc`, `{b}_ztf_mag_5sigma`) is the detection's own, else
     the covering image `ztf_coverage` chose. The
-    PS1 values come from the PS1 object's band row. -1 / NaN / 0 where a survey has nothing. Columns:
-    docs/object_columns.md."""
+    PS1 values come from the PS1 object's band row. -1 / NaN / 0 where a survey has nothing. `ztf_own_peak`: the ZTF
+    object matches PS1 or the culling kept it (`kept`, from `kept_objects`); `ps1_epoch`: the Julian year of the PS1
+    position, the mean of the g, r, i stack epochs (else of its single-epoch detections); the others are peaks on a brighter object's
+    light, kept as rows so the filter can say what became of them. Columns: docs/object_columns.md."""
     obj_ps1 = np.full(len(obj), -1); obj_ps1[matches.ztf_obj.values] = matches.ps1.values
     sep = np.full(len(obj), np.nan); sep[matches.ztf_obj.values] = matches.sep_arcsec.values
     is_matched = np.zeros(len(ps1), bool); is_matched[matches.ps1.values] = True
@@ -515,11 +558,13 @@ def merge_tables(bands: Dict[str, pd.DataFrame], obj: pd.DataFrame, ps1: pd.Data
         'ztf_idx': np.concatenate([np.arange(n_z), np.full(n_p, -1)]),
         'ps1_idx': ps1_idx,
         'match_sep_arcsec': np.concatenate([sep, np.full(n_p, np.nan)]).astype(np.float32),
+        'ztf_own_peak': np.concatenate([kept | (obj_ps1 >= 0), np.ones(n_p, bool)]),
         'ps1_ra': from_ps1(ps1.ra.values, np.nan), 'ps1_dec': from_ps1(ps1.dec.values, np.nan),
         'ps1_objid': from_ps1(ps1.PanSTARR_ID.values.astype(np.int64), -1),
         'ps1_qualityFlag': from_ps1(ps1.qualityFlag.fillna(0).values.astype(np.int64), 0),
         'ps1_nStackDetections': from_ps1(ps1.nStackDetections.fillna(0).values.astype(np.int16), 0),
         'ps1_n_primary_rows': from_ps1(ps1.n_primary_rows.fillna(0).values.astype(np.int16), 0),
+        'ps1_epoch': from_ps1(_julian_year(ps1[[f'{b}Epoch' for b in BANDS]].mean(axis=1).fillna(ps1.epochMean).values), np.nan).astype(np.float32),
     }
     nan_p = np.full(n_p, np.nan)
     for b in BANDS:
@@ -538,7 +583,7 @@ def merge_tables(bands: Dict[str, pd.DataFrame], obj: pd.DataFrame, ps1: pd.Data
             f'{b}_ztf_flags': np.nan_to_num(take('flags'), nan=0).astype(np.int16),
             f'{b}_ztf_kron': take('zkron'), f'{b}_ztf_kron_err': take('zkron_err'),
             f'{b}_ztf_kron_masked': take('zkron_masked').astype(np.float32), f'{b}_ztf_kron_rap': take('zkron_rap').astype(np.float32),
-            f'{b}_ztf_culled': np.nan_to_num(take('zkron_culled'), nan=0).astype(bool),
+            f'{b}_ztf_basin_px': take('zkron_basin_px').astype(np.float32),
         })
         cols[f'{b}_ps1_detected'] = from_ps1(ps1[f'{b}_detected'].values.astype(bool), False)
         for kind, col in (('psf', 'PSFMag'), ('psf_err', 'PSFMagErr'), ('kron', 'KronMag'), ('kron_err', 'KronMagErr'),
@@ -572,12 +617,22 @@ def nearest_other(merged: pd.DataFrame, max_arcsec: float = NEAREST_MAX_ARCSEC) 
     return np.where(np.isfinite(nearest), chord_to_arcsec(np.where(np.isfinite(nearest), nearest, 0.0)), np.nan).astype(np.float32)
 
 
-def match_ps1(obj: pd.DataFrame, ps1: pd.DataFrame, radius_arcsec: float = MATCH_ARCSEC) -> pd.DataFrame:
+def match_ps1(obj: pd.DataFrame, ps1: pd.DataFrame, radius_arcsec: float = MATCH_ARCSEC,
+              kept: Optional[np.ndarray] = None) -> pd.DataFrame:
     """The ZTF-PS1 match as its own table, one row per matched pair: `ztf_obj` (row in the ZTF objects table), `ps1`
-    (row in the PS1 table), `sep_arcsec`. The two source tables are left as they are."""
-    j, sep = mutual_nearest(obj.ra, obj.dec, ps1.ra, ps1.dec, radius_arcsec)
-    k = np.flatnonzero(j >= 0)
-    return pd.DataFrame({'ztf_obj': k, 'ps1': j[k], 'sep_arcsec': sep[k]})
+    (row in the PS1 table), `sep_arcsec`. Mutual nearest neighbours within the radius; with `kept` (boolean over the
+    objects, `kept_objects`), in two rounds: the kept objects first, then the other objects with the PS1 objects
+    left over. The two source tables are left as they are."""
+    ra, dec, pra, pdec = obj.ra.values, obj.dec.values, ps1.ra.values, ps1.dec.values
+    rounds = [np.arange(len(obj))] if kept is None else [np.flatnonzero(kept), np.flatnonzero(~np.asarray(kept, bool))]
+    taken = np.zeros(len(ps1), bool); out = []
+    for rows in rounds:
+        free = np.flatnonzero(~taken)
+        j, sep = mutual_nearest(ra[rows], dec[rows], pra[free], pdec[free], radius_arcsec)
+        k = np.flatnonzero(j >= 0)
+        out.append(pd.DataFrame({'ztf_obj': rows[k], 'ps1': free[j[k]], 'sep_arcsec': sep[k]}))
+        taken[free[j[k]]] = True
+    return pd.concat(out, ignore_index=True).sort_values('ztf_obj', ignore_index=True)
 
 
 # ----------------------------------------------------------------------------------------------- Kron
@@ -605,24 +660,24 @@ def _digest(*arrays) -> str:
 
 def _quadrant_rows(cat: pd.DataFrame, band_tab: pd.DataFrame, ccd: int, qid: int) -> np.ndarray:
     """For each row of a quadrant's catalog, its row in the deduplicated band table: itself if kept, else (a duplicate
-    dropped in an overlap strip) the kept twin within MATCH_ARCSEC; -1 if none."""
+    dropped in an overlap strip) the kept twin within DEDUPE_ARCSEC; -1 if none."""
     out = np.full(len(cat), -1)
     mine = np.flatnonzero((band_tab.ccd.values == ccd) & (band_tab.qid.values == qid))
     out[band_tab.qrow.values[mine]] = mine
     lost = np.flatnonzero(out < 0)
     if len(lost):
         d, j = cKDTree(sky_xyz(band_tab.ra.values, band_tab.dec.values)).query(sky_xyz(cat.ra.values[lost], cat.dec.values[lost]))
-        ok = chord_to_arcsec(d) < MATCH_ARCSEC
+        ok = chord_to_arcsec(d) < DEDUPE_ARCSEC
         out[lost[ok]] = j[ok]
     return out
 
 
 def _cull_job(args):
-    """Pass 1 for one quadrant and band: which detections survive psphot's culling, with the in_both detections always
-    kept. Cached, keyed by its inputs."""
-    field, ccd, qid, band, data_dir, inboth, stars, overwrite = args
+    """One quadrant and band: which detections survive psphot's culling (`kron.cull_peaks`), with only the `stars`
+    always kept. Cached, keyed by its inputs."""
+    field, ccd, qid, band, data_dir, stars, overwrite = args
     path = _kron_cache(field, ccd, qid, band, data_dir, 'cull')
-    key = _digest(inboth, stars[['ra', 'dec', 'radius_arcsec']].values)
+    key = _digest(stars[['ra', 'dec', 'radius_arcsec']].values)
     if os.path.exists(path) and not overwrite:
         old = pd.read_parquet(path)
         if old.attrs.get('key') == key or ('key' in old and old.key.iloc[0] == key):
@@ -631,20 +686,21 @@ def _cull_job(args):
     im = load_refimg(refimg_path(os.path.join(data_dir or get_data_path(), 'ztf_data'), field, ccd, qid, band))
     fr = kron.prepare(im, cat.ra.values, cat.dec.values, do_segment=False)
     sm, rms = kron.segmentation_image(fr)
-    kept = kron.cull_peaks(fr, sm, rms, inboth, ~inboth, stars) | (inboth & fr.inside)
+    none = np.zeros(len(cat), bool)
+    kept = kron.cull_peaks(fr, sm, rms, none, ~none, stars)
     pd.DataFrame({'kept': kept, 'key': key}).to_parquet(path + '.part'); os.replace(path + '.part', path)
     return kept
 
 
 def _kron_job(args):
-    """Pass 2 for one quadrant and band: the culling segmentation seeded at `seeds` and the stars, then Kron for every
-    detection it does not cull. Cached, keyed by its inputs."""
+    """One quadrant and band: the segmentation seeded at `seeds` and the stars (`kron.segment`), then Kron photometry
+    of every detection it does not absorb into another's basin, and each one's basin area. Cached, keyed by its inputs."""
     field, ccd, qid, band, data_dir, seeds, stars, overwrite = args
     path = _kron_cache(field, ccd, qid, band, data_dir, 'kron')
     key = _digest(seeds, stars[['ra', 'dec', 'radius_arcsec']].values)
     if os.path.exists(path) and not overwrite:
         old = pd.read_parquet(path)
-        if 'key' in old and old.key.iloc[0] == key:
+        if 'key' in old and old.key.iloc[0] == key and set(KRON_EXTRA) <= set(old.columns):
             return old.drop(columns='key')
     cat = band_catalog(field, ccd, qid, band, data_dir)
     im = load_refimg(refimg_path(os.path.join(data_dir or get_data_path(), 'ztf_data'), field, ccd, qid, band))
@@ -654,50 +710,73 @@ def _kron_job(args):
     out = pd.DataFrame({col: res[src].values for src, col in KRON_COLS.items()})
     out['zkron_culled'] = out['zkron_culled'].astype(bool)
     out['zkron_floor_arcsec'] = fr.r_min * im.pixel_scale
+    xi, yi = np.round(fr.x).astype(int), np.round(fr.y).astype(int); own = fr.inside & ~out.zkron_culled.values
+    area = np.bincount(fr.segmap.ravel()); out['zkron_basin_px'] = np.nan         # the basin at the detection's position
+    out.loc[own, 'zkron_basin_px'] = area[fr.segmap[yi[own], xi[own]]]
     out.assign(key=key).to_parquet(path + '.part'); os.replace(path + '.part', path)
     return out
 
 
+def _image_rows(field: int, bands: Dict[str, pd.DataFrame], data_dir: Optional[str]):
+    """The (band, ccd, qid) images and, per image, each catalog row's band-table row (-1 if none)."""
+    images = [(b, ccd, qid) for b in BANDS for ccd, qid in sorted(set(zip(bands[b].ccd.values, bands[b].qid.values)))]
+    return images, {(b, ccd, qid): _quadrant_rows(band_catalog(field, ccd, qid, b, data_dir), bands[b], ccd, qid) for b, ccd, qid in images}
+
+
+def _band_rows(bands: Dict[str, pd.DataFrame], images, rows, kept) -> Dict[str, np.ndarray]:
+    """Per band, the band-table rows kept on any image that holds them, from `_cull_job`'s result per image."""
+    out = {b: np.zeros(len(bands[b]), bool) for b in BANDS}
+    for im, k in zip(images, kept):
+        q = rows[im]
+        out[im[0]][q[k & (q >= 0)]] = True
+    return out
+
+
+def kept_objects(obj: pd.DataFrame, kept: Dict[str, np.ndarray]) -> np.ndarray:
+    """True for the objects the culling keeps: the peak survives in at least MIN_KEPT_BANDS bands (in its one band for a
+    single-band object). `kept` is per band, by band-table row (`cull_detections`). Feeds `match_ps1`'s first round."""
+    idx = np.column_stack([obj[f'{b}_idx'].values for b in BANDS])
+    n_kept = sum(((idx[:, k] >= 0) & kept[b][np.clip(idx[:, k], 0, None)]).astype(int) for k, b in enumerate(BANDS))
+    return n_kept >= np.minimum(MIN_KEPT_BANDS, np.maximum((idx >= 0).sum(axis=1), 1))
+
+
+def cull_detections(field: int, bands: Dict[str, pd.DataFrame], stars: pd.DataFrame, data_dir: Optional[str] = None,
+                    n_jobs: int = 1, overwrite: bool = False) -> Tuple[Dict[str, np.ndarray], List[np.ndarray]]:
+    """psphot's culling of every detection, per quadrant and band, with only the `stars` as fixed seeds (no objects, no
+    PS1 match yet): kept if it is its own peak, culled if it sits on a brighter one's light. Returns, per band, True for
+    the band-table rows kept, and the same per image over its catalog rows (the order of `_image_rows`)."""
+    images, rows = _image_rows(field, bands, data_dir)
+    kept = _pool_map(n_jobs)(_cull_job, [(field, ccd, qid, b, data_dir, stars, overwrite) for b, ccd, qid in images])
+    return _band_rows(bands, images, rows, kept), kept
+
+
 def kron_pass(field: int, bands: Dict[str, pd.DataFrame], obj: pd.DataFrame, matches: pd.DataFrame, stars: pd.DataFrame,
-              data_dir: Optional[str] = None, n_jobs: int = 1, overwrite: bool = False) -> Dict[str, pd.DataFrame]:
-    """Kron photometry (KRON_COLS) on the band tables, in two passes over the reference images. Pass 1: on each image,
-    psphot's culling (`kron.cull_peaks`) of the detections whose object has no PS1 match, with the matched ones and the
-    `stars` always kept. Pass 2: the segmentation (`kron.segment`) seeded at every matched detection, every detection
-    whose object survived pass 1 in any band, and the stars' cores; every other detection is culled (absorbed into
-    the basin it lies in: `zkron_culled`, no Kron). Each image's own catalog seeds it, duplicates in the overlap
-    strips included; the band tables take the row they kept. Returns the band tables with the Kron columns."""
-    matched = np.zeros(len(obj), bool); matched[matches.ztf_obj.values] = True
+              kept: Dict[str, np.ndarray], kept_images: List[np.ndarray], data_dir: Optional[str] = None, n_jobs: int = 1,
+              overwrite: bool = False) -> Dict[str, pd.DataFrame]:
+    """Kron photometry (KRON_COLS, KRON_EXTRA) on the band tables: on each reference image, the segmentation
+    (`kron.segment`) seeded at every detection of an object that matches PS1 or that the culling keeps (`kept_objects`
+    of `kept`, from `cull_detections`), and at the stars' cores; every other detection is culled (absorbed into the
+    basin it lies in: `zkron_culled`, no Kron). Each image's own catalog seeds it, duplicates in the overlap strips
+    included (`kept_images` for a row with no object); the band tables take the row they kept. Returns the band tables
+    with the Kron columns."""
+    seed_obj = kept_objects(obj, kept); seed_obj[matches.ztf_obj.values] = True
+    images, rows = _image_rows(field, bands, data_dir)
     row_obj = {}
     for b in BANDS:                                                          # band-table row -> object
         ro = np.full(len(bands[b]), -1); has = obj[f'{b}_idx'].values >= 0
         ro[obj[f'{b}_idx'].values[has]] = np.flatnonzero(has); row_obj[b] = ro
-    images = [(b, ccd, qid) for b in BANDS for ccd, qid in sorted(set(zip(bands[b].ccd.values, bands[b].qid.values)))]
-    rows = {}
-    for b, ccd, qid in images:
-        q = _quadrant_rows(band_catalog(field, ccd, qid, b, data_dir), bands[b], ccd, qid)
-        o = np.where(q >= 0, row_obj[b][np.clip(q, 0, None)], -1)
-        rows[(b, ccd, qid)] = (q, o)
-    run = _pool_map(n_jobs)
-    kept = run(_cull_job, [(field, ccd, qid, b, data_dir, (rows[(b, ccd, qid)][1] >= 0) & matched[np.clip(rows[(b, ccd, qid)][1], 0, None)],
-                            stars, overwrite) for b, ccd, qid in images])
-    kept_any = np.zeros(len(obj), bool)
-    for (b, ccd, qid), k in zip(images, kept):
-        o = rows[(b, ccd, qid)][1]
-        kept_any[o[k & (o >= 0)]] = True
-    seeds = []
-    for (b, ccd, qid), k in zip(images, kept):
-        o = rows[(b, ccd, qid)][1]
-        seeds.append(k | ((o >= 0) & kept_any[np.clip(o, 0, None)]))
-    res = run(_kron_job, [(field, ccd, qid, b, data_dir, s, stars, overwrite) for (b, ccd, qid), s in zip(images, seeds)])
+    objs = [np.where(rows[im] >= 0, row_obj[im[0]][np.clip(rows[im], 0, None)], -1) for im in images]   # per image, each catalog row's object
+    seeds = [np.where(o >= 0, seed_obj[np.clip(o, 0, None)], k) for o, k in zip(objs, kept_images)]
+    res = _pool_map(n_jobs)(_kron_job, [(field, ccd, qid, b, data_dir, s, stars, overwrite) for (b, ccd, qid), s in zip(images, seeds)])
     out = {}
     for b in BANDS:
         tab = bands[b].copy()
-        cols = {c: np.full(len(tab), np.nan) for c in [*KRON_COLS.values(), 'zkron_floor_arcsec']}
+        cols = {c: np.full(len(tab), np.nan) for c in [*KRON_COLS.values(), *KRON_EXTRA]}
         cols['zkron_culled'] = np.zeros(len(tab), bool)
         for (bb, ccd, qid), r in zip(images, res):
             if bb != b:
                 continue
-            q = rows[(b, ccd, qid)][0]
+            q = rows[(b, ccd, qid)]
             own = np.flatnonzero((q >= 0) & (tab.ccd.values[np.clip(q, 0, None)] == ccd) & (tab.qid.values[np.clip(q, 0, None)] == qid))
             for c in cols:                                                   # only the rows this image kept in the band table
                 cols[c][q[own]] = r[c].values[own]
@@ -727,17 +806,20 @@ def build_field(field: int, quadrants: Sequence[Tuple[int, int]], data_dir: Opti
     out = field_dir(field, data_dir)
     os.makedirs(out, exist_ok=True)
     bands = {b: field_band(field, quadrants, b, data_dir, n_jobs=n_jobs, overwrite=overwrite) for b in BANDS}
-    obj = merge_bands(bands)
+    stars = bright_star_table(field, pd.concat([bands[b][['ra', 'dec']] for b in BANDS]), data_dir)
+    kept, kept_images = cull_detections(field, bands, stars, data_dir, n_jobs=n_jobs, overwrite=overwrite)
+    obj = merge_bands(bands, kept=kept)
     full = ps1_partitions(field, quadrants, data_dir)
     cov = ztf_coverage(np.r_[obj.ra.values, full.ra.values], np.r_[obj.dec.values, full.dec.values], field, quadrants, data_dir, n_jobs)   # one sweep over the images for both
     obj = pd.concat([obj.reset_index(drop=True), cov.iloc[:len(obj)].drop(columns='on_image').reset_index(drop=True)], axis=1)
     ps1, ps1_full = ps1_field(field, quadrants, data_dir, n_jobs=n_jobs, full=full, cov=cov.iloc[len(obj):].reset_index(drop=True))
     obj = pd.concat([obj, ps1_neighbourhood(obj.ra.values, obj.dec.values, ps1_full)], axis=1)   # what PS1 has at each ZTF object
-    matches = match_ps1(obj, ps1)
-    bands = kron_pass(field, bands, obj, matches, bright_star_table(field, obj, data_dir), data_dir, n_jobs=n_jobs, overwrite=overwrite)
+    kept_obj = kept_objects(obj, kept)
+    matches = match_ps1(obj, ps1, kept=kept_obj)
+    bands = kron_pass(field, bands, obj, matches, stars, kept, kept_images, data_dir, n_jobs=n_jobs, overwrite=overwrite)
     for b, cat in bands.items():
         cat.to_parquet(os.path.join(out, f'ztf_{b}.parquet'))
-    merged = merge_tables(bands, obj, ps1, matches)
+    merged = merge_tables(bands, obj, ps1, matches, kept_obj)
     obj.to_parquet(os.path.join(out, 'ztf.parquet'))
     ps1.to_parquet(os.path.join(out, 'ps1.parquet'))
     merged.to_parquet(os.path.join(out, 'merged.parquet'))
