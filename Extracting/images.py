@@ -1,7 +1,15 @@
-"""Load a ZTF deep reference image into an `Image`: linear counts with NaN marking unusable pixels, the header
-calibration (zero point, FWHM, limiting magnitude), and the gain for a Poisson noise term (5.8 e/ADU per coadded
-frame). IRSA's per-pixel uncertainty map (`refunc`) is not used: on field 345 it masked no pixel beyond the image's
-own NaNs and changed aperture errors by ~1%, so it was not worth the 3.4 TB download."""
+"""Load a ZTF deep reference image into an `Image`: linear counts (DN) with NaN marking unusable pixels, the header
+calibration (zero point, FWHM, limiting magnitude), and the effective gain for a Poisson noise term. IRSA's per-pixel
+uncertainty map (`refunc`) is not used: on field 345 it masked no pixel beyond the image's own NaNs and changed
+aperture errors by ~1%, so it was not worth the 3.4 TB download.
+
+Units: pixel values C are DN, with m = MAGZP - 2.5 log10(C). One frame of gain g (e/ADU) holds N_e = g C electrons,
+Poisson, so Var(C) = Var(N_e) / g^2 = C / g.
+
+Co-add gain (ZSDS Explanatory Supplement section 6.7): the N frames are rescaled to MAGZP by f_i = 10^(0.4 (MAGZP - ZP_i))
+and (trimmed-)averaged, C = (1/N) sum_i f_i C_i, so
+    Var(C) = (1/N^2) sum_i f_i^2 C_i / g = C <f> / (N g),   i.e.   g_eff = N g / <f>.
+The header gives only the median scale MEDSCL, used for <f>; trimming and coverage below N are ignored."""
 import os
 from dataclasses import dataclass
 from typing import Optional, Tuple
@@ -11,7 +19,7 @@ from astropy.io import fits
 from astropy.wcs import WCS
 from astropy.wcs.utils import proj_plane_pixel_scales
 
-ZTF_GAIN_PER_FRAME = 5.8  # e/ADU, Masci et al. 2019; the reference image is a sum of NFRAMES exposures
+ZTF_GAIN_PER_FRAME = 6.2  # e/ADU, Dekany et al. 2020 (PASP 132, 038001), Table 3; also the pipeline's egain
 
 
 @dataclass(frozen=True)
@@ -24,7 +32,7 @@ class Image:
     zero_point: float                  # AB mag of one count
     fwhm_px: float
     pixel_scale: float                 # arcsec per pixel
-    gain: float                        # e/ADU for a Poisson noise term
+    gain: float                        # effective e/ADU for a Poisson term: Var(C) = C / gain
     mag_limit: Optional[float]         # the header's limiting magnitude, if any
     header: fits.Header
 
@@ -38,7 +46,7 @@ class Image:
 
 
 def load_refimg(path: str, band: Optional[str] = None) -> Image:
-    """A ZTF deep reference image; the coadd's own NaNs mark the unimaged edges."""
+    """A ZTF deep reference image; the coadd's own NaNs mark the unimaged edges. gain = 6.2 NFRAMES / MEDSCL (module docstring)."""
     with fits.open(path) as hdul:
         header = hdul[0].header.copy()
         data = np.array(hdul[0].data, dtype=np.float32)
@@ -54,6 +62,6 @@ def load_refimg(path: str, band: Optional[str] = None) -> Image:
         band=band, name=os.path.basename(path).replace('_refimg.fits', ''),
         data=data, wcs=wcs, zero_point=float(header['MAGZP']), fwhm_px=fwhm,
         pixel_scale=float(np.mean(proj_plane_pixel_scales(wcs)) * 3600.0),
-        gain=ZTF_GAIN_PER_FRAME * float(header['NFRAMES']),
+        gain=ZTF_GAIN_PER_FRAME * float(header['NFRAMES']) / float(header['MEDSCL']),
         mag_limit=float(header['MAGLIM']) if 'MAGLIM' in header else None, header=header,
     )
