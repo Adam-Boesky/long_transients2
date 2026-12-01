@@ -110,7 +110,7 @@ def test_every_object_appears_exactly_once_and_ps1s_photometry_row_is_taken_when
         for k in range(n):
             sid += 1
             kinds = {b: [DETECTED, FORCED, MISSING][rng.integers(0, 3)] for b in BANDS}
-            rows.append(row(obj_id, sid, primary=int(primaries[k]), phot_src=int(sources[k]), **kinds))
+            rows.append(row(obj_id, sid, primary=int(primaries[k]), phot_src=int(sources[k]), ra=10.0 + 0.01 * obj_id, **kinds))
             if rng.random() < 0.05:                                              # an occasional duplicate join
                 rows.append(dict(rows[-1]))
     raw = pd.DataFrame(rows)
@@ -145,7 +145,7 @@ def test_objects_reads_the_covering_partitions_and_keeps_an_object_split_across_
     pix = lambda ra, dec: int(hpgeom.angle_to_pixel(2 ** 4, ra, dec, nest=True))
     a, b = pix(10.0, 20.0), pix(200.0, -20.0)
     _write_partition(tmp_path, 4, a, [row(1, 101, ra=10.0), row(2, 201, ra=10.01)])
-    _write_partition(tmp_path, 4, b, [row(2, 202, ra=200.0, dec=-20.0), row(3, 301, ra=200.0, dec=-20.0)])
+    _write_partition(tmp_path, 4, b, [row(2, 202, ra=200.0, dec=-20.0), row(3, 301, ra=200.01, dec=-20.0)])
     one = ps1_stack.objects(np.array([10.0]), np.array([20.0]), str(tmp_path))
     assert sorted(one.PanSTARR_ID) == [1, 2]
     both = ps1_stack.objects(np.array([10.0, 200.0]), np.array([20.0, -20.0]), str(tmp_path))
@@ -158,3 +158,21 @@ def test_each_band_records_the_skycell_its_row_came_from():
     out = clean({**row(1, 101, primary=1, phot_src=0, g=FORCED), 'skyCellID': 46}, {**row(1, 102, primary=0), 'skyCellID': 56})
     assert out.loc[1, 'g_skycell'] == 56 and out.loc[1, 'g_row'] == 102         # g from the detected secondary
     assert out.loc[1, 'r_skycell'] == 46 and out.loc[1, 'r_row'] == 101         # r from the primary
+
+
+def test_objids_within_half_an_arcsec_are_one_object_with_each_band_from_the_member_that_has_it():
+    a = 1 / 3600
+    out = clean(row(1, 101, g=MISSING, r=MISSING, i=MISSING),                    # PS1's split pair: this one has no g, r, i ...
+                row(2, 201, dec=20.0 + 0.1 * a),                                 # ... this one has them, 0.1" away
+                row(3, 301, dec=20.0 + 2.0 * a),                                 # a real neighbour at 2"
+                row(4, 401, ra=11.0), row(4, 402, ra=11.0, primary=0))           # an ordinary object with two rows
+    assert sorted(out.index) == [2, 3, 4]                                        # named by its best row's objID
+    assert out.loc[2, 'n_objids'] == 2 and out.loc[2, 'n_rows'] == 2 and list(out.loc[[3, 4], 'n_objids']) == [1, 1]
+    assert all(out.loc[2, f'{b}_row'] == 201 and out.loc[2, f'{b}_detected'] for b in BANDS)
+    assert out.loc[2, 'dec'] == 20.0 + 0.1 * a
+
+
+def test_close_objids_link_transitively():
+    a = 1 / 3600
+    out = clean(row(1, 101), row(2, 201, dec=20.0 + 0.4 * a), row(3, 301, dec=20.0 + 0.8 * a))   # 1-2 and 2-3 within 0.5", 1-3 not
+    assert len(out) == 1 and out.n_objids.iloc[0] == 3

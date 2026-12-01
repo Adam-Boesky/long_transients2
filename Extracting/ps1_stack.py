@@ -2,8 +2,12 @@
 
 The mirror (panstarrs/stack_object on the lab share; see its README) keeps every stack measurement: an object in a
 skycell overlap, or measured on several stack images, has one row per measurement, and a band can be forced
-(`{b}infoFlag2 & 4`) in one row and detected in another. Each partition is cleaned on its own -- all rows of an objID
-share its position and so its partition -- in three steps:
+(`{b}infoFlag2 & 4`) in one row and detected in another. PS1's database also splits some sources into two objIDs a
+fraction of an arcsecond apart, typically one holding the g, r, i stack photometry and the other most of the
+single-epoch detections (2,342 pairs within 0.5" on field 860); objIDs within MERGE_ARCSEC of each other are treated as
+one object here (`_groups`), so "object" below means such a group, named by the objID of its best row. Each partition
+is cleaned on its own -- all rows of an objID share its position and so its partition (a pair straddling a partition
+boundary is not merged) -- in three steps:
 
   1. drop repeated `uniquePspsSTid` (one stack row MAST joined to two ObjectThin records with the same objID);
   2. object-level columns from the object's best row: a row from the object's primary skycell first, then the most
@@ -38,7 +42,11 @@ import numpy as np
 import pandas as pd
 import pyarrow.parquet as pq
 
-from .utils import get_data_path
+from scipy.sparse import coo_matrix
+from scipy.sparse.csgraph import connected_components
+from scipy.spatial import cKDTree
+
+from .utils import chord, get_data_path, sky_xyz
 
 BANDS = ('g', 'r', 'i')
 OBJECT_COLS = ['objID', 'raMean', 'decMean', 'raMeanErr', 'decMeanErr', 'raStack', 'decStack', 'raStackErr',
@@ -51,6 +59,7 @@ FORCED = 4                              # infoFlag2 bit: measured at a position 
 STACK_PRIMARY = 0x00010000              # infoFlag3 bit: this stack measurement is in the primary skycell
 STACK_PHOT_SRC = 0x00020000             # infoFlag3 bit: this measurement supplied the stack photometry
 MISSING = -999.0
+MERGE_ARCSEC = 0.5                      # PS1 objects this close are one source its database split in two (PS1 itself groups detections within 1"; stack seeing ~1.1"): field 860 has 2,342 such pairs, often one with the g, r, i stack photometry and one with none
 
 
 # PS1 3pi depths, from Chambers et al. 2016, "The Pan-STARRS1 Surveys", arXiv:1612.05560 (v4):
@@ -168,18 +177,32 @@ def _missing_to_nan(rows: pd.DataFrame) -> pd.DataFrame:
 
 
 def _best(rows: pd.DataFrame, keys: Sequence[str]) -> pd.DataFrame:
-    """One row per objID: the first after sorting on `keys` (ascending), ties broken by uniquePspsSTid."""
-    return rows.sort_values(['objID', *keys, 'uniquePspsSTid'], kind='stable').drop_duplicates('objID').set_index('objID')
+    """One row per object (`group`): the first after sorting on `keys` (ascending), ties broken by uniquePspsSTid."""
+    return rows.sort_values(['group', *keys, 'uniquePspsSTid'], kind='stable').drop_duplicates('group').set_index('group')
+
+
+def _groups(rows: pd.DataFrame, radius_arcsec: float = MERGE_ARCSEC) -> np.ndarray:
+    """Per row, the object it belongs to: its objID, or, for objIDs whose positions (stack, else mean) lie within the
+    radius of each other, linked transitively, the smallest objID among them."""
+    ids, first = np.unique(rows.objID.values, return_index=True)
+    ra = rows.raStack.fillna(rows.raMean).values[first]; dec = rows.decStack.fillna(rows.decMean).values[first]
+    pairs = cKDTree(sky_xyz(ra, dec)).query_pairs(chord(radius_arcsec), output_type='ndarray')
+    _, comp = connected_components(coo_matrix((np.ones(len(pairs)), (pairs[:, 0], pairs[:, 1])), shape=(len(ids), len(ids))), directed=False)
+    smallest = pd.Series(ids).groupby(comp).transform('min').values
+    return smallest[np.searchsorted(ids, rows.objID.values)]
 
 
 def clean(rows: pd.DataFrame) -> pd.DataFrame:
-    """One row per objID from a partition's stack measurements (see the module docstring for the rules).
+    """One row per object from a partition's stack measurements (see the module docstring for the rules); objIDs within
+    MERGE_ARCSEC of each other are one object (`_groups`), named by the objID of its best row.
 
-    Adds `n_rows` and `n_primary_rows` (rows with STACK_PRIMARY in any band) per object and, per band, `{b}_detected`,
+    Adds `n_rows` and `n_primary_rows` (rows with STACK_PRIMARY in any band) and `n_objids` (objIDs merged into it)
+    per object and, per band, `{b}_detected`,
     `{b}_row` (the uniquePspsSTid the band came from) and `{b}_projcell` / `{b}_skycell` (that row's skycell: the
     bands of an object in a skycell overlap can come from different skycells). Objects keep PS1's names, with objID as `PanSTARR_ID`, and `ra`, `dec` are the stack position
     (the mean position where there is none)."""
     rows = _missing_to_nan(rows.drop_duplicates('uniquePspsSTid').reset_index(drop=True))
+    rows['group'] = _groups(rows)
     for b in BANDS:
         rows[f'{b}_detected'] = ((rows[f'{b}infoFlag2'].fillna(0).astype('int64') & FORCED) == 0) \
                                 & (rows[f'{b}PSFFluxErr'] > 0) & rows[f'{b}PSFFlux'].notna()
@@ -189,9 +212,9 @@ def clean(rows: pd.DataFrame) -> pd.DataFrame:
     rows['_neg_n_detected'] = -rows[[f'{b}_detected' for b in BANDS]].sum(axis=1)
     rows['_neg_snr'] = -rows[[f'{b}_snr' for b in BANDS]].max(axis=1).fillna(-np.inf)
 
-    obj = _best(rows, ['_not_primary', '_neg_n_detected', '_neg_snr'])[OBJECT_COLS[1:]]
-    counts = rows.assign(_primary=~rows._not_primary).groupby('objID').agg(n_rows=('_primary', 'size'),
-                                                                          n_primary_rows=('_primary', 'sum'))
+    obj = _best(rows, ['_not_primary', '_neg_n_detected', '_neg_snr'])[OBJECT_COLS]
+    counts = rows.assign(_primary=~rows._not_primary).groupby('group').agg(n_rows=('_primary', 'size'), n_primary_rows=('_primary', 'sum'),
+                                                                          n_objids=('objID', 'nunique'))
     parts = [obj, counts]
     for b in BANDS:
         rows['_not_phot_src'] = (flag3[b] & STACK_PHOT_SRC) == 0
@@ -200,7 +223,7 @@ def clean(rows: pd.DataFrame) -> pd.DataFrame:
         best = _best(rows, ['_not_phot_src', '_undetected', '_not_primary', '_neg_band_snr'])
         parts.append(best[[f'{b}{c}' for c in BAND_COLS] + [f'{b}_detected']]
                      .assign(**{f'{b}_row': best.uniquePspsSTid, f'{b}_projcell': best.projectionID, f'{b}_skycell': best.skyCellID}))
-    out = pd.concat(parts, axis=1).reset_index().rename(columns={'objID': 'PanSTARR_ID'})
+    out = pd.concat(parts, axis=1).reset_index(drop=True).rename(columns={'objID': 'PanSTARR_ID'})
     out.insert(1, 'ra', out.raStack.fillna(out.raMean))
     out.insert(2, 'dec', out.decStack.fillna(out.decMean))
     return out
