@@ -7,9 +7,10 @@ unmatched PS1 object), and every band of it is judged in the same order, each st
 `catalog_flowchart`):
 
   1. quality (`usable_sides`): each survey's side of the band passes its quality checks or is X, unusable for a
-     measurement or a limit. ZTF (`ztf_checks`): outside every Gaia G < BRIGHT_STAR_G_MAX (13.5) star's mask (the circle `bright_star_radius`
+     measurement or a limit. ZTF (`ztf_checks`): the object its own peak (`ztf_own_peak`: matched to PS1 or kept by the
+     builder's culling, not a peak on a brighter object's light, which psphot drops), outside every Gaia G < BRIGHT_STAR_G_MAX (13.5) star's mask (the circle `bright_star_radius`
      and four diffraction-spike boxes `spike_half_length`, calibrated on ZTF's images), the image covers the
-     position, DAOPhot flags = 0, PSF magnitude >= BRIGHT_MAG_MIN, for point sources DAOPhot chi <= `ztf_chi_max`,
+     position, DAOPhot flags = 0, for point sources DAOPhot chi <= `ztf_chi_max` and, where detected at S/N >= SNR_MIN, |sharp| <= `sharp_max`,
      NAN_RADIUS_PX clear of masked pixels (at the detection, or at the PS1 position for a non-detection) and, for
      extended objects, a ZTF Kron magnitude where the PSF S/N is at least SNR_MIN and a Kron aperture at most
      `kron_masked_max` masked (other basins, bad pixels). PS1 (`ps1_checks`): not one of MAST's mis-registered polar
@@ -20,7 +21,7 @@ unmatched PS1 object), and every band of it is judged in the same order, each st
      sky at most `ps1_sky_max`, none of the DEFECT / PEAK_ON_SPIKE / ON_SPIKE / ON_STARCORE / ON_BURNTOOL / SATSTAR /
      SATSTAR_PROFILE flags (PS1_BAND_FLAGS), a measurement in the band (forced photometry counts), for an extended
      object detected at PSF S/N >= SNR_MIN a Kron magnitude (`band_photometry`, the photometry it is judged by; a
-     fainter one without a Kron is sub-threshold and its limit stands in), PSF magnitude >= BRIGHT_MAG_MIN, psfQfPerfect >
+     fainter one without a Kron is sub-threshold and its limit stands in), psfQfPerfect >
      PSF_QF_MIN, for point sources PSF-fit reduced chi^2 (psfChiSq) <= `ps1_chisq_max` and, with `ps1_require_primary`, a stack row
      from the object's primary skycell;
   2. detection (`detection_status`): on a usable side, D a measurement at S/N >= SNR_MIN, L one below it (a ZTF
@@ -43,17 +44,18 @@ unmatched PS1 object), and every band of it is judged in the same order, each st
      in (`ps1_stack.stack_recovery_mag`: the band row's skycell, else the skycell holding the position); it is NaN
      where no stack exists in the band or its recovery never reaches LIMIT_COMPLETENESS (survey edge, crowding), and
      such a band is uncovered by PS1 (`ps1_checks`): without a PS1 detection in it nothing is compared;
-  4. confident (`real_checks`, object-wide): optionally a ZTF sharpness (`ztf_sharpness`) within
-     `sharp_max` for in_both and in_ztf point sources (in_pstarr has only sub-threshold ZTF detections, whose sharp is noise); for in_ztf, optionally (`in_ztf_reject_culled`) a ZTF detection the culling kept
-     (`ztf_culled`: a peak on a brighter object's light, which psphot drops); for in_ztf, where ZTF alone vouches for the object, optionally a point source's
-     profile (point sources only with `in_ztf_locus_point_only`): optionally |sharp| within `in_ztf_sharp_max` (off by default) and the median DAOPhot chi over its detections (`ztf_chi`) within
-     `in_ztf_chi_max` (ZTF's point-source locus; a ZTF-only object outside it is a DAOPhot shred of a galaxy's light,
-     which ALLSTAR subtracts only as a PSF at the galaxy's centre); for in_pstarr, PS1's own detection
+  4. confident (`real_checks`, object-wide): for in_pstarr, PS1's own detection
      pass found the object in >= PS1_MIN_STACK_DETECTIONS stacks (nothing else vouches for it); for in_both and in_pstarr,
      neither BAD_STACK nor SUSPECT_STACK (for in_ztf the PS1 side is a limit and these only say the object is faint
-     there); last, for in_ztf and in_pstarr, optionally no other object of either survey within `isolation_arcsec`
-     (`nearest_other_arcsec`, from the builder): a one-survey object that close to another is most often a piece of
-     the same light or a failed cross-match;
+     there); for an extended in_ztf object, optionally a ZTF segmentation basin of at most `in_ztf_basin_px_max` pixels
+     in every band (`ztf_basin_px`: a faint detection owning more is on light that is not its own, a streak, a trail
+     or scattered light); last, for in_pstarr, optionally no other object of either survey within `isolation_arcsec`
+     (`nearest_other_arcsec`, from the builder): a PS1-only object that close to another is most often a piece of
+     the same light or a failed cross-match (for in_ztf the two-round band merge and PS1 match took over that job);
+     then per band (`branch_band_checks`): for an in_ztf point source, where ZTF alone vouches for the object, a
+     DAOPhot chi within `in_ztf_chi_max` (ZTF's point-source locus; a ZTF-only object outside it is a DAOPhot shred of
+     a galaxy's light, which ALLSTAR subtracts only as a PSF at the galaxy's centre), and for every catalog the band
+     inside the envelopes' range (`in_envelope_range`);
   5. population: no Gaia proper motion or parallax at 5 sigma;
   6. calibrate, once, from what survives 4 in every catalog (the Gaia checks of 5 do not apply to the envelope sample:
      they remove nearly every bright point source, which the envelopes need): the limits above and, per band, one KDE envelope
@@ -92,9 +94,8 @@ from typing import Dict, List, Optional, Tuple, Iterable, Union
 
 import numpy as np
 import pandas as pd
-from astropy.coordinates import SkyCoord, match_coordinates_sky
+from astropy.coordinates import SkyCoord
 from astropy.table import Table
-from astropy.time import Time
 import astropy.units as u
 from scipy.spatial import cKDTree
 from scipy.stats import norm
@@ -102,7 +103,7 @@ from matplotlib.font_manager import FontProperties
 from matplotlib.textpath import TextPath
 
 from Extracting.field_tables import BANDS, field_dir
-from Extracting.utils import chord, get_data_path, sky_xyz
+from Extracting.utils import chord, chord_to_arcsec, get_data_path, sky_xyz
 from source_db.constants import SIGMA_CAP
 from Extracting import ps1_stack, ps1_skycells
 
@@ -116,14 +117,16 @@ PSF_KRON_NSIGMA = 3.0           # extended if the combined excess over the cut e
                                 # error-scaled precedents: PS1 IPP wiki StarGalaxySeparation (Schlafly & Magnier), (Kron - PSF - offset) / sigma;
                                 # Koposov et al. 2015, ApJ 805, 130 (DES), |spread_model| < 0.003 + spreaderr_model
 MORPHOLOGIES = ('point', 'extended')   # the populations with their own dmag envelopes (`morphology`)
-BRIGHT_MAG_MIN = 15.0           # a side whose PSF magnitude is brighter than this is unusable: ZTF saturates at 12.5-13.2 mag per exposure, PS1's stacks near 13-14
+BRIGHT_MAG_MIN = 15.0           # the envelopes' bright edge: a band with a measurement brighter than this is not compared (`in_envelope_range`). ZTF saturates at 12.5-13.2 mag per exposure, PS1's stacks near 13-14
 NAN_RADIUS_PX = 5               # a ZTF measurement or limit this close to a masked ZTF pixel is untrustworthy
 GAIA_MATCH_ARCSEC = 1.5          # the site's association radius (source_db.constants.MATCH_RADIUS_ARCSEC); 5" let a moving star's
                                 # neighbours be called stars, and on field 860 nothing is matched between 1 and 2"
 GAIA_NSIGMA = 5.0               # proper motion or parallax at this significance: a Galactic star
 QUAIA_PM_G0 = 18.25             # proper motion must also exceed 10^(0.4 (G - QUAIA_PM_G0)) mas/yr: Quaia's star cut,
                                 # Storey-Fisher et al. 2024, ApJ 964, 69, section 3.1 (arXiv:2306.17749)
-GAIA_OBS_EPOCH = 2021.0
+GAIA_OBS_EPOCH = 2021.0          # epoch of the ZTF positions: Gaia sources are moved here to meet a ZTF object or to mask a ZTF image
+PS1_EPOCH = 2012.5               # epoch of a PS1 position without a stack epoch of its own (the 3pi survey ran 2010-2014)
+GAIA_CANDIDATES = 4              # Gaia sources tried, at its own epoch, for each PS1-only object
 BAD_STACK, SUSPECT_STACK = 128, 64                        # qualityFlag
 DEFECT, PEAK_ON_SPIKE, SATSTAR = 2048, 1 << 29, 128        # infoFlag
 ON_SPIKE, ON_STARCORE, ON_BURNTOOL, SATSTAR_PROFILE = 8, 16, 32, 4096   # infoFlag2
@@ -131,10 +134,10 @@ PSF_QF_MIN = 0.85               # PS1 psfQfPerfect: PSF-weighted unmasked fracti
 PS1_MIN_STACK_DETECTIONS = 2    # where PS1's side is a measurement (in_both, in_pstarr): PS1 detected the object in at least this many stacks
 BRIGHT_STAR_G_MAX = 13.5        # Gaia stars brighter than this get a mask circle and spike boxes (ZTF saturates at ~12.5-13.2 mag per exposure, ZSDS section 11)
 SELF_ARCSEC = 1.0               # a mask star this close to an object is the object itself
-KRON_REACH_ARCSEC = 40.0        # Kron containment is searched out to this radius; real apertures reach ~30"
 SPIKE_PA = (0.0, 90.0, 30.0, 150.0)   # ZTF diffraction spikes: angles (deg, through E) of the four boxes from the detector columns (`ztf_column_pa`)
 SPIKE_WIDTH_ARCSEC = 4.0        # full width of a spike box (12" before 2026-11-28: ZTF spikes are ~2-3" wide)
-SPIKE_GROWTH, SPIKE_ANCHOR_G = 1.21, 16.0   # spike half-length = R * SPIKE_GROWTH ** (SPIKE_ANCHOR_G - G): R at G = 16, ~7 R at G = 6 (3.9" and 760")
+STAR_R16, STAR_R_GROWTH = 850.0 * 1.4 ** -16, 1.5   # mask circle R = STAR_R16 * STAR_R_GROWTH ** (16 - G): 3.85" at G = 16 (`bright_star_radius`)
+SPIKE_GROWTH, SPIKE_ANCHOR_G = 1.21, 16.0   # spike half-length = R * SPIKE_GROWTH ** (SPIKE_ANCHOR_G - G): R at G = 16, ~7 R at G = 6 (3.9" and 1,500")
 ENVELOPE_MAG_GRID = np.arange(BRIGHT_MAG_MIN, 24, 0.25)   # the envelope rows (mean magnitude); each row's window is +-ENVELOPE_HALF_WINDOW
 ENVELOPE_HALF_WINDOW = 0.5      # mag: a row's sample is every object within this of its magnitude (a top-hat window)
 LIMIT_COMPLETENESS = 0.75       # a survey's limit is the magnitude at which it recovers this fraction of point sources (75%: on field 860 PS1 sources there are still visible in binned stamps and ZTF sees 78% of them)
@@ -154,16 +157,13 @@ class Cuts:
     chi_point_only: bool = True               # ... both for point sources only: a PSF fit to an extended object fails by nature
     kron_masked_max: Optional[float] = 0.10   # an extended object's ZTF band whose Kron aperture is more than this masked is X (SExtractor FLAGS bit 1 uses 10%)
     ps1_require_primary: bool = True          # a PS1 object with no stack row in its primary skycell (seen only in a neighbour's overlap) is X
-    sharp_max: Optional[float] = 0.5          # drop objects whose S/N^2-weighted DAOPhot |sharp| exceeds this
+    sharp_max: Optional[float] = 0.5          # a ZTF detection at S/N >= SNR_MIN whose DAOPhot |sharp| exceeds this is X (ZSDS: -0.5 <~ sharp <~ 0.5 for a point source)
     sharp_point_only: bool = True             # ... point sources only: extended objects are broad by nature
-    in_ztf_sharp_max: Optional[float] = None  # drop in_ztf objects whose S/N^2-weighted |sharp| exceeds this; off: `sharp_max` (0.5, ZSDS) judges them as it does in_both
-                                              # (0.25 on field 860 removed only peaks culled onto a neighbour's wing, which we keep as possible offset transients) ...
-    in_ztf_chi_max: Optional[float] = 2.5     # ... or whose median DAOPhot chi over its ZTF detections exceeds this (ZSDS: chi <~ 1.5): off the point-source locus
-    in_ztf_locus_point_only: bool = True      # ... both for point sources only
-    in_ztf_reject_culled: bool = True         # drop in_ztf objects whose ZTF detection the culling absorbed (a peak on a brighter object's light; psphot drops such peaks)
+    in_ztf_chi_max: Optional[float] = 2.5     # an in_ztf point source's ZTF band whose DAOPhot chi exceeds this is dropped: ZTF alone vouches for it, so its fit must be a point source's (ZSDS: chi <~ 1.5)
     ps1_sky_max: Optional[float] = 1e-7       # a PS1 band with residual sky above this (Jy/arcsec^2) is untrustworthy
     ps1_min_nframes: Optional[int] = 4        # a PS1 band from a stack of fewer input frames is untrustworthy
-    isolation_arcsec: Optional[float] = 3.0   # drop in_ztf and in_pstarr objects with any other object this close
+    in_ztf_basin_px_max: Optional[float] = 150   # drop extended in_ztf objects whose ZTF segmentation basin is larger than this (pixels) in some band: field 860's 99th percentile is 150-190 px, its ZTF-only streaks and scattered-light peaks own 145-2,000
+    isolation_arcsec: Optional[float] = None  # drop in_pstarr objects with any other object this close (3.0 until 2026-11-30; off while its replacement is designed: every row keeps `nearest_other_arcsec`)
     snr_keep: Optional[float] = None          # optional last step: a candidate's band needs this S/N on every side it measures (off: the site filters on S/N)
     envelope_clip_mad: Optional[float] = 5.0  # envelope sample clipped at this many MAD-sigma of its rolling median (the envelope's own windows)
     ztf_forced: bool = True                   # `filter_field`: forced ZTF PSF photometry of the in_pstarr candidates, then re-sorted and re-judged (`rejudge_forced`)
@@ -172,8 +172,8 @@ class Cuts:
         return replace(self, **changes)
 
 
-NO_CUTS = Cuts(bright_star_mask=False, ztf_chi_max=None, ps1_chisq_max=None, kron_masked_max=None, ps1_require_primary=False, sharp_max=None, sharp_point_only=False, in_ztf_sharp_max=None, in_ztf_chi_max=None, ps1_sky_max=None, ps1_min_nframes=None, isolation_arcsec=None,
-               in_ztf_reject_culled=False, snr_keep=None, envelope_clip_mad=None, ztf_forced=False)
+NO_CUTS = Cuts(bright_star_mask=False, ztf_chi_max=None, ps1_chisq_max=None, kron_masked_max=None, ps1_require_primary=False, sharp_max=None, sharp_point_only=False, in_ztf_chi_max=None, ps1_sky_max=None, ps1_min_nframes=None, isolation_arcsec=None,
+               in_ztf_basin_px_max=None, snr_keep=None, envelope_clip_mad=None, ztf_forced=False)
 
 
 # ----------------------------------------------------------------------------------------------- loading
@@ -286,18 +286,25 @@ def morphology(src: pd.DataFrame) -> np.ndarray:
     return np.where(src.point_source.values, MORPHOLOGIES[0], MORPHOLOGIES[1])
 
 
-def ztf_culled(src: pd.DataFrame) -> np.ndarray:
-    """The ZTF Kron deblending absorbed the object's detection into a brighter neighbour's basin in some band
-    (`{b}_ztf_culled`, `kron.segment`): a peak on another object's light, with no Kron of its own."""
-    return np.logical_or.reduce([np.nan_to_num(src[f'{b}_ztf_culled'].values.astype(float)) > 0 if f'{b}_ztf_culled' in src else np.zeros(len(src), bool)
-                                 for b in BANDS])
+def ztf_own_peak(src: pd.DataFrame) -> np.ndarray:
+    """The ZTF object is its own peak (`ztf_own_peak`, from the builder): it matches PS1, or psphot's culling kept it
+    (`field_tables.kept_objects`). False for a peak on a brighter object's light; True where there is no ZTF object."""
+    return src.ztf_own_peak.values.astype(bool) if 'ztf_own_peak' in src else np.ones(len(src), bool)
+
+
+def ztf_basin_px(src: pd.DataFrame) -> np.ndarray:
+    """The largest of the object's ZTF segmentation basins over its bands, in pixels (`{b}_ztf_basin_px`, the basin
+    its detection owns in `kron.segment`); NaN where it owns none."""
+    a = np.column_stack([src[f'{b}_ztf_basin_px'].values.astype(float) if f'{b}_ztf_basin_px' in src else np.full(len(src), np.nan) for b in BANDS])
+    with np.errstate(all='ignore'), warnings.catch_warnings():
+        warnings.simplefilter('ignore', RuntimeWarning)
+        return np.nanmax(a, axis=1)
 
 
 def point_source(src: pd.DataFrame) -> np.ndarray:
-    """One morphology per object: a point source if culled (`ztf_culled`: a peak inside another object's light, the way
-    a transient sits on its host), else extended when `extendedness` exceeds PSF_KRON_NSIGMA in >= 2 of the measured
-    bands (in the one band if only one is measured)."""
-    return ztf_culled(src) | ~_over_in_two_bands(np.array([extendedness(src, b) for b in BANDS]), PSF_KRON_NSIGMA)
+    """One morphology per object: extended when `extendedness` exceeds PSF_KRON_NSIGMA in >= 2 of the measured bands
+    (in the one band if only one is measured), else a point source."""
+    return ~_over_in_two_bands(np.array([extendedness(src, b) for b in BANDS]), PSF_KRON_NSIGMA)
 
 
 def band_photometry(src: pd.DataFrame, b: str, side: str, point: Optional[np.ndarray] = None) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
@@ -337,12 +344,14 @@ def bright_star_masked(src: pd.DataFrame) -> np.ndarray:
 def ztf_checks(src: pd.DataFrame, b: str, point: np.ndarray, cuts: Cuts = Cuts()) -> List[Tuple[str, np.ndarray]]:
     """ZTF's side of band b, (label, passes) in order. A detection is judged where it was measured; a non-detection
     stands for the reference image's limit at the PS1 position, so it needs the image and valid pixels there (without
-    a PS1 object it has nothing to be compared with, and only coverage is checked). With `cuts.bright_star_mask`,
-    first the position outside every bright star's mask: ZTF's data there (detections, limits) belong to the star's
-    halo or spikes. PS1 judges its own side near stars with its spike and star-core flags (`ps1_checks`). A detection
-    brighter than BRIGHT_MAG_MIN is unusable (saturation). With `cuts.ztf_chi_max`, a detection's DAOPhot chi
+    a PS1 object it has nothing to be compared with, and only coverage is checked). First the object its own peak
+    (`ztf_own_peak`): one on a brighter object's light is no object, and nothing of it is compared. With
+    `cuts.bright_star_mask`, then the position outside every bright star's mask: ZTF's data there (detections, limits) belong to the star's
+    halo or spikes. PS1 judges its own side near stars with its spike and star-core flags (`ps1_checks`). With `cuts.ztf_chi_max`, a detection's DAOPhot chi
     (PSF-fit residual RMS over the expected) at most that, for point sources only with `cuts.chi_point_only`: above it
-    the PSF fit failed (blends, bleed columns). Last, an extended object detected at PSF S/N >= SNR_MIN has a Kron
+    the PSF fit failed (blends, bleed columns). With `cuts.sharp_max`, a detection at S/N >= SNR_MIN no broader or
+    narrower than the PSF by more than that (|sharp|, the observed FWHM^2 minus the PSF's: > 0 extended, < 0 a
+    cosmic ray or hard edge; below SNR_MIN it is noise), for point sources only with `cuts.sharp_point_only`. Last, an extended object detected at PSF S/N >= SNR_MIN has a Kron
     magnitude (`band_photometry`), the magnitude it is judged by (a fainter one without a Kron is a sub-threshold
     source and its limit stands in), and, with `cuts.kron_masked_max`, a Kron aperture at most that fraction masked
     (other objects' basins, bad pixels): beyond it the Kron flux is mostly a guess."""
@@ -350,12 +359,14 @@ def ztf_checks(src: pd.DataFrame, b: str, point: np.ndarray, cuts: Cuts = Cuts()
     clear = src[f'{b}_ztf_nan_dist'].values > NAN_RADIUS_PX                           # the detection's image, or the limit's
     chi_any = ~point if cuts.chi_point_only else np.zeros(len(src), bool)               # objects exempt from the chi check
     mask = [('ZTF: outside bright-star masks', ~bright_star_masked(src))] if cuts.bright_star_mask else []
-    return mask + [('ZTF image covers the position', det | src[f'{b}_ztf_covered'].values),
+    return [('ZTF: its own peak (kept by the culling, or matched to PS1)', ztf_own_peak(src))] + mask + [('ZTF image covers the position', det | src[f'{b}_ztf_covered'].values),
             ('ZTF: DAOPhot flags = 0', ~det | (src[f'{b}_ztf_flags'].values == 0)),
-            (f'ZTF: PSF mag >= {BRIGHT_MAG_MIN:g}', ~det | ~(src[f'{b}_ztf_psf'].values < BRIGHT_MAG_MIN)),
             *([(f'ZTF: DAOPhot chi <= {cuts.ztf_chi_max:g}' + (' (point sources)' if cuts.chi_point_only else ''),
                 ~det | chi_any | ~(src[f'{b}_ztf_chi'].values > cuts.ztf_chi_max))]
               if cuts.ztf_chi_max is not None else []),
+            *([(f'ZTF: |sharp| <= {cuts.sharp_max:g} at S/N >= {SNR_MIN:g}' + (' (point sources)' if cuts.sharp_point_only else ''),
+                ~det | (~point & cuts.sharp_point_only) | ~(src[f'{b}_ztf_snr'].values >= SNR_MIN) | ~(np.abs(src[f'{b}_ztf_sharp'].values) > cuts.sharp_max))]
+              if cuts.sharp_max is not None else []),
             (f'ZTF: > {NAN_RADIUS_PX} px from a masked pixel', clear),
             (f'extended: ZTF Kron measured for a detection at S/N >= {SNR_MIN:g}', ~det | band_photometry(src, b, 'ztf', point)[3] | ~(src[f'{b}_ztf_snr'].values >= SNR_MIN)),
             *([(f'extended: ZTF Kron aperture <= {100 * cuts.kron_masked_max:g}% masked',
@@ -376,7 +387,7 @@ def ps1_checks(src: pd.DataFrame, b: str, point: np.ndarray, cuts: Cuts = Cuts()
     or a crowded one in the Galactic plane, gives nothing a limit could stand in for). With `cuts.ps1_sky_max`, then a
     residual sky at most that (a band without a sky value passes); with
     `cuts.ps1_min_nframes`, then a stack of at least that many input frames (nFrames 0, i.e. no stack input, fails);
-    a PSF magnitude no brighter than BRIGHT_MAG_MIN (saturation); then, with `cuts.ps1_chisq_max`, a PSF-fit reduced
+    then, with `cuts.ps1_chisq_max`, a PSF-fit reduced
     chi^2 at most that (a band without one passes; point sources only with `cuts.chi_point_only`); last, with
     `cuts.ps1_require_primary`, the object having a stack row in its primary skycell (`ps1_n_primary_rows`, rows with
     infoFlag3 STACK_PRIMARY): PS1 notes an object can be missed in its primary skycell and appear only in a
@@ -397,7 +408,6 @@ def ps1_checks(src: pd.DataFrame, b: str, point: np.ndarray, cuts: Cuts = Cuts()
     return (stack + sky + frames + [(label, none | ~_bits(src[f'{b}_ps1_{col}'].values, bit)) for label, col, bit in PS1_BAND_FLAGS]
             + [('PS1: measured in the band', none | src[f'{b}_ps1_meas'].values),
                (f'extended: PS1 Kron measured for a detection at S/N >= {SNR_MIN:g}', none | measured | ~(src[f'{b}_ps1_snr'].values >= SNR_MIN)),
-               (f'PS1: PSF mag >= {BRIGHT_MAG_MIN:g}', none | ~(src[f'{b}_ps1_psf'].values < BRIGHT_MAG_MIN)),
                (f'PS1: psfQfPerfect > {PSF_QF_MIN}', none | (src[f'{b}_ps1_psfQfPerfect'].values > PSF_QF_MIN))]
             + ([(f'PS1: psfChiSq <= {cuts.ps1_chisq_max:g}' + (' (point sources)' if cuts.chi_point_only else ''),
                  none | (~point if cuts.chi_point_only else False) | ~(src[f'{b}_ps1_psfChiSq'].values > cuts.ps1_chisq_max))]
@@ -520,6 +530,16 @@ def compared_magnitudes(src: pd.DataFrame, b: str) -> Tuple[np.ndarray, np.ndarr
     p_out = np.where(cat == 1, np.where(forced, p, p_lim), p)
     p_err_out = np.where(cat == 1, np.where(forced, p_err, 0.0), p_err)
     return z_out, z_err_out, p_out, p_err_out
+
+
+def in_envelope_range(src: pd.DataFrame, b: str) -> np.ndarray:
+    """Band b has no measurement brighter than BRIGHT_MAG_MIN, where the envelopes start: brighter, either survey is
+    near saturation and there is no envelope to judge the band by. Both the PSF and the Kron magnitude of each side
+    the band measures are tested; a side whose limit stands in is not a measurement and never too bright."""
+    cat = src[f'{b}_cat'].values
+    measured = {'ztf': (cat != 2) | src[f'{b}_ztf_use_meas'].values, 'ps1': (cat != 1) | src[f'{b}_ps1_use_forced'].values}
+    bright = [measured[side] & (src[f'{b}_{side}_{kind}'].values < BRIGHT_MAG_MIN) for side in measured for kind in ('psf', 'kron')]
+    return ~np.logical_or.reduce(bright)
 
 
 def assign_catalogs(src: pd.DataFrame, cuts: Cuts = Cuts()) -> pd.DataFrame:
@@ -733,10 +753,8 @@ def kde_envelopes(tabs: Dict[str, Table], mag_grid: np.ndarray = ENVELOPE_MAG_GR
     source's Gaussian is evaluated once, only within +-n_sigma (beyond 10 sigma the weight is ~1e-23), and accumulated into sub-bins of the grid step; a
     window is the sum of the sub-bins it covers. Rows are normalised later (Envelope_KDE builds the CDF per row).
     A row whose window holds fewer than `min_per_row` objects is unmeasured (NaN) and, with `monotone_from` set, takes
-    the nearest measured row; fainter than `monotone_from` (None: off), rows are widened by `widen_faint_rows`. The grid starts at 16 mag: the
-    bright-star mask removed every Gaia G < 16 star when it was set (it now stops at BRIGHT_STAR_G_MAX = 13.5), so
-    brighter rows would sample galaxies, not the typical object; brighter sources are judged against the 16 mag row
-    (`Envelope_KDE.sigma` clamps to the grid)."""
+    the nearest measured row; fainter than `monotone_from` (None: off), rows are widened by `widen_faint_rows`. The grid starts at
+    BRIGHT_MAG_MIN: no brighter band reaches the envelopes (`in_envelope_range`)."""
     step = mag_grid[1] - mag_grid[0]
     per_window = int(round(2 * half_bin_width / step))                    # sub-bins per window (4 for 0.5 / 0.25)
     edge0 = mag_grid[0] - half_bin_width
@@ -860,6 +878,11 @@ def gaia_field(field_id: int, data_dir: Optional[str] = None, box: Optional[Tupl
     `box` = (ra0, ra1, dec0, dec1) and cached (`tools/prefetch_gaia.py` fills it ahead for the footprint)."""
     path = gaia_path(field_id, data_dir)
     if not os.path.exists(path):
+        standin = gaia_standin(field_id, data_dir)
+        if standin is not None:
+            warnings.warn(f'field {field_id}: no Gaia DR3 table ({path}); using the local stand-in (`gaia_standin`) '
+                          f'until tools/prefetch_gaia.py fills it')
+            return standin
         if box is None:
             raise FileNotFoundError(f'no Gaia table for field {field_id}: {path} (run tools/prefetch_gaia.py)')
         os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -868,18 +891,70 @@ def gaia_field(field_id: int, data_dir: Optional[str] = None, box: Optional[Tupl
     return pd.read_parquet(path)
 
 
+def gaia_standin(field_id: int, data_dir: Optional[str] = None) -> Optional[pd.DataFrame]:
+    """A stand-in for the field's Gaia DR3 table from the older local caches, or None without them: the DR3
+    astrometry table (`gaia_cache/<field>.parquet` or `.ecsv`: positions, proper motions, parallax S/N, ref_epoch; no G)
+    with G from the DR2 G < 16 table (`<field>_bright_G16_dr2.parquet`) where a DR2 star lies within 1", and the DR2
+    stars with no astrometry row added (no proper motion; DR2's epoch). G is missing below G = 16, where the proper-
+    motion check then has no Quaia limit (`gaia_population_ok`: the significance alone decides) and nothing is masked."""
+    base = os.path.join(data_dir or get_data_path(), 'gaia_cache', f'{int(field_id):06d}')
+    if os.path.exists(base + '.parquet'):
+        astro = pd.read_parquet(base + '.parquet')
+    elif os.path.exists(base + '.ecsv'):
+        from astropy.table import Table
+        astro = Table.read(base + '.ecsv', format='ascii.ecsv').to_pandas()
+    else:
+        return None
+    astro = astro.reset_index(drop=True).assign(phot_g_mean_mag=np.nan)
+    if os.path.exists(base + '_bright_G16_dr2.parquet'):
+        dr2 = pd.read_parquet(base + '_bright_G16_dr2.parquet', columns=['ra', 'dec', 'phot_g_mean_mag'])
+        d, j = cKDTree(sky_xyz(astro.ra.values, astro.dec.values)).query(sky_xyz(dr2.ra.values, dr2.dec.values))
+        hit = chord_to_arcsec(d) < 1.0
+        astro.loc[j[hit], 'phot_g_mean_mag'] = dr2.phot_g_mean_mag.values[hit]
+        astro = pd.concat([astro, dr2[~hit].assign(ref_epoch=2015.5)], ignore_index=True)
+    return astro
+
+
+def gaia_positions(gaia: pd.DataFrame, epoch) -> Tuple[np.ndarray, np.ndarray]:
+    """(ra, dec) of the Gaia sources at `epoch` (Julian year: one for all, or one per source), moved from `ref_epoch` by
+    their proper motions; a source without one, or a table without astrometry, stays where it is."""
+    if not {'pmra', 'pmdec', 'ref_epoch'} <= set(gaia.columns):
+        return gaia.ra.values, gaia.dec.values
+    dt = epoch - gaia.ref_epoch.values.astype(float)
+    return (gaia.ra.values + np.nan_to_num(gaia.pmra.values.astype(float) * dt) / 3.6e6 / np.cos(np.radians(gaia.dec.values)),
+            gaia.dec.values + np.nan_to_num(gaia.pmdec.values.astype(float) * dt) / 3.6e6)
+
+
+def position_epoch(src: pd.DataFrame) -> np.ndarray:
+    """The epoch (Julian year) of each object's position: GAIA_OBS_EPOCH for a ZTF object; for a PS1-only object its
+    stack epoch (`ps1_epoch`, from the builder), PS1_EPOCH where it has none."""
+    ps1 = src.ps1_epoch.values.astype(float) if 'ps1_epoch' in src else np.full(len(src), np.nan)
+    return np.where(src.ztf_idx.values >= 0, GAIA_OBS_EPOCH, np.where(np.isfinite(ps1), ps1, PS1_EPOCH))
+
+
 def annotate_gaia(src: pd.DataFrame, gaia: pd.DataFrame, max_arcsec: float = GAIA_MATCH_ARCSEC) -> pd.DataFrame:
-    """Nearest Gaia DR3 source within `max_arcsec`, positions propagated to GAIA_OBS_EPOCH: `gaia_sep_arcsec`,
-    `gaia_g` (its G magnitude), `gaia_pm`, `gaia_pmra`, `gaia_pmdec`, `gaia_pmra_err`, `gaia_pmdec_err` (mas/yr) and `gaia_parallax_over_error` (the
-    Gaia cache holds the ratio, not the parallax); NaN without a match or without that quantity. The significances
-    the population cut uses are computed from these (`gaia_pm_significance`)."""
-    coords = SkyCoord(gaia.ra.values * u.deg, gaia.dec.values * u.deg,
-                      pm_ra_cosdec=np.nan_to_num(gaia.pmra.values) * u.mas / u.yr, pm_dec=np.nan_to_num(gaia.pmdec.values) * u.mas / u.yr,
-                      obstime=Time(gaia.ref_epoch.values, format='jyear')).apply_space_motion(new_obstime=Time(GAIA_OBS_EPOCH, format='jyear'))
-    idx, sep, _ = match_coordinates_sky(SkyCoord(src.ra.values * u.deg, src.dec.values * u.deg), coords)
-    ok = sep.arcsec <= max_arcsec
-    take = lambda col: np.where(ok, gaia[col].values[idx], np.nan).astype(np.float32)
-    return _attach(src, {'gaia_sep_arcsec': np.where(ok, sep.arcsec, np.nan).astype(np.float32),
+    """Nearest Gaia DR3 source within `max_arcsec`, with Gaia moved to the epoch of each object's position
+    (`position_epoch`): a ZTF object sits where the star was around 2021, a PS1-only object where it was around 2012,
+    and a star at 200 mas/yr is 1.8" from one to the other (on field 860, 49 PS1-only stars reached the candidates
+    this way while Gaia was moved to 2021 for every object). Columns `gaia_sep_arcsec`, `gaia_g` (its G magnitude),
+    `gaia_pm`, `gaia_pmra`, `gaia_pmdec`, `gaia_pmra_err`, `gaia_pmdec_err` (mas/yr) and `gaia_parallax_over_error`
+    (the Gaia cache holds the ratio, not the parallax); NaN without a match or without that quantity. The
+    significances the population cut uses are computed from these (`gaia_pm_significance`)."""
+    xyz, epoch = sky_xyz(src.ra.values, src.dec.values), position_epoch(src)
+    idx, sep = np.zeros(len(src), int), np.full(len(src), np.inf)
+    ztf, ps1 = np.flatnonzero(src.ztf_idx.values >= 0), np.flatnonzero(src.ztf_idx.values < 0)
+    if len(gaia) and len(ztf):                                             # the ZTF objects share one epoch
+        d, idx[ztf] = cKDTree(sky_xyz(*gaia_positions(gaia, GAIA_OBS_EPOCH))).query(xyz[ztf]); sep[ztf] = chord_to_arcsec(d)
+    if len(gaia) and len(ps1):                                             # PS1-only: the nearest few at PS1_EPOCH, each then placed at the object's own epoch
+        k = min(GAIA_CANDIDATES, len(gaia))
+        cand = cKDTree(sky_xyz(*gaia_positions(gaia, PS1_EPOCH))).query(xyz[ps1], k=k)[1].reshape(len(ps1), k)
+        ra, dec = gaia_positions(gaia.iloc[cand.ravel()], np.repeat(epoch[ps1], k))
+        d = chord_to_arcsec(np.linalg.norm(sky_xyz(ra, dec) - np.repeat(xyz[ps1], k, axis=0), axis=1)).reshape(len(ps1), k)
+        best = d.argmin(axis=1)
+        idx[ps1], sep[ps1] = cand[np.arange(len(ps1)), best], d[np.arange(len(ps1)), best]
+    ok = sep <= max_arcsec
+    take = lambda col: np.where(ok, gaia[col].values[idx], np.nan).astype(np.float32) if len(gaia) else np.full(len(src), np.nan, np.float32)
+    return _attach(src, {'gaia_sep_arcsec': np.where(ok, sep, np.nan).astype(np.float32),
                          'gaia_g': take('phot_g_mean_mag') if 'phot_g_mean_mag' in gaia else np.full(len(src), np.nan, np.float32),
                          'gaia_pm': take('pm'), 'gaia_pmra': take('pmra'), 'gaia_pmdec': take('pmdec'),
                          'gaia_pmra_err': take('pmra_error'), 'gaia_pmdec_err': take('pmdec_error'),
@@ -920,19 +995,24 @@ def gaia_population_ok(src: pd.DataFrame) -> Tuple[np.ndarray, np.ndarray]:
 # ----------------------------------------------------------------------------------------------- bright stars
 
 def bright_star_radius(g: np.ndarray) -> np.ndarray:
-    """Mask radius in arcsec around a star of Gaia G magnitude `g`: 850" x 1.4^-G, 29" at G = 10, 7.6" at G = 14,
-    3.9" at G = 16 (about half the Legacy Surveys DR9 MEDIUM radius, legacypipe `mask_radius_for_mag`, which removed
-    clean sources next to unsaturated G ~ 15 stars on ZTF's coadds)."""
-    return 850.0 * 1.4 ** (-np.asarray(g, float))
+    """Mask radius in arcsec around a star of Gaia G magnitude `g`: STAR_R16 x STAR_R_GROWTH^(16 - G), 3.85" at G = 16,
+    8.7" at G = 14, 44" at G = 10, 222" at G = 6. R at G >= 14 is about half the Legacy Surveys DR9 MEDIUM radius
+    (legacypipe `mask_radius_for_mag`, which removed clean sources next to unsaturated G ~ 15 stars on ZTF's coadds);
+    the growth (1.5 per magnitude, 1.4 before 2026-11-30) makes the circles and spikes of G <~ 10 stars reach the bleed
+    columns and spikes of ZTF's deep coadds (field 860: 4 of 4 bleed-column in_ztf candidates masked)."""
+    return STAR_R16 * STAR_R_GROWTH ** (16.0 - np.asarray(g, float))
 
 
 def bright_stars(field_id: int, data_dir: Optional[str] = None, box: Optional[Tuple[float, float, float, float]] = None,
                  gaia: Optional[pd.DataFrame] = None) -> pd.DataFrame:
     """Gaia stars with G < BRIGHT_STAR_G_MAX over the field (`ra`, `dec`, `phot_g_mean_mag`), from the field's Gaia
-    DR3 table (`gaia_field`, or `gaia` if given)."""
+    DR3 table (`gaia_field`, or `gaia` if given), moved to GAIA_OBS_EPOCH by their proper motions (`gaia_positions`), where
+    the ZTF images saw them: a fast star's spike boxes (SPIKE_WIDTH_ARCSEC wide) would
+    otherwise miss its bleed column (field 860: a G 7.3 star at 419 mas/yr is 2" off)."""
     gaia = gaia_field(field_id, data_dir, box) if gaia is None else gaia
-    stars = gaia[gaia.phot_g_mean_mag < BRIGHT_STAR_G_MAX]
-    return stars[['ra', 'dec', 'phot_g_mean_mag']].reset_index(drop=True)
+    stars = gaia[gaia.phot_g_mean_mag < BRIGHT_STAR_G_MAX].reset_index(drop=True)
+    ra, dec = gaia_positions(stars, GAIA_OBS_EPOCH)
+    return pd.DataFrame({'ra': ra, 'dec': dec, 'phot_g_mean_mag': stars.phot_g_mean_mag.values})
 
 
 def annotate_skycells(src: pd.DataFrame) -> pd.DataFrame:
@@ -961,8 +1041,9 @@ def ps1_skycell_bad(src: pd.DataFrame, b: Optional[str] = None) -> np.ndarray:
 
 
 def spike_half_length(mag: np.ndarray) -> np.ndarray:
-    """Half-length in arcsec of a bright star's diffraction-spike boxes: the mask radius at G = SPIKE_ANCHOR_G, growing
-    by SPIKE_GROWTH per magnitude brighter (tuned by eye on field 860's reference images, Notebooks/star_mask_860)."""
+    """Half-length in arcsec of a bright star's diffraction-spike boxes: the star's mask radius times SPIKE_GROWTH per
+    magnitude brighter than SPIKE_ANCHOR_G (so STAR_R_GROWTH x SPIKE_GROWTH per magnitude in all; tuned by eye on field
+    860's reference images, Notebooks/star_mask_860)."""
     mag = np.asarray(mag, float)
     return bright_star_radius(mag) * SPIKE_GROWTH ** (SPIKE_ANCHOR_G - mag)
 
@@ -1087,8 +1168,9 @@ class Waterfall:
 
 
 def ztf_sharpness(src: pd.DataFrame) -> np.ndarray:
-    """One DAOPhot sharpness per object: the inverse-variance mean over its ZTF detections, weighting each band by
-    S/N^2 (DAOPhot gives no sharpness error; it scales as 1/S/N). NaN without a ZTF detection."""
+    """One DAOPhot sharpness per object, for diagnostics (the filter tests each band, `ztf_checks`): the inverse-variance
+    mean over its ZTF detections, weighting each band by S/N^2 (DAOPhot gives no sharpness error; it scales as 1/S/N).
+    NaN without a ZTF detection."""
     num = np.zeros(len(src)); den = np.zeros(len(src))
     for b in BANDS:
         sharp, snr = src[f'{b}_ztf_sharp'].values, src[f'{b}_ztf_snr'].values
@@ -1097,59 +1179,43 @@ def ztf_sharpness(src: pd.DataFrame) -> np.ndarray:
     return np.divide(num, den, out=np.full(len(src), np.nan), where=den > 0)
 
 
-def ztf_chi(src: pd.DataFrame) -> np.ndarray:
-    """One DAOPhot chi per object: the median over its ZTF detections. NaN without a ZTF detection."""
-    chi = np.column_stack([np.where(ztf_detected(src, b), src[f'{b}_ztf_chi'].values, np.nan) for b in BANDS])
-    with warnings.catch_warnings():
-        warnings.simplefilter('ignore', RuntimeWarning)                   # all-NaN rows
-        return np.nanmedian(chi, axis=1)
-
-
-def sharpness_fails(src: pd.DataFrame, point: np.ndarray, cuts: Cuts = Cuts()) -> np.ndarray:
-    """Objects whose S/N^2-weighted |sharp| exceeds `cuts.sharp_max`; with `cuts.sharp_point_only`, point sources only."""
-    if cuts.sharp_max is None:
-        return np.zeros(len(src), bool)
-    fails = np.abs(ztf_sharpness(src)) > cuts.sharp_max
-    return fails & point if cuts.sharp_point_only else fails
-
-
 def real_checks(src: pd.DataFrame, catalog: int, cuts: Cuts = Cuts()) -> List[Tuple[str, np.ndarray]]:
     """Object-wide tests that a `catalog` object is real, (label, passes) in order. For in_pstarr, where nothing but
     PS1 vouches for the object, PS1's own detection pass must have found it in at least PS1_MIN_STACK_DETECTIONS stacks
     (our S/N can call a forced measurement D where that pass found nothing: a blend or an underestimated error); an
     in_both object has a ZTF detection vouching for it, and on field 860 the check removed only real faint objects
-    there. For in_ztf, where ZTF alone vouches for the object, its profile must be a point source's: |sharp| at most
-    `cuts.in_ztf_sharp_max` and the median DAOPhot chi over its detections (`ztf_chi`) at most `cuts.in_ztf_chi_max`.
-    Nearly every ZTF-only object outside that locus is a DAOPhot shred of a galaxy (ALLSTAR subtracts a neighbour only
-    as a PSF at its centre, so a galaxy's remaining light is fit as more objects, broad and with large residuals);
-    calibrated on field 860's in_both point sources (99th percentiles |sharp| 0.25, chi 2.4 at S/N 10-20) and the
-    thresholds ZTF's own documentation and users apply to these columns. Where the PS1 side is a measurement (in_both, in_pstarr), neither BAD_STACK nor SUSPECT_STACK (qualityFlag:
+    there. Where the PS1 side is a measurement (in_both, in_pstarr), neither BAD_STACK nor SUSPECT_STACK (qualityFlag:
     at most one good measurement). For in_ztf the PS1 side is a limit and these only say the object is faint there."""
     checks = []
-    sharp_max, isolation_arcsec = cuts.sharp_max, cuts.isolation_arcsec
-    if sharp_max is not None and catalog in (0, 1):                     # in_pstarr: ZTF sharp only at S/N < 5, noise-dominated
-        label = f'ZTF: S/N²-weighted |sharp| <= {sharp_max}' + (' (point sources)' if cuts.sharp_point_only else '')
-        checks.append((label, ~sharpness_fails(src, src.point_source.values, cuts)))
-    if catalog == 1 and cuts.in_ztf_reject_culled:                         # ZTF alone vouches for it: its peak must be its own,
-        checks.append(('ZTF: not culled (a peak of a brighter object\'s light)', ~ztf_culled(src)))   # not one psphot's culling absorbs
-    if catalog == 1:                                                       # ZTF alone vouches for the object: a point source's profile
-        exempt, tag = (~src.point_source.values, ', point sources') if cuts.in_ztf_locus_point_only else (np.zeros(len(src), bool), '')
-        if cuts.in_ztf_sharp_max is not None:
-            checks.append((f'ZTF: S/N²-weighted |sharp| <= {cuts.in_ztf_sharp_max:g} (point-source locus{tag})',
-                           exempt | ~(np.abs(ztf_sharpness(src)) > cuts.in_ztf_sharp_max)))
-        if cuts.in_ztf_chi_max is not None:
-            checks.append((f'ZTF: median DAOPhot chi <= {cuts.in_ztf_chi_max:g} (point-source locus{tag})',
-                           exempt | ~(ztf_chi(src) > cuts.in_ztf_chi_max)))
+    isolation_arcsec = cuts.isolation_arcsec
+    if catalog == 1 and cuts.in_ztf_basin_px_max is not None:              # a faint detection that owns a huge basin sits on light that is not its own
+        checks.append((f'ZTF: segmentation basin <= {cuts.in_ztf_basin_px_max:g} px (extended)',
+                       src.point_source.values | ~(ztf_basin_px(src) > cuts.in_ztf_basin_px_max)))
     if catalog == 2:                                                       # PS1's own detection pass, where nothing else vouches for the object
         checks.append((f'PS1: nStackDetections >= {PS1_MIN_STACK_DETECTIONS}',
                        src.ps1_nStackDetections.values >= PS1_MIN_STACK_DETECTIONS))
     if catalog in (0, 2):                                                  # PS1's own verdict on its stack, wherever its side is a measurement
         checks.append(('PS1: not BAD_STACK', ~_bits(src.ps1_qualityFlag.values, BAD_STACK)))          # <= 1 good or suspect measurement
         checks.append(('PS1: not SUSPECT_STACK', ~_bits(src.ps1_qualityFlag.values, SUSPECT_STACK)))  # <= 1 good measurement
-    if isolation_arcsec is not None and catalog in (1, 2):                 # last: the waterfall credits it only with what
+    if isolation_arcsec is not None and catalog == 2:                      # last: the waterfall credits it only with what
         checks.append((f'no other object within {isolation_arcsec:g}"',    # the checks above let through
                        ~(src.nearest_other_arcsec.values <= isolation_arcsec)))
     return checks
+
+
+def branch_band_checks(src: pd.DataFrame, catalog: int, cuts: Cuts = Cuts()) -> List[Tuple[str, Dict[str, np.ndarray]]]:
+    """The per-band checks made once an object has its catalog, (label, {band: passes}) in order; a band that fails is
+    dropped. For in_ztf point sources, where ZTF alone vouches for the object, the ZTF detection's DAOPhot chi at most
+    `cuts.in_ztf_chi_max`: nearly every ZTF-only detection above it is a DAOPhot shred of a galaxy (ALLSTAR subtracts
+    a neighbour only as a PSF at its centre, so the remaining light is fit as more objects, with large residuals);
+    on field 860's in_both point sources the 99th percentile of chi is 2.2-2.7 at S/N 5-20. For every catalog, the
+    band inside the envelopes' range (`in_envelope_range`)."""
+    checks = []
+    if catalog == 1 and cuts.in_ztf_chi_max is not None:
+        point = src.point_source.values
+        checks.append((f'ZTF: DAOPhot chi <= {cuts.in_ztf_chi_max:g} (in_ztf point sources)',
+                       {b: ~point | ~(src[f'{b}_ztf_chi'].values > cuts.in_ztf_chi_max) for b in BANDS}))
+    return checks + [(RANGE_STEP, {b: in_envelope_range(src, b) for b in BANDS})]
 
 
 def measured_sides_snr_ok(src: pd.DataFrame, b: str, snr_min: Optional[float] = None) -> np.ndarray:
@@ -1200,17 +1266,17 @@ def quality_waterfall(src: pd.DataFrame, cuts: Cuts = Cuts()) -> Waterfall:
 
 def cut_bands(src: pd.DataFrame, catalog: int, cuts: Cuts = Cuts(), population: bool = True) -> Tuple[Waterfall, Dict[str, np.ndarray]]:
     """One catalog's chain from its comparable objects up to the |sigma| cut, every cut its own waterfall step:
-    the confident checks, then (with `population`) the population checks. Returns (waterfall, {band: rows still in}),
+    the confident checks (`real_checks`, object-wide), the per-band checks (`branch_band_checks`), then (with
+    `population`) the population checks. Returns (waterfall, {band: rows still in}),
     the bands that reach the |sigma| step. An object leaves as soon as fewer than two bands remain."""
     name = CATALOG.get(catalog, NOT_COMPARABLE)
     wf = Waterfall(name)
     rows = src['catalog'].values == catalog
     m = {b: rows & (src[f'{b}_cat'].values >= 0) for b in BANDS}
     wf.add(COMPARABLE, m)
-    alive = sum(m[b].astype(int) for b in BANDS) >= 2
-    for label, ok in real_checks(src, catalog, cuts):
+    for label, ok in [(label, {b: ok for b in BANDS}) for label, ok in real_checks(src, catalog, cuts)] + branch_band_checks(src, catalog, cuts):
         for b in BANDS:
-            m[b] &= ok
+            m[b] &= ok[b]
         alive = sum(m[b].astype(int) for b in BANDS) >= 2
         for b in BANDS:
             m[b] &= alive
@@ -1228,6 +1294,7 @@ def population_checks(src: pd.DataFrame) -> List[Tuple[str, np.ndarray]]:
     return [(f'Gaia: no proper motion at {GAIA_NSIGMA:.0f}σ', pm_ok), (f'Gaia: no parallax at {GAIA_NSIGMA:.0f}σ', plx_ok)]
 
 
+RANGE_STEP = f'measured no brighter than {BRIGHT_MAG_MIN:g} mag (the envelopes\' bright edge)'
 SIGMA_STEP = f'|σ| > {SIGMA_BOUNDARY:.0f} in >= 2 bands'
 SIGN_STEP = '... >= 2 of them the same sign'
 
@@ -1419,38 +1486,6 @@ def catalog_flowchart(src: pd.DataFrame, cuts: Cuts = Cuts(), table: Optional[pd
 
 # ----------------------------------------------------------------------------------------------- driver
 
-def annotate_neighbours(src: pd.DataFrame) -> pd.DataFrame:
-    """`inside_brighter_kron`: inside the Kron aperture of a brighter object (PS1's KronRad, or our ZTF aperture) of
-    either survey -- every ZTF object at its position and every PS1 object at its own position, matched or not,
-    whatever it does in the pipeline; the object's own entries never count. The light there belongs to that object (a
-    galaxy's outskirts). The distance to the nearest other object, `nearest_other_arcsec`, comes from the builder
-    (`field_tables.nearest_other`). An object's magnitude is its brightest PSF magnitude in any band of either survey;
-    a Kron radius is the largest finite one over the bands. Distances are exact angles (`sky_xyz` trees)."""
-    pos = sky_xyz(src.ra.values, src.dec.values)
-    ztf_rows, ps1_rows = np.flatnonzero(src.ztf_idx.values >= 0), np.flatnonzero(src.ps1_idx.values >= 0)
-    with warnings.catch_warnings():
-        warnings.simplefilter('ignore', RuntimeWarning)                                   # all-NaN rows
-        z_mag = np.nanmin(np.c_[[src[f'{b}_ztf_psf'].values for b in BANDS]].T, axis=1)
-        p_mag = np.nanmin(np.c_[[src[f'{b}_ps1_psf'].values for b in BANDS]].T, axis=1)
-        z_rad = np.nanmax(np.c_[[src[f'{b}_ztf_kron_rap'].values for b in BANDS]].T, axis=1)
-        p_rad = np.nanmax(np.c_[[src[f'{b}_ps1_kron_rad'].values for b in BANDS]].T, axis=1)
-        own_mag = np.nanmin(np.c_[z_mag, p_mag], axis=1)
-    owner = np.r_[ztf_rows, ps1_rows]                                                   # the object each entry belongs to
-    entries = np.r_[pos[ztf_rows], sky_xyz(src.ps1_ra.values[ps1_rows], src.ps1_dec.values[ps1_rows])]
-    e_mag, e_rad = np.r_[z_mag[ztf_rows], p_mag[ps1_rows]], np.r_[z_rad[ztf_rows], p_rad[ps1_rows]]
-    # inside a brighter entry's Kron aperture: every object within each aperture's radius (searched out to
-    # KRON_REACH_ARCSEC: a larger PS1 KronRad is a deblending accident), as one flat pair list
-    in_kron = np.zeros(len(src), bool)
-    with_rad = np.flatnonzero(np.isfinite(e_rad))
-    hits = cKDTree(pos).query_ball_point(entries[with_rad], chord(np.minimum(e_rad[with_rad], KRON_REACH_ARCSEC)), return_sorted=False)
-    n_hits = np.fromiter((len(h) for h in hits), int, len(hits))
-    e = np.repeat(with_rad, n_hits)                                                     # the entry of each pair
-    i = np.fromiter((j for h in hits for j in h), int, int(n_hits.sum()))               # the object inside it
-    inside = (owner[e] != i) & (e_mag[e] < own_mag[i])
-    in_kron[i[inside]] = True
-    return _attach(src, {'inside_brighter_kron': in_kron})
-
-
 def field_box(src: pd.DataFrame, pad_deg: float = 0.4) -> Tuple[float, float, float, float]:
     """(ra0, ra1, dec0, dec1) around the objects, padded for the brightest stars' masks (3 R ~ 0.35 deg at G = 4); a
     field across RA = 0 gives ra0 < 0."""
@@ -1463,15 +1498,15 @@ def field_box(src: pd.DataFrame, pad_deg: float = 0.4) -> Tuple[float, float, fl
 def prepare_field(field_id: int, data_dir: Optional[str] = None) -> pd.DataFrame:
     """The parts that do not depend on the photometry choices: the merged table (`load_merged`) with its Gaia match,
     whether DR2's catalog is missing at its position, its distance to the nearest bright star and whether it is in one
-    of that star's spike boxes (oriented along the detector columns, `ztf_column_pa`), and whether it sits inside a
-    brighter object's Kron aperture. `nearest_other_arcsec` comes with the merged table."""
+    of that star's spike boxes (oriented along the detector columns, `ztf_column_pa`). `nearest_other_arcsec` comes
+    with the merged table."""
     data_dir = data_dir or get_data_path()
     base = load_merged(field_id, data_dir)
     gaia = gaia_field(field_id, data_dir, box=field_box(base, pad_deg=GAIA_PAD_DEG))
     stars = bright_stars(field_id, data_dir, gaia=gaia)
     stars['column_pa'] = ztf_column_pa(field_id, stars.ra.values, stars.dec.values, data_dir)
     base = annotate_gaia(base, gaia)
-    return annotate_neighbours(annotate_bright_stars(annotate_skycells(base), stars))
+    return annotate_bright_stars(annotate_skycells(base), stars)
 
 
 KEPT = 'kept'

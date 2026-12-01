@@ -25,7 +25,7 @@ def object_row(ztf: str, ps1: str, n_stack_detections: int = 3) -> dict:
          'ps1_nStackDetections': n_stack_detections, 'ps1_n_primary_rows': 1,
          'ztf_idx': -1 if set(ztf) <= {'-', 'N'} else 0, 'ps1_idx': -1 if set(ps1) == {'-'} else 0,
          **{c: np.nan for c in ('gaia_pm', 'gaia_pmra', 'gaia_pmdec', 'gaia_pmra_err', 'gaia_pmdec_err')}, 'gaia_parallax_over_error': np.nan, 'bright_star_d_over_R': np.inf, 'in_star_spike': False,
-         'nearest_other_arcsec': np.nan, 'inside_brighter_kron': False}
+         'nearest_other_arcsec': np.nan}
     for b, zc, pc in zip(BANDS, ztf, ps1):
         z = {'det': False, 'snr': np.nan, 'flags': 0, 'covered': True, **ZTF[zc]}
         flux, err, flag, flag2, qf = PS1[pc]
@@ -172,39 +172,31 @@ def test_bright_star_distance_is_in_units_of_the_star_mask_radius():
     assert d[:2] == pytest.approx([0.5, 2.0]) and np.isinf(d[2])
 
 
-def test_the_sharpness_cut_is_object_wide_on_the_snr_weighted_mean():
-    rows = {'broad in g only, faint': {**object_row('SDD', 'DDD'), 'g_ztf_snr': 6.0},      # mean 0.8*36/236 ~ 0.12
-            'broad in g and r': object_row('SSD', 'DDD'),                                  # mean 0.53
-            'no ZTF detection': object_row('---', 'DDD')}
-    s = ff.assign_catalogs(pd.DataFrame(list(rows.values()), index=list(rows)), OFF)
-    assert ff.ztf_sharpness(s) == pytest.approx([0.8 * 36 / 236, 1.6 / 3, np.nan], nan_ok=True)
-    def survivors(catalog, sharp_max):
-        wf = ff.run_branch(s, catalog, OFF.replace(sharp_max=sharp_max))[1]
-        return list(sum(wf.mask(LAST_CONFIDENT(wf))[b] for b in BANDS) > 0)
-    assert survivors(0, None) == [True, True, False]
-    assert survivors(0, 0.5) == [True, False, False]                  # removed whole, not band by band
-    assert survivors(2, 0.5) == [False, False, True]                  # nothing to judge without a ZTF detection
-    assert not any('sharp' in step for step in ff.run_branch(s, 2, OFF.replace(sharp_max=0.5))[1].steps)   # in_pstarr: no sharpness check
+def test_the_sharpness_check_drops_the_band_not_the_object_and_ignores_sub_threshold_detections():
+    rows = {'broad in g': object_row('SDD', 'DDD'), 'broad in g and r': object_row('SSD', 'DDD'),
+            'broad in g at S/N 4': {**object_row('LDD', 'DDD'), 'g_ztf_sharp': 0.8}, 'no ZTF detection': object_row('---', 'DDD')}
+    src = pd.DataFrame(list(rows.values()), index=list(rows)); point = np.ones(len(src), bool)
+    label = 'ZTF: |sharp| <= 0.5 at S/N >= 5'
+    assert list(dict(ff.ztf_checks(src, 'g', point, OFF.replace(sharp_max=0.5)))[label]) == [False, False, True, True]
+    assert label not in dict(ff.ztf_checks(src, 'g', point, OFF))
+    s = ff.assign_catalogs(src, OFF.replace(sharp_max=0.5))
+    assert list(s.g_ztf_status) == ['X', 'X', 'L', 'U'] and list(s.catalog) == [0, -1, 0, 2]      # two sound bands keep the object
+    assert ff.ztf_sharpness(src) == pytest.approx([0.8 / 3, 1.6 / 3, 0.8 * 16 / 216, np.nan], nan_ok=True)
 
 
-def test_in_ztf_needs_a_point_source_profile_and_the_other_catalogs_do_not():
-    rows = {'clean': object_row('DDD', 'LLL'), 'broad': {**object_row('DDD', 'LLL'), **{f'{b}_ztf_sharp': 0.3 for b in BANDS}},
-            'poor fit': {**object_row('DDD', 'LLL'), **{f'{b}_ztf_chi': 3.0 for b in BANDS}},
-            'poor fit in one band': {**object_row('DDD', 'LLL'), 'g_ztf_chi': 3.0},                     # the median over g, r, i is 1
-            'in_both, broad and poor': {**object_row('DDD', 'DDD'), **{f'{b}_ztf_sharp': 0.3 for b in BANDS}, **{f'{b}_ztf_chi': 3.0 for b in BANDS}}}
+def test_in_ztf_point_sources_need_a_good_psf_fit_in_each_band_and_the_other_catalogs_do_not():
+    rows = {'clean': object_row('DDD', 'LLL'), 'poor fit': {**object_row('DDD', 'LLL'), **{f'{b}_ztf_chi': 3.0 for b in BANDS}},
+            'poor fit in g': {**object_row('DDD', 'LLL'), 'g_ztf_chi': 3.0},
+            'in_both, poor fit': {**object_row('DDD', 'DDD'), **{f'{b}_ztf_chi': 3.0 for b in BANDS}}}
     s = ff.assign_catalogs(pd.DataFrame(list(rows.values()), index=list(rows)), OFF)
-    assert list(s.catalog) == [1, 1, 1, 1, 0]
-    assert ff.ztf_chi(s) == pytest.approx([1.0, 1.0, 3.0, 1.0, 3.0])
-    cuts = OFF.replace(in_ztf_sharp_max=0.25, in_ztf_chi_max=2.5)
-    survive = lambda wf: list(sum(wf.mask(LAST_CONFIDENT(wf))[b] for b in BANDS) > 0)
-    ztf = ff.run_branch(s, 1, cuts)[1]
-    assert survive(ztf)[:4] == [True, False, False, True]
-    assert 'ZTF: S/N²-weighted |sharp| <= 0.25 (point-source locus, point sources)' in ztf.steps and 'ZTF: median DAOPhot chi <= 2.5 (point-source locus, point sources)' in ztf.steps
-    everyone = ff.run_branch(s, 1, cuts.replace(in_ztf_locus_point_only=False))[1]
-    assert survive(everyone)[:4] == [True, False, False, True] and 'ZTF: S/N²-weighted |sharp| <= 0.25 (point-source locus)' in everyone.steps
-    both = ff.run_branch(s, 0, cuts)[1]
-    assert survive(both)[4] and not any('point-source locus' in step for step in both.steps)
-    assert survive(ff.run_branch(s, 1, OFF)[1])[:4] == [True, True, True, True]
+    assert list(s.catalog) == [1, 1, 1, 0]
+    cuts = OFF.replace(in_ztf_chi_max=2.5); label = 'ZTF: DAOPhot chi <= 2.5 (in_ztf point sources)'
+    ztf, reach = ff.cut_bands(s, 1, cuts)
+    assert label in ztf.steps and list(reach['g'])[:3] == [True, False, False] and list(reach['r'])[:3] == [True, False, True]   # the band, not the object
+    both, reach = ff.cut_bands(s, 0, cuts)
+    assert label not in both.steps and reach['g'][3]
+    extended = s.assign(point_source=False)
+    assert list(ff.cut_bands(extended, 1, cuts)[1]['g'])[:3] == [True, True, True]                  # point sources only
 
 
 def test_the_stack_flags_are_confident_checks_of_in_both_and_in_pstarr_and_do_not_touch_in_ztf():
@@ -299,7 +291,7 @@ def test_the_nframes_cut_is_off_by_default_and_marks_a_few_frame_ps1_band_untrus
     assert 'PS1: stack nFrames >= 4' in wf.steps
 
 
-def test_isolation_cut_removes_one_survey_objects_with_any_other_object_within_3_arcsec():
+def test_isolation_cut_removes_in_pstarr_objects_with_any_other_object_within_3_arcsec():
     rows = {'in_ztf, other at 2"': {**object_row('DDD', '---'), 'nearest_other_arcsec': 2.0},
             'in_ztf, other at 0.5"': {**object_row('DDD', '---'), 'nearest_other_arcsec': 0.5},
             'in_ztf, other at 5"': {**object_row('DDD', '---'), 'nearest_other_arcsec': 5.0},
@@ -307,18 +299,28 @@ def test_isolation_cut_removes_one_survey_objects_with_any_other_object_within_3
             'in_both, other at 2"': {**object_row('DDD', 'DDD'), 'nearest_other_arcsec': 2.0}}
     s = ff.assign_catalogs(pd.DataFrame(list(rows.values()), index=list(rows)), OFF)
     alive = lambda catalog, iso: list(sum(ff.cut_bands(s, catalog, OFF.replace(isolation_arcsec=iso))[0].mask(-1)[b] for b in BANDS) > 0)
-    assert alive(1, 3.0) == [False, False, True, False, False] and alive(1, None) == [True, True, True, False, False]
+    assert alive(1, 3.0) == alive(1, None) == [True, True, True, False, False]   # in_ztf is not cut
     assert alive(2, 3.0) == [False] * 5 and alive(2, None) == [False, False, False, True, False]
     assert alive(0, 3.0) == [False, False, False, False, True]                # in_both is never cut
 
 
-def test_a_culled_in_ztf_object_is_dropped_but_culling_never_touches_in_both():
-    rows = {'in_ztf': object_row('DDD', '---'), 'in_ztf, culled': {**object_row('DDD', '---'), **{f'{b}_ztf_culled': True for b in BANDS}},
-            'in_both, culled flag': {**object_row('DDD', 'DDD'), **{f'{b}_ztf_culled': True for b in BANDS}}}
+def test_an_extended_in_ztf_object_with_a_huge_basin_is_dropped():
+    ext = lambda px: {**_extended(object_row('DDD', '---')), 'g_ztf_basin_px': 20.0, 'r_ztf_basin_px': px, 'i_ztf_basin_px': np.nan}
+    rows = {'extended, 100 px': ext(100.0), 'extended, 400 px in r': ext(400.0),
+            'point, 400 px': {**object_row('DDD', '---'), 'r_ztf_basin_px': 400.0}, 'no basin column values': object_row('DDD', '---')}
     s = ff.assign_catalogs(pd.DataFrame(list(rows.values()), index=list(rows)), OFF)
-    alive = lambda catalog, on: list(sum(ff.cut_bands(s, catalog, OFF.replace(in_ztf_reject_culled=on))[0].mask(-1)[b] for b in BANDS) > 0)
-    assert alive(1, True) == [True, False, False] and alive(1, False) == [True, True, False]
-    assert alive(0, True) == [False, False, True]
+    alive = lambda px: list(sum(ff.cut_bands(s, 1, OFF.replace(in_ztf_basin_px_max=px))[0].mask(-1)[b] for b in BANDS) > 0)
+    assert list(s.point_source) == [False, False, True, True]
+    assert alive(150) == [True, False, True, True] and alive(None) == [True] * 4
+
+
+def test_a_ztf_object_that_is_not_its_own_peak_is_compared_in_no_band():
+    rows = {'own peak': {**object_row('DDD', '---'), 'ztf_own_peak': True}, 'on a brighter object': {**object_row('DDD', '---'), 'ztf_own_peak': False}}
+    s = ff.assign_catalogs(pd.DataFrame(list(rows.values()), index=list(rows)), OFF)
+    assert list(s.catalog) == [1, -1] and list(s.g_ztf_status) == ['D', 'X']
+    wf = ff.quality_waterfall(s, OFF)
+    out = ff.annotate_outcomes(s, {'all': wf}, {})
+    assert out.g_dropped_by.iloc[1] == 'ZTF: its own peak (kept by the culling, or matched to PS1)'
 
 def _reference_field(rng, n=6000, kron_offset=0.0):
     """ZTF objects over 18-24 mag, PS1 recovering a fraction of them that falls from 1 at 21 to 0 at 23, and the
@@ -416,27 +418,13 @@ def test_a_band_records_whether_it_compares_psf_or_kron_and_the_magnitudes_follo
     assert list(z) == [20.0, 19.0] and list(p) == list(out.loc[['point', 'extended'], 'g_ps1_rec75_limit'])    # in_ztf: the PS1 side is the limit
 
 
-def test_annotate_neighbours_kron_containment_is_against_brighter_objects_only():
-    src = pd.DataFrame({'ra': [10.0, 10.0, 10.0], 'dec': [20.0, 20.0 + 2.0 / 3600, 20.0 + 2.5 / 3600],
-                        'ztf_idx': [0, 1, 2], 'ps1_idx': [-1, -1, -1], 'ps1_ra': np.nan, 'ps1_dec': np.nan, **{f'{b}_ps1_meas': False for b in BANDS}})
-    for b in BANDS:
-        src[f'{b}_ztf_psf'] = [17.0, 21.0, 16.0]; src[f'{b}_ps1_psf'] = np.nan
-        src[f'{b}_ztf_kron_rap'] = [3.0, 3.0, np.nan]; src[f'{b}_ps1_kron_rad'] = np.nan
-    out = ff.annotate_neighbours(src)
-    assert list(out.inside_brighter_kron) == [False, True, False]       # only the faint object sits in a brighter object's aperture
-
-
-def test_kron_containment_and_the_star_mask_use_exact_angles_far_from_the_fields_median_declination():
+def test_the_star_mask_uses_exact_angles_far_from_the_fields_median_declination():
     dec0 = 80.0
     east = lambda arcsec: arcsec / 3600 / np.cos(np.radians(dec0))      # RA offset for a true east offset at dec0
-    # a bright object, a faint one 2.8" east of it (inside its 3" aperture), and filler rows at Dec 70 that pull the
+    # a bright object, a faint one 2.8" east of it, and filler rows at Dec 70 that pull the
     # field's median declination far from 80, where a single cos(dec) misjudges east-west distances by ~2x
     src = pd.DataFrame({'ra': [150.0, 150.0 + east(2.8), 10.0, 20.0, 30.0], 'dec': [dec0, dec0, 70.0, 70.0, 70.0],
                         'ztf_idx': [0, 1, 2, 3, 4], 'ps1_idx': -1, 'ps1_ra': np.nan, 'ps1_dec': np.nan})
-    for b in BANDS:
-        src[f'{b}_ztf_psf'] = [16.0, 21.0, 20.0, 20.0, 20.0]; src[f'{b}_ps1_psf'] = np.nan
-        src[f'{b}_ztf_kron_rap'] = [3.0, np.nan, np.nan, np.nan, np.nan]; src[f'{b}_ps1_kron_rad'] = np.nan
-    assert list(ff.annotate_neighbours(src).inside_brighter_kron[:2]) == [False, True]
     stars = pd.DataFrame({'ra': [150.0], 'dec': [dec0], 'phot_g_mean_mag': [14.0]})
     R = float(ff.bright_star_radius(14.0))
     obj = pd.DataFrame({'ra': [150.0 + east(1.5 * R), 150.0 + east(0.75 * R)], 'dec': [dec0, dec0]})
@@ -518,17 +506,11 @@ def test_the_skycell_check_judges_each_band_by_its_own_row_and_is_liberal_withou
     assert list(ff.ps1_skycell_bad(s, 'i')) == [False, False, True] and list(ff.ps1_skycell_bad(s)) == [True, True, True]
 
 
-def test_the_sharpness_cut_can_be_limited_to_point_sources():
-    rows = {'broad point source': object_row('SSS', 'DDD'), 'broad extended': object_row('SSS', 'DDD')}
-    for r in rows.values():
-        r.update({f'{b}_ztf_kron_err': 0.1 for b in BANDS}); r.update({f'{b}_ps1_kron_err': 0.1 for b in BANDS})
-    rows['broad point source'].update({f'{b}_{s}_kron': 20.0 for b in BANDS for s in ('ztf', 'ps1')}); rows['broad extended'].update({f'{b}_{s}_kron': 19.0 for b in BANDS for s in ('ztf', 'ps1')})
-    s = ff.assign_catalogs(pd.DataFrame(list(rows.values()), index=list(rows)), OFF)
-    assert list(s.point_source) == [True, False]
-    both = ff.run_branch(s, 0, OFF.replace(sharp_max=0.5))[1]; point_only = ff.run_branch(s, 0, OFF.replace(sharp_max=0.5, sharp_point_only=True))[1]
-    survive = lambda wf: list(sum(wf.mask(LAST_CONFIDENT(wf))[b] for b in BANDS) > 0)
-    assert survive(both) == [False, False] and survive(point_only) == [False, True]
-    assert 'ZTF: S/N²-weighted |sharp| <= 0.5 (point sources)' in point_only.steps
+def test_the_sharpness_check_can_be_limited_to_point_sources():
+    src = pd.DataFrame([object_row('SSS', 'DDD')] * 2, index=['point', 'extended']); point = np.array([True, False])
+    everyone, point_only = OFF.replace(sharp_max=0.5), OFF.replace(sharp_max=0.5, sharp_point_only=True)
+    assert list(dict(ff.ztf_checks(src, 'r', point, everyone))['ZTF: |sharp| <= 0.5 at S/N >= 5']) == [False, False]
+    assert list(dict(ff.ztf_checks(src, 'r', point, point_only))['ZTF: |sharp| <= 0.5 at S/N >= 5 (point sources)']) == [False, True]
 
 
 def test_spike_boxes_mask_along_the_four_position_angles_out_to_the_half_length_and_not_across():
@@ -702,12 +684,6 @@ def _extended(row):
     return row
 
 
-def test_an_object_culled_by_the_kron_deblending_is_a_point_source():
-    rows = {'extended': _extended(object_row('DDD', 'DDD')), 'extended, culled in r': {**_extended(object_row('DDD', 'DDD')), 'r_ztf_culled': True}}
-    src = pd.DataFrame(list(rows.values()), index=list(rows))
-    assert list(ff.point_source(src)) == [False, True]
-
-
 def test_the_kron_masking_check_applies_to_extended_objects_only():
     rows = {'clean': _extended(object_row('DDD', 'DDD')), 'masked 30%': {**_extended(object_row('DDD', 'DDD')), 'r_ztf_kron_masked': 0.3}}
     src = pd.DataFrame(list(rows.values()), index=list(rows))
@@ -717,10 +693,63 @@ def test_the_kron_masking_check_applies_to_extended_objects_only():
     assert not any('masked' in l and 'Kron' in l for l, _ in ff.ztf_checks(src, 'r', np.zeros(2, bool), OFF))
 
 
-def test_a_side_brighter_than_the_saturation_limit_is_unusable():
-    rows = {'20 mag': object_row('DDD', 'DDD'), '14 mag': object_row('DDD', 'DDD')}
+def test_a_band_with_a_measurement_brighter_than_the_envelopes_is_dropped_before_the_comparison():
+    rows = {'20 mag': object_row('DDD', 'DDD'), 'r at 14 mag in ZTF': object_row('DDD', 'DDD'), 'in_ztf, r at 14 mag': object_row('DDD', '---')}
     src = pd.DataFrame(list(rows.values()), index=list(rows))
-    src.loc['14 mag', ['r_ztf_psf', 'r_ps1_psf']] = 14.0
-    point = np.ones(2, bool)
-    assert list(dict(ff.ztf_checks(src, 'r', point, OFF))['ZTF: PSF mag >= 15']) == [True, False]
-    assert list(dict(ff.ps1_checks(src, 'r', point, OFF))['PS1: PSF mag >= 15']) == [True, False]
+    src.loc[['r at 14 mag in ZTF', 'in_ztf, r at 14 mag'], 'r_ztf_psf'] = 14.0
+    s = ff.assign_catalogs(src, OFF)
+    assert list(s.r_cat) == [0, 0, 1]                                        # the bright band is still sorted
+    assert list(ff.in_envelope_range(s, 'r')) == [True, False, False] and list(ff.in_envelope_range(s, 'g')) == [True] * 3   # a limit side is never too bright
+    wf, reach = ff.cut_bands(s, 0, OFF)
+    assert ff.RANGE_STEP in wf.steps and list(reach['r']) == [True, False, False] and list(reach['g']) == [True, True, False]
+    kron = s.assign(i_ps1_kron=14.5)                                          # a point source's Kron magnitude counts too
+    assert list(ff.in_envelope_range(kron, 'i')) == [False, False, True]     # the in_ztf row compares PS1's limit in i
+
+
+def test_bright_star_mask_radius_keeps_its_faint_end_and_grows_by_1p5_per_magnitude():
+    assert ff.bright_star_radius(16.0) == pytest.approx(850.0 * 1.4 ** -16)
+    assert ff.bright_star_radius(10.0) / ff.bright_star_radius(11.0) == pytest.approx(1.5)
+    assert ff.spike_half_length(16.0) == pytest.approx(ff.bright_star_radius(16.0))
+
+
+def test_bright_stars_are_moved_to_the_gaia_obs_epoch_by_their_proper_motion():
+    dt = ff.GAIA_OBS_EPOCH - 2016.0
+    gaia = pd.DataFrame({'ra': [150.0, 150.0, 150.0], 'dec': [60.0, 60.0, 60.0], 'phot_g_mean_mag': [8.0, 9.0, 15.0],
+                         'pmra': [1000.0, np.nan, 0.0], 'pmdec': [-500.0, np.nan, 0.0], 'ref_epoch': [2016.0, 2016.0, 2016.0]})
+    st = ff.bright_stars(860, gaia=gaia)
+    assert len(st) == 2                                                    # G 15 is not a mask star
+    assert (st.dec.values[0] - 60.0) * 3.6e6 == pytest.approx(-500.0 * dt)
+    assert (st.ra.values[0] - 150.0) * 3.6e6 * np.cos(np.radians(60.0)) == pytest.approx(1000.0 * dt)
+    assert (st.ra.values[1], st.dec.values[1]) == (150.0, 60.0)              # no proper motion: left in place
+    no_pm = ff.bright_stars(860, gaia=gaia[['ra', 'dec', 'phot_g_mean_mag']])
+    assert (no_pm.ra.values == 150.0).all()                                # a table without astrometry: unchanged
+
+
+def test_a_ps1_only_object_meets_gaia_at_the_ps1_epoch_and_a_ztf_object_at_the_ztf_epoch():
+    a = 1 / 3600                                                             # a star at 300 mas/yr in declination, J2016
+    gaia = pd.DataFrame({'ra': [150.0, 151.0], 'dec': [60.0, 60.0], 'phot_g_mean_mag': [17.0, 18.0], 'pmra': [0.0, 0.0], 'pmdec': [300.0, 0.0],
+                         'pm': [300.0, 0.0], 'pmra_error': [0.1, 0.1], 'pmdec_error': [0.1, 0.1], 'parallax_over_error': [1.0, 1.0], 'ref_epoch': [2016.0, 2016.0]})
+    at = lambda year: 60.0 + 0.3 * (year - 2016.0) * a
+    src = pd.DataFrame({'ra': 150.0, 'dec': [at(2021.0), at(2012.0), at(2012.0), at(2021.0)], 'ztf_idx': [0, -1, 1, -1], 'ps1_idx': [-1, 0, -1, 1],
+                        'ps1_epoch': [np.nan, 2012.0, np.nan, 2012.0]})
+    out = ff.annotate_gaia(src, gaia)
+    assert out.gaia_sep_arcsec.values[:2] == pytest.approx([0.0, 0.0], abs=1e-3) and out.gaia_pm.values[:2] == pytest.approx([300.0, 300.0])
+    assert np.isnan(out.gaia_sep_arcsec.values[2:]).all()                    # 2.7" off: a ZTF object at the 2012 place, a PS1-only one at the 2021 place
+    assert list(ff.position_epoch(src.assign(ps1_epoch=np.nan))) == [2021.0, ff.PS1_EPOCH, 2021.0, ff.PS1_EPOCH]
+
+
+def test_gaia_field_falls_back_to_the_astrometry_and_dr2_magnitude_caches(tmp_path):
+    d = tmp_path / 'gaia_cache'; d.mkdir()
+    a = 1 / 3600
+    pd.DataFrame({'ra': [10.0, 11.0], 'dec': [5.0, 5.0], 'pmra': [100.0, 1.0], 'pmdec': [0.0, 1.0], 'pm': [100.0, 1.4],
+                  'pmra_error': [0.1, 0.1], 'pmdec_error': [0.1, 0.1], 'parallax_over_error': [2.0, 1.0],
+                  'ref_epoch': [2016.0, 2016.0], 'astrometric_params_solved': [31, 31]}).to_parquet(d / '000001.parquet')
+    pd.DataFrame({'source_id': [1, 2], 'ra': [10.0 + 0.3 * a, 12.0], 'dec': [5.0, 5.0], 'phot_g_mean_mag': [9.0, 12.0]}
+                 ).to_parquet(d / '000001_bright_G16_dr2.parquet')
+    with pytest.warns(UserWarning, match='stand-in'):
+        g = ff.gaia_field(1, data_dir=str(tmp_path))
+    assert len(g) == 3                                                      # 2 astrometry rows + the unmatched DR2 star
+    assert g.phot_g_mean_mag.values[0] == 9.0 and np.isnan(g.phot_g_mean_mag.values[1])
+    assert g.phot_g_mean_mag.values[2] == 12.0 and np.isnan(g.pmra.values[2])
+    st = ff.bright_stars(1, data_dir=str(tmp_path))                         # both bright stars, the first one moved
+    assert len(st) == 2 and st.ra.values[0] != 10.0 and st.ra.values[1] == 12.0

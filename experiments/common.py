@@ -218,7 +218,7 @@ class Stamps:
 
 # ----------------------------------------------------------------------------------------------- figures and tables
 
-KEY_COLS = ['ra', 'dec', 'catalog', 'point_source', 'nearest_other_arcsec', 'inside_brighter_kron'] + \
+KEY_COLS = ['ra', 'dec', 'catalog', 'point_source', 'nearest_other_arcsec'] + \
            [f'{b}_{c}' for b in B3 for c in ('ztf_status', 'ps1_status', 'ztf_psf', 'ps1_psf', 'ztf_chi', 'ztf_sharp', 'sigma')]
 
 
@@ -260,8 +260,7 @@ def stamp_figure(stamps: 'Stamps', src: pd.DataFrame, rows: np.ndarray, path: st
                 ax_z.set_xlabel(captions(int(i)), fontsize=9)
         else:
             per_band = '  '.join(f"{x} χ{r[f'{x}_ztf_chi']:.1f} σ{r[f'{x}_sigma']:+.1f}" for x in B3 if r[f'{x}_cat'] >= 0)
-            ax_z.set_xlabel(f'{per_band}\nnearest other {r.nearest_other_arcsec:.1f}″  ' + ('point' if r.point_source else 'extended')
-                            + ('  Kron-contained' if r.inside_brighter_kron else ''), fontsize=9.5)
+            ax_z.set_xlabel(f'{per_band}\nnearest other {r.nearest_other_arcsec:.1f}″  ' + ('point' if r.point_source else 'extended'), fontsize=9.5)
     for k in range(len(pick), nrow * 5):
         row, col = divmod(k, 5)
         axes[row, 2 * col].axis('off'); axes[row, 2 * col + 1].axis('off')
