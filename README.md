@@ -4,11 +4,11 @@
 
 ```mermaid
 flowchart TD
-    IN["<b>Input</b><br/>one row per object: ZTF detections in g, r, i (DAOPhot + our Kron photometry, deblended as psphot does: a ZTF-only peak inside a brighter object's light is culled, no Kron, a point source)<br/>+ the matched PS1 stack object, or a PS1-only object"]
+    IN["<b>Input</b><br/>one row per object: ZTF detections in g, r, i (DAOPhot + our Kron photometry, deblended as psphot does: a ZTF-only peak inside a brighter object's light is culled and compared in no band)<br/>+ the matched PS1 stack object, or a PS1-only object"]
     Q["<b>1 · Quality</b> — per band, per survey<br/>is the data here usable?<br/><i>usable, or X</i>"]
     D["<b>2 · Detection</b> — per band, per usable side<br/>what does the survey have?<br/><i>D measured at S/N ≥ 5 · L measured below · U nothing: its limit stands in</i>"]
     S["<b>3 · Comparison and sorting</b><br/>per band: (D, D) two-sided · (D, L/U) ZTF vs PS1 limit · (L/U, D) PS1 vs ZTF limit · an X or (L/U, L/U): nothing<br/>per object: ≥ 2 two-sided bands, or one two-sided band + bands where the other side is a sub-threshold measurement → <b>in_both</b> · ≥ 2 one-sided bands of one kind → <b>in_ztf</b> / <b>in_pstarr</b> · else not comparable (with the reason)"]
-    CONF["<b>4 · Confident</b> — is it one real object?<br/>in_ztf: not culled<br/>in_both, in_ztf: sharpness (point sources)<br/>in_ztf point sources: median chi ≤ 2.5<br/>in_pstarr: PS1 nStackDetections ≥ 2<br/>in_both, in_pstarr: not BAD_STACK, not SUSPECT_STACK<br/>in_ztf, in_pstarr: no object within 3″"]
+    CONF["<b>4 · Confident</b> — is it one real object?<br/>in_pstarr: PS1 nStackDetections ≥ 2<br/>in_both, in_pstarr: not BAD_STACK, not SUSPECT_STACK<br/>in_ztf extended: ZTF basin ≤ 150 px<br/>per band, in_ztf point sources: chi ≤ 2.5<br/>per band: no measurement brighter than 15 mag (the envelopes' bright edge)"]
     POP["<b>5 · Population</b> — not Galactic<br/>no Gaia proper motion or parallax at 5σ"]
     CAL["<b>6 · Calibrate</b> on what is left<br/>each survey's 75 % point-source recovery limit per band (ZTF from the reference image's depth and noise ratio, PS1 from its injection-recovery test of the stack) · the Δmag envelope from the two-sided bands that pass step 4 (before the Gaia checks, which remove the bright point sources), one per morphology (PSF Δmag for point sources, Kron Δmag for extended objects)"]
     INT["<b>7 · Interesting</b><br/>σ from the envelope: either sign for in_both, ZTF brighter only for in_ztf, PS1 brighter only for in_pstarr<br/>|σ| > 3 in ≥ 2 bands, ≥ 2 of them the same sign"]
@@ -29,14 +29,15 @@ The quality checks (step 1), each answering "is the data at this position sound?
 
 | ZTF side | PS1 side |
 |---|---|
-| outside every Gaia G < 16 star's mask: its circle and four spike boxes | not one of MAST's mis-registered polar skycells (with or without a PS1 object) |
+| the object is its own peak: matched to PS1, or kept by the culling in ≥ 2 bands (its only band, if one) | |
+| outside every Gaia G < 13.5 star's mask: its circle and four spike boxes | not one of MAST's mis-registered polar skycells (with or without a PS1 object) |
 | the reference image covers the position | |
 | | the DR2 catalog covers the position: not in one of MAST's missing-data boxes, Dec > −30 (without a PS1 object) |
 | | PS1 measured some object in the band within 1′ (without a PS1 object: its stack reaches the position) |
 | | the band's deep stack recovers 75 % of injected sources at some magnitude (without a PS1 detection in the band; no stack, or one that never reaches 90 %: partly exposed on the survey edge or crowded in the Galactic plane) |
 | DAOPhot flags = 0 | stack nFrames ≥ 4 |
-| PSF mag ≥ 15 (brighter: saturated) | PSF mag ≥ 15 |
 | point sources: DAOPhot chi ≤ 6 (the PSF fit did not fail) | |
+| point sources, detections at S/N ≥ 5: \|sharp\| ≤ 0.5 (neither broader nor narrower than the PSF) | |
 | > 5 px from a masked pixel (at the detection, or at the PS1 position for a limit) | residual sky ≤ 1e-7 |
 | extended objects: Kron aperture ≤ 10 % masked | not DEFECT, PEAK_ON_SPIKE, ON_SPIKE, ON_STARCORE, ON_BURNTOOL, SATSTAR, SATSTAR_PROFILE |
 | extended objects: a Kron magnitude where the PSF S/N ≥ 5 (the photometry they are judged by; fainter without one: sub-threshold, the limit stands in) | extended objects: likewise |

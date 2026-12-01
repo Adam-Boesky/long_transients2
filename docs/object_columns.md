@@ -87,6 +87,7 @@ Data/fields/<field>/
 | `nStackObjectRows`, `nStackDetections`, `nDetections`, `ng`, `nr`, `ni` | N |
 | `projectionID`, `skyCellID` | N (the object's best row) |
 | `n_rows`, `n_primary_rows` | stack rows of the object, of which primary |
+| `n_objids` | PS1 objIDs merged into the object: 1, or more where PS1 split one source into objIDs within 0.5″ (`ps1_stack.MERGE_ARCSEC`) |
 | `{b}PSFMag`, `{b}PSFMagErr`, `{b}PSFFlux`, `{b}PSFFluxErr` | N (the band's best row) |
 | `{b}KronMag`, `{b}KronMagErr`, `{b}KronFlux`, `{b}KronFluxErr`, `{b}KronRad` | N |
 | `{b}infoFlag`, `{b}infoFlag2`, `{b}infoFlag3` | N |
@@ -110,11 +111,13 @@ Every ZTF object with its PS1 match, then every unmatched PS1 object. Values as 
 | `ztf_idx` | row in `ztf` (−1 none) |
 | `ps1_idx` | row in `ps1` (−1 none) |
 | `match_sep_arcsec` | ZTF–PS1 separation (NaN unmatched) |
+| `ztf_own_peak` | the ZTF object matches PS1 or psphot's culling kept it (kept in ≥ 2 bands, or in its only band); False: a peak on a brighter object's light, which the filter compares in no band. True where there is no ZTF object |
 | `ps1_ra`, `ps1_dec` | the PS1 object's position |
 | `ps1_objid` | N (`objID`) |
 | `ps1_qualityFlag` | N (`qualityFlag`) |
 | `ps1_nStackDetections` | N (`nStackDetections`) |
 | `ps1_n_primary_rows` | N (`n_primary_rows`: stack rows with infoFlag3 STACK_PRIMARY in any band) |
+| `ps1_epoch` | Julian year of the PS1 position: mean of the g, r, i stack epochs (`{b}Epoch`), else `epochMean`; NaN without a PS1 object. The Gaia match of a PS1-only object is made at this epoch |
 | `{b}_ccd`, `{b}_qid` | image the band is judged in: the detection's, else the chosen covering one |
 | `{b}_ztf_covered` | on a valid pixel of some b image |
 | `{b}_ztf_nan_dist` | that image's px to a mask |
@@ -129,7 +132,7 @@ Every ZTF object with its PS1 match, then every unmatched PS1 object. Values as 
 | `{b}_ztf_kron`, `{b}_ztf_kron_err` | our Kron magnitude and error |
 | `{b}_ztf_kron_masked` | masked fraction of the Kron aperture |
 | `{b}_ztf_kron_rap` | Kron aperture radius, arcsec |
-| `{b}_ztf_culled` | the Kron deblending absorbed the detection into a brighter object's basin (`kron.segment`): no Kron; the filter calls the object a point source |
+| `{b}_ztf_basin_px` | area of the segmentation basin the detection owns, pixels (`kron.segment`) |
 | `{b}_ps1_detected` | not forced photometry |
 | `{b}_ps1_psf`, `{b}_ps1_psf_err` | N (`PSFMag`, `PSFMagErr`) |
 | `{b}_ps1_kron`, `{b}_ps1_kron_err` | N (`KronMag`, `KronMagErr`) |
@@ -161,7 +164,6 @@ Every `merged` column (errors and S/N with a 0.01 mag floor, `floor_err`), plus:
 | `ps1_catalog_missing` | no PS1 object, in a DR2 missing-data box or Dec < −30 (`annotate_skycells`) |
 | `bright_star_d_over_R` | to the nearest G < 16 star, in its mask radii (`annotate_bright_stars`) |
 | `in_star_spike` | in one of its four spike boxes |
-| `inside_brighter_kron` | inside a brighter ZTF or PS1 object's Kron aperture (`annotate_neighbours`) |
 | `{b}_ztf_rec75_limit` | ZTF's 75% point-source recovery limit of the image the band is judged in, from `{b}_ztf_mag_5sigma` and `{b}_ztf_gpctsig` / `{b}_ztf_medpunc` (`ztf_recovery_mag`, `completeness_limits`; the 90 follows `LIMIT_COMPLETENESS`, `limit_col`) |
 | `{b}_ps1_rec75_limit` | PS1's, from the stack's injection test; NaN where the band has no stack or it never reaches 75 % (the band is uncovered, `ps1_checks`) |
 | `{b}_ztf_status`, `{b}_ps1_status` | D (S/N ≥ 5), L (below), U (nothing measured), X (fails quality) (`assign_catalogs`) |
