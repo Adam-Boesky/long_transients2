@@ -56,6 +56,7 @@ OPTIONAL_TIERS = {'2', '1_wide_association'}
 # entry needs evidence, and the verification has to know about it.
 SENTINEL_NULLS: dict[str, tuple] = {
     'PSTARR_PanSTARR_ID': (0,),
+    **{f'PSTARR_{b}_PanSTARR_ID': (0,) for b in 'gri'},     # the PS1 entry each band comes from (same fill)
 }
 
 

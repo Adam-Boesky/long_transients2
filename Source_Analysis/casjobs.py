@@ -30,13 +30,13 @@ def _drop_bad_pstarr_flags(tab: Table) -> Table:
     return tab
 
 
-def get_pstarr_lc_from_id(objid: int) -> Table:
-    if not isinstance(objid, int) and not np.isnan(objid):
-        objid = int(objid)
+def get_pstarr_lc_from_id(objid) -> Table:
+    """Detections of one PS1 object, or of several (an iterable of ids): a source PS1 lists as several objects."""
+    objids = ', '.join(str(int(i)) for i in np.atleast_1d(objid))
 
     # Construct the query
     query = f"""
-SELECT d.objID, d.ra, d.dec, d.obsTime, d.filterID, d.psfFlux, d.psfFluxErr, d.infoFlag, d.infoFlag2, d.zp FROM Detection d WHERE d.objID = {objid}
+SELECT d.objID, d.ra, d.dec, d.obsTime, d.filterID, d.psfFlux, d.psfFluxErr, d.infoFlag, d.infoFlag2, d.zp FROM Detection d WHERE d.objID IN ({objids})
 """
 
     # Get table and add mag cols

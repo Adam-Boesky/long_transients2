@@ -516,7 +516,8 @@ class Source():
                 self.dec,
                 query_rad_arcsec=self.max_arcsec,
                 catalogs=self.lc_catalogs,
-                pstarr_objid=self.data['PSTARR_PanSTARR_ID'][0],
+                pstarr_objid=[self.data[c][0] for c in ('PSTARR_PanSTARR_ID', *(f'PSTARR_{b}_PanSTARR_ID' for b in 'gri'))
+                              if c in self.data.colnames],                       # every PS1 entry the source's bands come from
                 pstarr_coord=(
                     self.data['PSTARR_ra'][0],
                     self.data['PSTARR_dec'][0],

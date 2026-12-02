@@ -85,25 +85,30 @@ DETECTION_COLUMNS = ['objID', 'obsTime', 'filterID', 'psfFlux', 'psfFluxErr',
 # returns several objIDs for one source and nearest returns exactly one.
 COORD_RADIUS_ARCSEC = MATCH_RADIUS_ARCSEC
 
+# The PS1 entry of the source, and the entry each band's stack photometry comes from (these differ where PS1 lists one
+# source as several objects; the pipeline's `{b}_ps1_objid`).
+PS1_ID_COLUMNS = ['PSTARR_PanSTARR_ID', *(f'PSTARR_{b}_PanSTARR_ID' for b in 'gri')]
+
 
 def _sources(limit: Optional[int] = None) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Split sources into the objID path and the coordinate path.
 
     Returns `(with_id, without_id)`: the first carries `source_uuid` + `objid`,
-    the second `source_uuid` + `ra`/`dec`.
+    one row per PanSTARRS entry of the source; the second `source_uuid` +
+    `ra`/`dec`. A source has more than one entry where PS1 lists it as several
+    objects with different bands in each (`PS1_ID_COLUMNS`): its detections
+    are filed under each of them.
     """
     import pyarrow.parquet as pq
     from source_db.paths import DEFAULT_OUT_DIR
-    df = pq.read_table(
-        Path(DEFAULT_OUT_DIR) / 'sources.parquet',
-        columns=['source_uuid', 'ra', 'dec', 'PSTARR_PanSTARR_ID']).to_pandas()
+    path = Path(DEFAULT_OUT_DIR) / 'sources.parquet'
+    id_cols = [c for c in PS1_ID_COLUMNS if c in pq.read_schema(path).names]
+    df = pq.read_table(path, columns=['source_uuid', 'ra', 'dec', *id_cols]).to_pandas()
     if limit:
         df = df.head(limit)
-    has = df['PSTARR_PanSTARR_ID'].notna()
-    with_id = df[has].copy()
-    with_id['objid'] = with_id['PSTARR_PanSTARR_ID'].astype('int64')
-    with_id = with_id[['source_uuid', 'objid']].reset_index(drop=True)
-    without = df[~has][['source_uuid', 'ra', 'dec']].reset_index(drop=True)
+    ids = df.melt(id_vars='source_uuid', value_vars=id_cols, value_name='objid').dropna(subset=['objid'])
+    with_id = ids.astype({'objid': 'int64'})[['source_uuid', 'objid']].drop_duplicates().reset_index(drop=True)
+    without = df[~df.source_uuid.isin(with_id.source_uuid)][['source_uuid', 'ra', 'dec']].reset_index(drop=True)
     return with_id, without
 
 
@@ -141,7 +146,7 @@ def fetch_chunk(sub: pd.DataFrame, chunk_id: str) -> pd.DataFrame:
     cols = ', '.join(f'd.{c}' for c in DETECTION_COLUMNS)
     # Only the join key goes up; source_uuid is reattached locally, which
     # avoids sending a 36-char string column through CasJobs.
-    out = _run(Table({'objid': sub.objid.to_numpy(np.int64)}),
+    out = _run(Table({'objid': np.unique(sub.objid.to_numpy(np.int64))}),      # an entry two sources share goes up once
                lambda up, res: (f'SELECT {cols} INTO mydb.[{res}] '
                                 f'FROM mydb.[{up}] o '
                                 f'JOIN Detection d ON d.objID = o.objid'),

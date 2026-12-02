@@ -549,13 +549,11 @@ class Light_Curve:
 
                     # 0 means "no ID": cross_match.py fills unmatched PanSTARRS
                     # IDs with 0 under a mask, and HDF5 drops the mask on write.
-                    if (
-                        self.pstarr_objid is not None
-                        and not np.ma.is_masked(self.pstarr_objid)
-                        and not np.isnan(self.pstarr_objid)
-                        and int(self.pstarr_objid) != 0
-                    ):
-                        lightcurve_tab = get_pstarr_lc_from_id(self.pstarr_objid)
+                    given = self.pstarr_objid if isinstance(self.pstarr_objid, (list, tuple)) else [self.pstarr_objid]   # one id, or every PS1 entry of the source
+                    objids = sorted({int(i) for i in given                           # kept as integers: the ids are beyond float precision
+                                     if i is not None and not np.ma.is_masked(i) and not np.isnan(i) and int(i) != 0})
+                    if objids:
+                        lightcurve_tab = get_pstarr_lc_from_id(objids)
                     else:
                         print('Pan-STARRS objid not found. Falling back on coordinate query...')
                         
