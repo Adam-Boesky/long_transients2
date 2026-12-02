@@ -171,7 +171,7 @@ Every `merged` column (errors and S/N with a 0.01 mag floor, `floor_err`), plus:
 | `gaia_parallax_over_error` | N (Gaia DR3) |
 | `ps1_catalog_missing` | no PS1 object, in a DR2 missing-data box (grown by 10″) or Dec < −30 (`annotate_skycells`) |
 | `bright_star_d_over_R` | to the nearest G < 16 star, in its mask radii (`annotate_bright_stars`) |
-| `in_star_spike` | in one of its four spike boxes |
+| `in_star_spike` | in one of its eight spike strips (`spike_length`; the bleed trail's is longer) |
 | `{b}_ztf_rec75_limit` | ZTF's 75% point-source recovery limit of the image the band is judged in, from `{b}_ztf_mag_5sigma` and `{b}_ztf_gpctsig` / `{b}_ztf_medpunc` (`ztf_recovery_mag`, `completeness_limits`; the 90 follows `LIMIT_COMPLETENESS`, `limit_col`) |
 | `{b}_ps1_rec75_limit` | PS1's, from the stack's injection test; NaN where the band has no stack or it never reaches 75 % (the band is uncovered, `ps1_checks`) |
 | `{b}_ztf_status`, `{b}_ps1_status` | D (S/N ≥ 5), L (below), U (nothing measured), X (fails quality) (`assign_catalogs`) |

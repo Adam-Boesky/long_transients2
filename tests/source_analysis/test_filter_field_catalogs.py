@@ -513,23 +513,37 @@ def test_the_sharpness_check_can_be_limited_to_point_sources():
     assert list(dict(ff.ztf_checks(src, 'r', point, point_only))['ZTF: |sharp| <= 0.5 at S/N >= 5 (point sources)']) == [False, True]
 
 
-def test_spike_boxes_mask_along_the_four_position_angles_out_to_the_half_length_and_not_across():
-    G = 10.0; R = ff.bright_star_radius(G); L = float(ff.spike_half_length(G)); W = ff.SPIKE_WIDTH_ARCSEC
-    assert L == pytest.approx(R * ff.SPIKE_GROWTH ** 6) and L > 2 * R
+def test_spike_strips_run_from_the_star_along_the_eight_angles_out_to_their_length_and_not_across():
+    G = 10.0; R = ff.bright_star_radius(G); L = float(ff.spike_length(G)); W = ff.SPIKE_WIDTH_ARCSEC
+    assert L == pytest.approx(ff.SPIKE_L16 * ff.SPIKE_GROWTH ** 6) and L > 2 * R
     dec0, cosd = 30.0, np.cos(np.radians(30.0))
     def at(d_arcsec, pa, across=0.0):                                               # a position d along PA with an offset across
         th = np.radians(pa); dx = d_arcsec * np.sin(th) + across * np.cos(th); dy = d_arcsec * np.cos(th) - across * np.sin(th)
         return 150.0 + dx / 3600 / cosd, dec0 + dy / 3600
-    pts = [at(0.7 * L, 0), at(0.7 * L, 90), at(0.7 * L, 30), at(0.7 * L, 150),              # along each spike, beyond the circle: masked
-           at(1.2 * L, 0), at(0.7 * L, 60), at(0.7 * L, 0, across=W)]                      # past the tip, between spikes, off to the side: not
+    pts = [at(0.7 * L, 90), at(0.7 * L, 30), at(0.7 * L, 150), at(0.7 * L, 210),            # along a spike, beyond the circle: masked
+           at(1.2 * L, 90), at(0.7 * L, 60), at(0.7 * L, 90, across=W)]                    # past the tip, between spikes, off to the side: not
     src = pd.DataFrame({'ra': [p[0] for p in pts], 'dec': [p[1] for p in pts]})
     stars = pd.DataFrame({'ra': [150.0], 'dec': [dec0], 'phot_g_mean_mag': [G]})
     out = ff.annotate_bright_stars(src, stars)
     assert list(out.in_star_spike) == [True, True, True, True, False, False, False]
     assert list(ff.bright_star_masked(out)) == [True, True, True, True, False, False, False]
-    assert out.bright_star_d_over_R.iloc[0] == pytest.approx(0.7 * L / R, rel=1e-3) and 0.7 * L / R > 1   # along the spike but outside the circle: the box did it
-    turned = ff.annotate_bright_stars(src, stars.assign(column_pa=60.0))           # detector turned 60 deg: boxes along 60, 150, 90, 30 (210)
-    assert list(turned.in_star_spike) == [False, True, True, True, False, True, False]
+    assert out.bright_star_d_over_R.iloc[0] == pytest.approx(0.7 * L / R, rel=1e-3) and 0.7 * L / R > 1   # along the spike but outside the circle: the strip did it
+    turned = ff.annotate_bright_stars(src, stars.assign(column_pa=60.0))           # detector turned 60 deg: strips along 60, 90, 150, 210, ...
+    assert list(turned.in_star_spike) == [True, True, True, True, False, True, False]
+
+
+def test_the_bleed_trail_is_longer_and_only_on_its_side_of_the_column():
+    G = 10.0; L, trail = float(ff.spike_length(G)), float(ff.spike_length(G, bleed=True))
+    assert trail == pytest.approx(ff.BLEED_L16 * ff.BLEED_GROWTH ** 6) and trail > 2 * L
+    d = 0.5 * (L + trail) / 3600                                                    # past a spike's tip, inside the trail's
+    src = pd.DataFrame({'ra': [150.0, 150.0], 'dec': [30.0 + d, 30.0 - d]})          # north and south of the star
+    stars = pd.DataFrame({'ra': [150.0], 'dec': [30.0], 'phot_g_mean_mag': [G]})
+    spikes = lambda **columns: list(ff.annotate_bright_stars(src, stars.assign(**columns)).in_star_spike)
+    assert spikes() == [True, True]                                                 # side unknown: both column arms get the trail's length
+    assert spikes(bleed_arm=0.0) == [True, False] and spikes(bleed_arm=180.0) == [False, True]
+    assert spikes(bleed_arm=0.0, column_pa=180.0) == [False, True]                  # +y pointing south: the trail runs south
+
+
 
 
 def test_outcomes_record_the_first_step_that_dropped_each_band_and_where_the_object_left():
@@ -551,6 +565,7 @@ def test_outcomes_record_the_first_step_that_dropped_each_band_and_where_the_obj
 def test_a_position_where_dr2_has_no_catalog_gives_the_ps1_side_nothing_to_say():
     from Extracting import ps1_skycells
     assert list(ps1_skycells.catalog_missing([200.0, 200.0, 10.0, 215.0, 76.5], [35.48, 35.6, -31.0, -33.0, -27.0])) == [True, False, True, True, True]
+    assert list(ps1_skycells.catalog_missing([200.0, 200.0, 200.0, 200.0], [35.4579, 35.4995, 35.4565, 35.5025])) == [True, True, False, False]  # 10" pad
     rows = {'ztf only, in a box': {**object_row('DDD', '---'), 'ps1_catalog_missing': True}, 'ztf only, covered': object_row('DDD', '---')}
     s = ff.assign_catalogs(pd.DataFrame(list(rows.values()), index=list(rows)), OFF)
     assert list(s.catalog) == [-1, 1] and 'PS1: catalog covers the position' in [l for l, _ in ff.ps1_checks(s, 'g', s.point_source.values, OFF)]
@@ -565,7 +580,6 @@ def test_without_a_ps1_object_a_band_needs_ps1_objects_nearby_for_its_limit_to_s
 
 
 def test_the_proper_motion_cut_uses_the_components_errors_in_quadrature():
-    assert list(ps1_skycells.catalog_missing([200.0, 200.0, 200.0, 200.0], [35.4579, 35.4995, 35.4565, 35.5025])) == [True, True, False, False]  # 10" pad
     s = pd.DataFrame({'gaia_pmra': [3.0, 3.0, np.nan], 'gaia_pmdec': [4.0, 4.0, np.nan], 'gaia_pmra_err': [0.5, 1.5, np.nan],
                       'gaia_pmdec_err': [0.5, 1.5, np.nan], 'gaia_parallax_over_error': [1.0, 1.0, np.nan]})
     assert ff.gaia_pm_significance(s)[:2] == pytest.approx([10.0, 10 / 3])       # pm 5, sigma 0.5 and 1.5
@@ -710,7 +724,6 @@ def test_a_band_with_a_measurement_brighter_than_the_envelopes_is_dropped_before
 def test_bright_star_mask_radius_keeps_its_faint_end_and_grows_by_1p5_per_magnitude():
     assert ff.bright_star_radius(16.0) == pytest.approx(850.0 * 1.4 ** -16)
     assert ff.bright_star_radius(10.0) / ff.bright_star_radius(11.0) == pytest.approx(1.5)
-    assert ff.spike_half_length(16.0) == pytest.approx(ff.bright_star_radius(16.0))
 
 
 def test_bright_stars_are_moved_to_the_gaia_obs_epoch_by_their_proper_motion():

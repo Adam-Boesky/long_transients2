@@ -30,7 +30,7 @@ The quality checks (step 1), each answering "is the data at this position sound?
 | ZTF side | PS1 side |
 |---|---|
 | the object is its own peak: matched to PS1, or kept by the culling in ≥ 2 bands (its only band, if one) | |
-| outside every Gaia G < 13.5 star's mask: its circle and four spike boxes | not one of MAST's mis-registered polar skycells (with or without a PS1 object) |
+| outside every Gaia G < 13.5 star's mask: its circle and eight spike strips | not one of MAST's mis-registered polar skycells (with or without a PS1 object) |
 | the reference image covers the position | |
 | | the DR2 catalog covers the position: not in one of MAST's missing-data boxes (grown by 10″), Dec > −30 (without a PS1 object) |
 | | PS1 measured some object in the band within 1′ (without a PS1 object: its stack reaches the position) |

@@ -9,7 +9,7 @@ unmatched PS1 object), and every band of it is judged in the same order, each st
   1. quality (`usable_sides`): each survey's side of the band passes its quality checks or is X, unusable for a
      measurement or a limit. ZTF (`ztf_checks`): the object its own peak (`ztf_own_peak`: matched to PS1 or kept by the
      builder's culling, not a peak on a brighter object's light, which psphot drops), outside every Gaia G < BRIGHT_STAR_G_MAX (13.5) star's mask (the circle `bright_star_radius`
-     and four diffraction-spike boxes `spike_half_length`, calibrated on ZTF's images), the image covers the
+     and eight diffraction-spike strips `spike_length`, measured on ZTF's images), the image covers the
      position, DAOPhot flags = 0, for point sources DAOPhot chi <= `ztf_chi_max` and, where detected at S/N >= SNR_MIN, |sharp| <= `sharp_max`,
      NAN_RADIUS_PX clear of masked pixels (at the detection, or at the PS1 position for a non-detection) and, for
      extended objects, a ZTF Kron magnitude where the PSF S/N is at least SNR_MIN and a Kron aperture at most
@@ -132,12 +132,13 @@ DEFECT, PEAK_ON_SPIKE, SATSTAR = 2048, 1 << 29, 128        # infoFlag
 ON_SPIKE, ON_STARCORE, ON_BURNTOOL, SATSTAR_PROFILE = 8, 16, 32, 4096   # infoFlag2
 PSF_QF_MIN = 0.85               # PS1 psfQfPerfect: PSF-weighted unmasked fraction (Magnier et al. 2020 'generous' threshold)
 PS1_MIN_STACK_DETECTIONS = 2    # where PS1's side is a measurement (in_both, in_pstarr): PS1 detected the object in at least this many stacks
-BRIGHT_STAR_G_MAX = 13.5        # Gaia stars brighter than this get a mask circle and spike boxes (ZTF saturates at ~12.5-13.2 mag per exposure, ZSDS section 11)
+BRIGHT_STAR_G_MAX = 13.5        # Gaia stars brighter than this get a mask circle and spike strips (ZTF saturates at ~12.5-13.2 mag per exposure, ZSDS section 11)
 SELF_ARCSEC = 1.0               # a mask star this close to an object is the object itself
-SPIKE_PA = (0.0, 90.0, 30.0, 150.0)   # ZTF diffraction spikes: angles (deg, through E) of the four boxes from the detector columns (`ztf_column_pa`)
-SPIKE_WIDTH_ARCSEC = 4.0        # full width of a spike box (12" before 2026-11-28: ZTF spikes are ~2-3" wide)
+SPIKE_PA = (0.0, 30.0, 90.0, 150.0, 180.0, 210.0, 270.0, 330.0)   # ZTF diffraction spikes: angles (deg, through E) of the eight arms from the detector columns (`ztf_columns`)
+SPIKE_WIDTH_ARCSEC = 4.0        # full width of a spike strip (12" before 2026-11-28: ZTF spikes are ~2-3" wide)
+SPIKE_L16, SPIKE_GROWTH = 12.5, 1.41   # arm length = SPIKE_L16 * SPIKE_GROWTH ** (16 - G) (`spike_length`): ~95% of the arms measured on field 860 end inside it
+BLEED_L16, BLEED_GROWTH = 5.6, 1.9     # the same for the bleed trail, the column arm on the readout side (`ztf_columns`): ~90% of the measured trails
 STAR_R16, STAR_R_GROWTH = 850.0 * 1.4 ** -16, 1.5   # mask circle R = STAR_R16 * STAR_R_GROWTH ** (16 - G): 3.85" at G = 16 (`bright_star_radius`)
-SPIKE_GROWTH, SPIKE_ANCHOR_G = 1.21, 16.0   # spike half-length = R * SPIKE_GROWTH ** (SPIKE_ANCHOR_G - G): R at G = 16, ~7 R at G = 6 (3.9" and 1,500")
 ENVELOPE_MAG_GRID = np.arange(BRIGHT_MAG_MIN, 24, 0.25)   # the envelope rows (mean magnitude); each row's window is +-ENVELOPE_HALF_WINDOW
 ENVELOPE_HALF_WINDOW = 0.5      # mag: a row's sample is every object within this of its magnitude (a top-hat window)
 LIMIT_COMPLETENESS = 0.75       # a survey's limit is the magnitude at which it recovers this fraction of point sources (75%: on field 860 PS1 sources there are still visible in binned stamps and ZTF sees 78% of them)
@@ -151,7 +152,7 @@ MAG_SNR = 2.5 / np.log(10)      # S/N of a magnitude with error e is MAG_SNR / e
 @dataclass(frozen=True)
 class Cuts:
     """The optional cuts of the pipeline. The defaults are the full pipeline; None (or False) turns a cut off."""
-    bright_star_mask: bool = True             # a ZTF side inside a Gaia G < BRIGHT_STAR_G_MAX star's mask circle or spike boxes is X
+    bright_star_mask: bool = True             # a ZTF side inside a Gaia G < BRIGHT_STAR_G_MAX star's mask circle or spike strips is X
     ztf_chi_max: Optional[float] = 6.0        # a ZTF detection whose DAOPhot chi exceeds this is X (ZTF recommends chi > 4 as bad for single epochs)
     ps1_chisq_max: Optional[float] = 36.0     # a PS1 band whose PSF-fit reduced chi^2 exceeds this is X (ztf_chi_max squared: DAOPhot chi ~ sqrt(chi^2_nu))
     chi_point_only: bool = True               # ... both for point sources only: a PSF fit to an extended object fails by nature
@@ -337,7 +338,7 @@ def ztf_detected(src: pd.DataFrame, b: str) -> np.ndarray:
 
 def bright_star_masked(src: pd.DataFrame) -> np.ndarray:
     """Inside a Gaia G < BRIGHT_STAR_G_MAX star's mask: its circle (`bright_star_d_over_R` < 1) or one of its spike
-    boxes (`in_star_spike`), as calibrated on ZTF's images (`annotate_bright_stars`)."""
+    strips (`in_star_spike`), as measured on ZTF's images (`annotate_bright_stars`)."""
     return (src.bright_star_d_over_R.values < 1) | src.in_star_spike.values
 
 
@@ -998,8 +999,8 @@ def bright_star_radius(g: np.ndarray) -> np.ndarray:
     """Mask radius in arcsec around a star of Gaia G magnitude `g`: STAR_R16 x STAR_R_GROWTH^(16 - G), 3.85" at G = 16,
     8.7" at G = 14, 44" at G = 10, 222" at G = 6. R at G >= 14 is about half the Legacy Surveys DR9 MEDIUM radius
     (legacypipe `mask_radius_for_mag`, which removed clean sources next to unsaturated G ~ 15 stars on ZTF's coadds);
-    the growth (1.5 per magnitude, 1.4 before 2026-11-30) makes the circles and spikes of G <~ 10 stars reach the bleed
-    columns and spikes of ZTF's deep coadds (field 860: 4 of 4 bleed-column in_ztf candidates masked)."""
+    the growth (1.5 per magnitude, 1.4 before 2026-11-30) makes the circles of G <~ 10 stars cover the
+    haloes of ZTF's deep coadds; the spikes and bleed trails have their own lengths (`spike_length`)."""
     return STAR_R16 * STAR_R_GROWTH ** (16.0 - np.asarray(g, float))
 
 
@@ -1007,7 +1008,7 @@ def bright_stars(field_id: int, data_dir: Optional[str] = None, box: Optional[Tu
                  gaia: Optional[pd.DataFrame] = None) -> pd.DataFrame:
     """Gaia stars with G < BRIGHT_STAR_G_MAX over the field (`ra`, `dec`, `phot_g_mean_mag`), from the field's Gaia
     DR3 table (`gaia_field`, or `gaia` if given), moved to GAIA_OBS_EPOCH by their proper motions (`gaia_positions`), where
-    the ZTF images saw them: a fast star's spike boxes (SPIKE_WIDTH_ARCSEC wide) would
+    the ZTF images saw them: a fast star's spike strips (SPIKE_WIDTH_ARCSEC wide) would
     otherwise miss its bleed column (field 860: a G 7.3 star at 419 mas/yr is 2" off)."""
     gaia = gaia_field(field_id, data_dir, box) if gaia is None else gaia
     stars = gaia[gaia.phot_g_mean_mag < BRIGHT_STAR_G_MAX].reset_index(drop=True)
@@ -1040,18 +1041,20 @@ def ps1_skycell_bad(src: pd.DataFrame, b: Optional[str] = None) -> np.ndarray:
     return out
 
 
-def spike_half_length(mag: np.ndarray) -> np.ndarray:
-    """Half-length in arcsec of a bright star's diffraction-spike boxes: the star's mask radius times SPIKE_GROWTH per
-    magnitude brighter than SPIKE_ANCHOR_G (so STAR_R_GROWTH x SPIKE_GROWTH per magnitude in all; tuned by eye on field
-    860's reference images, Notebooks/star_mask_860)."""
-    mag = np.asarray(mag, float)
-    return bright_star_radius(mag) * SPIKE_GROWTH ** (SPIKE_ANCHOR_G - mag)
+def spike_length(mag: np.ndarray, bleed: bool = False) -> np.ndarray:
+    """Length in arcsec of a bright star's diffraction-spike strips, or of its bleed trail: L16 x growth^(16 - G).
+    Measured on field 860's r reference images as where an arm drops below the Kron segmentation threshold, with L16
+    raised to cover ~95% of stars (~90% for the trail); Notebooks/star_mask_860, section 4."""
+    L16, growth = (BLEED_L16, BLEED_GROWTH) if bleed else (SPIKE_L16, SPIKE_GROWTH)
+    return L16 * growth ** (16.0 - np.asarray(mag, float))
 
 
-def ztf_column_pa(field_id: int, ra: np.ndarray, dec: np.ndarray, data_dir: Optional[str] = None) -> np.ndarray:
-    """Position angle (deg, N through E) of the ZTF detector columns (+y) at each position, from the WCS of the field's
-    reference quadrant the position lies deepest inside (the nearest one for a position off every quadrant). Zeros,
-    with a warning, when the field has no reference images."""
+def ztf_columns(field_id: int, ra: np.ndarray, dec: np.ndarray, data_dir: Optional[str] = None) -> Tuple[np.ndarray, np.ndarray]:
+    """(column_pa, bleed_arm) at each position, from the field's reference quadrant the position lies deepest inside
+    (the nearest one for a position off every quadrant). `column_pa`: position angle (deg, N through E) of the ZTF
+    detector columns (+y), from the quadrant's WCS. `bleed_arm`: the SPIKE_PA arm a saturated star's bleed trail runs
+    along, 0 (+y) on quadrants 1-2 and 180 (-y) on 3-4, i.e. towards the middle of the CCD (every star checked on 7
+    fields; Notebooks/star_mask_860). Zeros and NaN, with a warning, when the field has no reference images."""
     import glob
     from astropy.coordinates import position_angle
     from astropy.io import fits
@@ -1059,12 +1062,13 @@ def ztf_column_pa(field_id: int, ra: np.ndarray, dec: np.ndarray, data_dir: Opti
     ra, dec = np.asarray(ra, float), np.asarray(dec, float)
     files = {}
     for path in sorted(glob.glob(os.path.join(data_dir or get_data_path(), 'ztf_data', f'field{int(field_id):06d}', '*_refimg.fits'))):
-        files.setdefault(os.path.basename(path).split('_')[3:5].__str__(), path)     # one band per (ccd, quadrant)
+        files.setdefault(tuple(os.path.basename(path).split('_')[3:5]), path)        # one band per (ccd, quadrant)
     if not files or not len(ra):
         if not files:
-            warnings.warn(f'field {field_id}: no ZTF reference images, spike boxes left at sky position angles')
-        return np.zeros(len(ra))
+            warnings.warn(f'field {field_id}: no ZTF reference images, spike strips left at sky position angles')
+        return np.zeros(len(ra)), np.full(len(ra), np.nan)
     wcs = [WCS(fits.getheader(p)) for p in files.values()]
+    bleed = np.array([0.0 if quadrant in ('q1', 'q2') else 180.0 for _, quadrant in files])
     depth = np.empty((len(wcs), len(ra)))
     for k, w in enumerate(wcs):
         x, y = w.world_to_pixel_values(ra, dec); ny, nx = w.array_shape
@@ -1076,26 +1080,29 @@ def ztf_column_pa(field_id: int, ra: np.ndarray, dec: np.ndarray, data_dir: Opti
         x, y = wcs[k].world_to_pixel_values(ra[i], dec[i])
         ra1, dec1 = wcs[k].pixel_to_world_values(x, y + 50)
         out[i] = np.degrees(np.asarray(position_angle(np.radians(ra[i]), np.radians(dec[i]), np.radians(ra1), np.radians(dec1)), float))
-    return (out + 180) % 360 - 180
+    return (out + 180) % 360 - 180, bleed[which]
 
 
 def annotate_bright_stars(src: pd.DataFrame, stars: pd.DataFrame, out_to: float = 3.0) -> pd.DataFrame:
     """`bright_star_d_over_R`: distance to the nearest bright star in units of that star's mask radius
-    (`bright_star_radius`); inf beyond `out_to` radii of every star. `in_star_spike`: inside one of a star's four
-    diffraction-spike boxes (SPIKE_PA, SPIKE_WIDTH_ARCSEC, `spike_half_length`); `bright_star_masked` combines them. The
-    spikes and saturation bleed trails are fixed to the detector, so SPIKE_PA is measured from the star's
-    `column_pa` (`ztf_column_pa`; 0, i.e. north, without one), which turns by ~dRA sin(dec) across a field from the
-    convergence of meridians (+-17 deg over field 860). A star within SELF_ARCSEC of the object is the object itself
-    and does not count."""
+    (`bright_star_radius`); inf beyond `out_to` radii of every star. `in_star_spike`: inside one of a star's eight
+    diffraction-spike strips, each from the star outwards along a SPIKE_PA angle, SPIKE_WIDTH_ARCSEC wide and
+    `spike_length` long; `bright_star_masked` combines them. The spikes and saturation bleed trails are fixed to the
+    detector, so SPIKE_PA is measured from the star's `column_pa` (`ztf_columns`; 0, i.e. north, without one), which
+    turns by ~dRA sin(dec) across a field from the convergence of meridians (+-17 deg over field 860). The column arm
+    at the star's `bleed_arm` carries the bleed trail and gets its longer length; without a `bleed_arm` both column
+    arms do. A star within SELF_ARCSEC of the object is the object itself and does not count."""
     from astropy.coordinates import angular_separation, position_angle
     tree = cKDTree(sky_xyz(src.ra.values, src.dec.values))
-    R = bright_star_radius(stars.phot_g_mean_mag.values); L = spike_half_length(stars.phot_g_mean_mag.values)
+    G = stars.phot_g_mean_mag.values
+    R = bright_star_radius(G); L = spike_length(G); L_bleed = spike_length(G, bleed=True)
     cpa = stars.column_pa.values if 'column_pa' in stars else np.zeros(len(stars))
+    bleed_arm = stars.bleed_arm.values if 'bleed_arm' in stars else np.full(len(stars), np.nan)
     best = np.full(len(src), np.inf); spike = np.zeros(len(src), bool)
-    reach = chord(np.maximum(1.1 * out_to * R, 1.05 * L))
+    reach = chord(np.maximum.reduce([1.1 * out_to * R, 1.05 * L, 1.05 * L_bleed]))
     ra_r, dec_r = np.radians(src.ra.values), np.radians(src.dec.values)
-    for (ra0, dec0), r, l, c, hits in zip(stars[['ra', 'dec']].values, R, L, cpa,
-                                          tree.query_ball_point(sky_xyz(stars.ra.values, stars.dec.values), reach)):
+    for (ra0, dec0), r, l, lb, c, arm, hits in zip(stars[['ra', 'dec']].values, R, L, L_bleed, cpa, bleed_arm,
+                                                   tree.query_ball_point(sky_xyz(stars.ra.values, stars.dec.values), reach)):
         if not hits:
             continue
         hits = np.asarray(hits)
@@ -1109,7 +1116,8 @@ def annotate_bright_stars(src: pd.DataFrame, stars: pd.DataFrame, out_to: float 
         for pa in SPIKE_PA:
             th = np.radians(pa + c)
             along = dx * np.sin(th) + dy * np.cos(th); across = dx * np.cos(th) - dy * np.sin(th)
-            spike[hits[~own & (np.abs(along) <= l) & (np.abs(across) <= SPIKE_WIDTH_ARCSEC / 2)]] = True
+            trail = pa % 180 == 0 and arm != (pa + 180) % 360                        # a column arm not known to be the side opposite the trail
+            spike[hits[~own & (along >= 0) & (along <= (lb if trail else l)) & (np.abs(across) <= SPIKE_WIDTH_ARCSEC / 2)]] = True
     return _attach(src, {'bright_star_d_over_R': best, 'in_star_spike': spike})
 
 
@@ -1498,13 +1506,13 @@ def field_box(src: pd.DataFrame, pad_deg: float = 0.4) -> Tuple[float, float, fl
 def prepare_field(field_id: int, data_dir: Optional[str] = None) -> pd.DataFrame:
     """The parts that do not depend on the photometry choices: the merged table (`load_merged`) with its Gaia match,
     whether DR2's catalog is missing at its position, its distance to the nearest bright star and whether it is in one
-    of that star's spike boxes (oriented along the detector columns, `ztf_column_pa`). `nearest_other_arcsec` comes
+    of that star's spike strips (oriented along the detector columns, `ztf_columns`). `nearest_other_arcsec` comes
     with the merged table."""
     data_dir = data_dir or get_data_path()
     base = load_merged(field_id, data_dir)
     gaia = gaia_field(field_id, data_dir, box=field_box(base, pad_deg=GAIA_PAD_DEG))
     stars = bright_stars(field_id, data_dir, gaia=gaia)
-    stars['column_pa'] = ztf_column_pa(field_id, stars.ra.values, stars.dec.values, data_dir)
+    stars['column_pa'], stars['bleed_arm'] = ztf_columns(field_id, stars.ra.values, stars.dec.values, data_dir)
     base = annotate_gaia(base, gaia)
     return annotate_bright_stars(annotate_skycells(base), stars)
 
