@@ -28,21 +28,17 @@ import requests
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from Downloading import footprint  # noqa: E402
 from Extracting.utils import get_data_path  # noqa: E402
 from Extracting.ztf_products import fetch_product, product_dir, refimg_path, refimg_url  # noqa: E402
 
-MANIFEST = Path(__file__).resolve().parents[1] / 'Extracting' / 'footprint' / 'irsa_deep_quadrants.csv'
 STALE_MINUTES = 20.0          # a claim or IP lease not touched for this long belongs to a dead worker
 WORKER = f"{os.environ.get('SLURM_JOB_ID', 'nojob')}@{socket.gethostname()}"
 
 
 def load_manifest(fields=None) -> pd.DataFrame:
-    """IRSA's deep-reference listing (field, ccdid, qid, filtercode), ordered so fields complete together."""
-    m = pd.read_csv(MANIFEST)
-    m['band'] = m['filtercode'].str[1]
-    if fields:
-        m = m[m['field'].isin(fields)]
-    return m.sort_values(['field', 'ccdid', 'qid', 'band']).reset_index(drop=True)
+    """The footprint's images (`Downloading.footprint`: field, ccdid, qid, band), ordered so fields complete together."""
+    return footprint.load(fields or None).sort_values(['field', 'ccdid', 'qid', 'band']).reset_index(drop=True)
 
 
 def missing_log(data_dir: str, product: str) -> str:

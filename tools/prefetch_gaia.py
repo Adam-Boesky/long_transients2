@@ -21,11 +21,11 @@ from astropy.io import fits
 from astropy.wcs import WCS
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from Downloading import footprint  # noqa: E402
 from Extracting.utils import get_data_path  # noqa: E402
 from Extracting.ztf_products import product_dir  # noqa: E402
 from Source_Analysis.filter_field import BRIGHT_STAR_G_MAX, GAIA_PAD_DEG, fetch_gaia, field_box, gaia_path  # noqa: E402
 
-MANIFEST = Path(__file__).resolve().parents[1] / 'Extracting' / 'footprint' / 'irsa_deep_quadrants.csv'
 
 
 def footprint_corners(field: int, ztf_dir: str) -> pd.DataFrame:
@@ -53,7 +53,7 @@ def main():
     warnings.filterwarnings('ignore')
     data_dir = a.data_dir or get_data_path()
     cache = os.path.join(data_dir, 'gaia_cache'); os.makedirs(cache, exist_ok=True)
-    fields = a.fields or sorted(pd.read_csv(MANIFEST)['field'].unique())
+    fields = a.fields or sorted(footprint.load()['field'].unique())
     for field in fields:
         out = gaia_path(field, data_dir)
         if os.path.exists(out):
