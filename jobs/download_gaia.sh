@@ -7,7 +7,7 @@
 #SBATCH -J download_gaia
 #SBATCH -p shared
 #SBATCH -c 1
-#SBATCH --mem=8G
+#SBATCH --mem=2G                     # measured: 0.5 GB on the largest files
 #SBATCH -t 1-00:00
 #SBATCH -o /n/holystore01/LABS/berger_lab/Users/aboesky/long_transients2/logs/%x_%j.out
 #SBATCH -e /n/holystore01/LABS/berger_lab/Users/aboesky/long_transients2/logs/%x_%j.err
