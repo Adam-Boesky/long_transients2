@@ -16,6 +16,7 @@ Beyond the pipeline's own packages: `ztffields` for the footprint, `fsspec` and 
 ## Footprint
 
 `quadrants.csv` lists every ZTF deep reference image we use: one row per field, CCD, quadrant and band. A field is in
-if it is on ZTF's main grid, its centre has |b| ≥ 15°, and IRSA has a deep reference image of it.
+if it is on ZTF's main grid, its centre has |b| ≥ 15° and Dec > −30° (PS1's limit), and IRSA has a deep reference
+image of it.
 
-Built 2026-12-02: 517 fields, 88,871 images (467 fields in g, r, i; 50 in g, r only).
+Built 2026-12-02: 483 fields, 87,371 images (467 fields in g, r, i; 16 in g, r only).

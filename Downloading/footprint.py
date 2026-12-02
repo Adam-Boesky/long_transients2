@@ -1,7 +1,7 @@
 """The survey footprint: every ZTF deep reference image we use, one row per (field, CCD, quadrant, band).
 
 A field is in the footprint if it is on ZTF's main grid, its centre is at least GALACTIC_B_MIN degrees from the
-Galactic plane, and IRSA has a deep reference image of it. Every deep reference image of such a field is listed
+Galactic plane and north of DEC_MIN (PS1's southern limit), and IRSA has a deep reference image of it. Every deep reference image of such a field is listed
 (`quadrants.csv`), and every download in this package follows that list.
 
     python -m Downloading.footprint            # rebuild quadrants.csv from IRSA's current listing; says what changed
@@ -16,6 +16,7 @@ IRSA_DEEP_SEARCH = 'https://irsa.ipac.caltech.edu/ibe/search/ztf/products/deep'
 QUADRANTS = Path(__file__).with_name('quadrants.csv')
 COLUMNS = ['field', 'ccdid', 'qid', 'filtercode', 'nframes', 'maglimit', 'ra', 'dec']   # ra, dec: the image centre (deg)
 GALACTIC_B_MIN = 15.0           # deg: a field's centre is at least this far from the Galactic plane
+DEC_MIN = -30.0                 # deg: a field's centre is north of this, where PS1 has data
 
 
 def irsa_deep_listing() -> pd.DataFrame:
@@ -24,10 +25,10 @@ def irsa_deep_listing() -> pd.DataFrame:
     return pd.read_csv(url)
 
 
-def high_latitude_fields(b_min: float = GALACTIC_B_MIN) -> np.ndarray:
-    """ZTF main-grid fields whose centre has |b| >= b_min."""
+def eligible_fields(b_min: float = GALACTIC_B_MIN, dec_min: float = DEC_MIN) -> np.ndarray:
+    """ZTF main-grid fields whose centre has |b| >= b_min and Dec > dec_min."""
     import ztffields
-    return np.asarray(ztffields.get_fieldid(galb_range=[[-90, -b_min], [b_min, 90]], grid='main'))
+    return np.asarray(ztffields.get_fieldid(galb_range=[[-90, -b_min], [b_min, 90]], dec_range=[dec_min, 90], grid='main'))
 
 
 def select(listing: pd.DataFrame, fields: Iterable[int]) -> pd.DataFrame:
@@ -49,7 +50,7 @@ def summary(q: pd.DataFrame) -> str:
 
 
 def main():
-    new = select(irsa_deep_listing(), high_latitude_fields())
+    new = select(irsa_deep_listing(), eligible_fields())
     print('footprint:', summary(new))
     if QUADRANTS.exists():
         key = ['field', 'ccdid', 'qid', 'filtercode']
