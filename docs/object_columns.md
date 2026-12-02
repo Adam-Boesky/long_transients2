@@ -100,17 +100,24 @@ Data/fields/<field>/
 | `{b}_covered`, `{b}_ccd`, `{b}_qid`, `{b}_nan_dist_px`, `{b}_maglim_header`, `{b}_gpctsig`, `{b}_medpunc`, `{b}_mag_5sigma` | ZTF at the PS1 position, as in `ztf` |
 | `{b}_nframes_local` | median nFrames of the 5 nearest other PS1 objects within 60″ |
 
-## `merged`: one row per object (`match_ps1`, mutual nearest within 1″; `merge_tables`; `nearest_other`)
+## `merged`: one row per object (`match_ps1`; `merge_tables`; `nearest_other`)
 
-Every ZTF object with its PS1 match, then every unmatched PS1 object. Values as measured or catalogued, no error floor.
+Every ZTF object with its PS1 match, then every PS1 object no ZTF object draws on. Values as measured or catalogued, no error floor.
+
+The match is made band by band (`match_ps1`): in each band the ZTF objects are matched to the PS1 rows detected in that
+band, mutual nearest within 1.5″, from the object's own detection in the band. PS1 can list one source as several
+entries with different bands in each, so an object's bands can come from different PS1 rows (`{b}_ps1_idx`); its
+object-level PS1 columns come from the row it matched in the most bands (`ps1_idx`). A band matched to nothing takes that
+row's values (usually forced), unless another ZTF object holds the row's detection there: then the band has no PS1
+values. An object matched in no band falls back to the PS1 rows with no g, r, i detection.
 −1 / NaN / 0 where a survey has nothing.
 
 | column | meaning |
 |---|---|
 | `ra`, `dec` | ZTF object position; PS1 position for PS1-only rows |
 | `ztf_idx` | row in `ztf` (−1 none) |
-| `ps1_idx` | row in `ps1` (−1 none) |
-| `match_sep_arcsec` | ZTF–PS1 separation (NaN unmatched) |
+| `ps1_idx` | the object's PS1 row in `ps1`: the one matched in the most bands (−1 none) |
+| `match_sep_arcsec` | separation of the band match to that row, from the ZTF detection in the band (NaN unmatched) |
 | `ztf_own_peak` | the ZTF object matches PS1 or psphot's culling kept it (kept in ≥ 2 bands, or in its only band); False: a peak on a brighter object's light, which the filter compares in no band. True where there is no ZTF object |
 | `ps1_ra`, `ps1_dec` | the PS1 object's position |
 | `ps1_objid` | N (`objID`) |
@@ -133,6 +140,7 @@ Every ZTF object with its PS1 match, then every unmatched PS1 object. Values as 
 | `{b}_ztf_kron_masked` | masked fraction of the Kron aperture |
 | `{b}_ztf_kron_rap` | Kron aperture radius, arcsec |
 | `{b}_ztf_basin_px` | area of the segmentation basin the detection owns, pixels (`kron.segment`) |
+| `{b}_ps1_idx` | row in `ps1` the band's PS1 values come from (−1 none; can differ from `ps1_idx`) |
 | `{b}_ps1_detected` | not forced photometry |
 | `{b}_ps1_psf`, `{b}_ps1_psf_err` | N (`PSFMag`, `PSFMagErr`) |
 | `{b}_ps1_kron`, `{b}_ps1_kron_err` | N (`KronMag`, `KronMagErr`) |

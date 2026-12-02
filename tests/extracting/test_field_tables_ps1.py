@@ -134,17 +134,75 @@ def test_ps1_neighbourhood_reports_coverage_and_the_median_frames_of_the_nearest
     assert out.r_ps1_covered[0] and not out.r_ps1_covered[1] and not out.g_ps1_covered[0]
 
 
+A = 1 / 3600
+
+
+def _ps1(rows):
+    """PS1 rows from (ra offset in arcsec, detected bands)."""
+    return pd.DataFrame({'ra': [10 + x * A for x, _ in rows], 'dec': 5.0, **{f'{b}_detected': [b in d for _, d in rows] for b in 'gri'}})
+
+
+def _ztf(objects):
+    """(band tables, objects) from one {band: ra offset in arcsec} per object; an object sits at the mean of its detections."""
+    bands = {b: pd.DataFrame({'ra': [10 + o[b] * A for o in objects if b in o], 'dec': 5.0}) for b in 'gri'}
+    count = {b: 0 for b in 'gri'}; rows = []
+    for o in objects:
+        row = {'ra': 10 + np.mean(list(o.values())) * A, 'dec': 5.0}
+        for b in 'gri':
+            row[f'{b}_idx'] = count[b] if b in o else -1
+            count[b] += b in o
+        rows.append(row)
+    return bands, pd.DataFrame(rows)
+
+
 def test_match_ps1_gives_a_kept_peak_first_claim_and_still_matches_a_lone_culled_one():
-    from Extracting.field_tables import match_ps1
-    a = 1 / 3600
-    # PS1 object 0 at the origin: a culled fragment 0.4" away, the kept peak 0.8" away; PS1 object 1 only has a culled
-    # detection 0.5" away, which must still match in round 2
-    obj = pd.DataFrame({'ra': [10 + 0.4 * a, 10 - 0.8 * a, 20 + 0.5 * a], 'dec': [5.0, 5.0, 5.0]})
-    ps1 = pd.DataFrame({'ra': [10.0, 20.0], 'dec': [5.0, 5.0]})
-    plain = match_ps1(obj, ps1)
+    # PS1 row 0 at the origin: a culled fragment 0.4" away, the kept peak 0.8" away; PS1 row 1 only has a culled
+    # detection 0.5" away, which must still match in a later round
+    bands, obj = _ztf([{'r': 0.4}, {'r': -0.8}, {'r': 36000.5}])
+    ps1 = _ps1([(0.0, 'gri'), (36000.0, 'gri')])
+    plain = ft.match_ps1(bands, obj, ps1)
     assert dict(zip(plain.ps1, plain.ztf_obj)) == {0: 0, 1: 2}                 # nearest: the fragment takes PS1 0
-    two = match_ps1(obj, ps1, kept=np.array([False, True, False]))
+    two = ft.match_ps1(bands, obj, ps1, kept=np.array([False, True, False]))
     assert dict(zip(two.ps1, two.ztf_obj)) == {0: 1, 1: 2}                     # the kept peak first; the lone culled one too
+
+
+def test_match_ps1_takes_each_band_from_the_ps1_row_that_detected_it():
+    # one galaxy PS1 lists twice: g in row 0, r and i in row 1, 1.3" apart; ZTF has it once, in between
+    bands, obj = _ztf([{'g': 0.0, 'r': 0.0, 'i': 0.0}])
+    m = ft.match_ps1(bands, obj, _ps1([(-0.6, 'g'), (0.7, 'ri')])).iloc[0]
+    assert (m.g_ps1, m.r_ps1, m.i_ps1, m.ps1) == (0, 1, 1, 1)                  # its PS1 row: the one matched in most bands
+
+
+def test_match_ps1_does_not_let_a_fragment_block_or_inherit_bands():
+    # the same split galaxy, with a ZTF g-only fragment sitting on PS1 row 1 (which holds r and i)
+    bands, obj = _ztf([{'g': 0.0, 'r': 0.0, 'i': 0.0}, {'g': 0.7}])
+    m = ft.match_ps1(bands, obj, _ps1([(-0.6, 'g'), (0.7, 'ri')])).set_index('ztf_obj')
+    assert tuple(m.loc[0, ['g_ps1', 'r_ps1', 'i_ps1']]) == (0, 1, 1)           # the main object still gets r and i
+    assert 1 not in m.index                                                    # the fragment has no g detection to match, and takes nothing
+
+
+def test_match_ps1_leaves_a_band_empty_when_another_object_holds_its_detection():
+    # two ZTF objects and one PS1 row detected in g, r, i: the nearer takes all three bands, the other (g, r) gets
+    # no PS1 row, so it does not carry detections that belong to its neighbour
+    bands, obj = _ztf([{'g': 0.1, 'r': 0.1, 'i': 0.1}, {'g': 1.0, 'r': 1.0}])
+    m = ft.match_ps1(bands, obj, _ps1([(0.0, 'gri')])).set_index('ztf_obj')
+    assert tuple(m.loc[0, ['g_ps1', 'r_ps1', 'i_ps1']]) == (0, 0, 0) and 1 not in m.index
+
+
+def test_match_ps1_keeps_two_objects_paired_with_their_own_ps1_rows():
+    bands, obj = _ztf([{'g': 0.0, 'r': 0.0}, {'i': 1.7}])
+    m = ft.match_ps1(bands, obj, _ps1([(0.1, 'gr'), (1.6, 'i')])).set_index('ztf_obj')
+    assert (m.loc[0, 'ps1'], m.loc[1, 'ps1']) == (0, 1) and (m.loc[0, 'g_ps1'], m.loc[1, 'i_ps1']) == (0, 1)
+    assert m.loc[0, 'i_ps1'] == 0 and m.loc[1, 'g_ps1'] == 1                   # unmatched bands: each object's own row (forced there)
+
+
+def test_match_ps1_falls_back_to_a_forced_only_row_and_merge_tables_drops_used_rows_from_the_ps1_only_objects():
+    bands, obj = _ztf([{'g': 0.0, 'r': 0.0, 'i': 0.0}, {'r': 3600.0}])
+    ps1 = _ps1([(-0.6, 'g'), (0.7, 'ri'), (3600.3, ''), (7200.0, 'gri')])       # row 2: no g, r, i detection; row 3: far from any ZTF object
+    m = ft.match_ps1(bands, obj, ps1).set_index('ztf_obj')
+    assert (m.loc[1, 'ps1'], tuple(m.loc[1, ['g_ps1', 'r_ps1', 'i_ps1']])) == (2, (2, 2, 2))
+    used = set(m.ps1) | set(m[['g_ps1', 'r_ps1', 'i_ps1']].values.ravel())
+    assert sorted(set(range(len(ps1))) - used) == [3]                          # only the far row is left to be a PS1-only object
 
 
 def test_kept_objects_needs_two_bands_unless_the_object_has_only_one():

@@ -534,19 +534,23 @@ def _julian_year(mjd: np.ndarray) -> np.ndarray:
 
 def merge_tables(bands: Dict[str, pd.DataFrame], obj: pd.DataFrame, ps1: pd.DataFrame, matches: pd.DataFrame,
                  kept: np.ndarray) -> pd.DataFrame:
-    """One row per object: every ZTF object (with its PS1 match, if any) followed by every unmatched PS1 object, both
+    """One row per object: every ZTF object (with its PS1 match, if any) followed by every PS1 object no ZTF object draws on, both
     surveys' values side by side as measured or catalogued (no error floor; the filter applies it). Per band, the ZTF
     values come from the detection's row in `ztf_{b}`, and the image the band is judged in (`{b}_ccd`, `{b}_qid`,
     `{b}_ztf_nan_dist`, `{b}_ztf_maglim_header`, `{b}_ztf_gpctsig`, `{b}_ztf_medpunc`, `{b}_ztf_mag_5sigma`) is the detection's own, else
     the covering image `ztf_coverage` chose. The
-    PS1 values come from the PS1 object's band row. -1 / NaN / 0 where a survey has nothing. `ztf_own_peak`: the ZTF
+    PS1 values of band b come from the PS1 row `match_ps1` gave that band (`{b}_ps1_idx`; the object-level PS1 columns
+    from the object's PS1 row, `ps1_idx`); a PS1 row that is some object's row or supplies one of its bands is not a
+    PS1-only object. -1 / NaN / 0 where a survey has nothing. `ztf_own_peak`: the ZTF
     object matches PS1 or the culling kept it (`kept`, from `kept_objects`); `ps1_epoch`: the Julian year of the PS1
     position, the mean of the g, r, i stack epochs (else of its single-epoch detections); the others are peaks on a brighter object's
     light, kept as rows so the filter can say what became of them. Columns: docs/object_columns.md."""
     obj_ps1 = np.full(len(obj), -1); obj_ps1[matches.ztf_obj.values] = matches.ps1.values
     sep = np.full(len(obj), np.nan); sep[matches.ztf_obj.values] = matches.sep_arcsec.values
-    is_matched = np.zeros(len(ps1), bool); is_matched[matches.ps1.values] = True
-    ps1_only = np.flatnonzero(~is_matched)
+    used = np.zeros(len(ps1), bool); used[matches.ps1.values] = True
+    for b in BANDS:
+        used[matches[f'{b}_ps1'].values[matches[f'{b}_ps1'].values >= 0]] = True
+    ps1_only = np.flatnonzero(~used)
     n_z, n_p = len(obj), len(ps1_only)
     ps1_idx = np.concatenate([obj_ps1, ps1_only])
     has_ps1 = ps1_idx >= 0
@@ -585,6 +589,10 @@ def merge_tables(bands: Dict[str, pd.DataFrame], obj: pd.DataFrame, ps1: pd.Data
             f'{b}_ztf_kron_masked': take('zkron_masked').astype(np.float32), f'{b}_ztf_kron_rap': take('zkron_rap').astype(np.float32),
             f'{b}_ztf_basin_px': take('zkron_basin_px').astype(np.float32),
         })
+        band_ps1 = np.full(n_z, -1); band_ps1[matches.ztf_obj.values] = matches[f'{b}_ps1'].values
+        pb = np.concatenate([band_ps1, ps1_only])                         # the PS1 row band b comes from; a PS1-only object: its own
+        from_ps1 = lambda values, fill, pb=pb: np.where(pb >= 0, values[np.clip(pb, 0, None)], fill)
+        cols[f'{b}_ps1_idx'] = pb
         cols[f'{b}_ps1_detected'] = from_ps1(ps1[f'{b}_detected'].values.astype(bool), False)
         for kind, col in (('psf', 'PSFMag'), ('psf_err', 'PSFMagErr'), ('kron', 'KronMag'), ('kron_err', 'KronMagErr'),
                           ('flux', 'PSFFlux'), ('flux_err', 'PSFFluxErr'), ('kron_rad', 'KronRad'), ('psfQfPerfect', 'psfQfPerfect'), ('psfChiSq', 'psfChiSq'), ('sky', 'sky')):
@@ -617,22 +625,58 @@ def nearest_other(merged: pd.DataFrame, max_arcsec: float = NEAREST_MAX_ARCSEC) 
     return np.where(np.isfinite(nearest), chord_to_arcsec(np.where(np.isfinite(nearest), nearest, 0.0)), np.nan).astype(np.float32)
 
 
-def match_ps1(obj: pd.DataFrame, ps1: pd.DataFrame, radius_arcsec: float = MATCH_ARCSEC,
-              kept: Optional[np.ndarray] = None) -> pd.DataFrame:
-    """The ZTF-PS1 match as its own table, one row per matched pair: `ztf_obj` (row in the ZTF objects table), `ps1`
-    (row in the PS1 table), `sep_arcsec`. Mutual nearest neighbours within the radius; with `kept` (boolean over the
-    objects, `kept_objects`), in two rounds: the kept objects first, then the other objects with the PS1 objects
-    left over. The two source tables are left as they are."""
-    ra, dec, pra, pdec = obj.ra.values, obj.dec.values, ps1.ra.values, ps1.dec.values
-    rounds = [np.arange(len(obj))] if kept is None else [np.flatnonzero(kept), np.flatnonzero(~np.asarray(kept, bool))]
-    taken = np.zeros(len(ps1), bool); out = []
+def _match_rounds(ra, dec, rounds, pra, pdec, radius_arcsec: float) -> Tuple[np.ndarray, np.ndarray]:
+    """Mutual nearest neighbours within the radius, in rounds: each group of rows (`rounds`) in turn against the PS1
+    rows no earlier round took. (the PS1 row matched to each row, -1 if none; the separation in arcsec)."""
+    idx = np.full(len(ra), -1); sep = np.full(len(ra), np.nan); taken = np.zeros(len(pra), bool)
     for rows in rounds:
         free = np.flatnonzero(~taken)
-        j, sep = mutual_nearest(ra[rows], dec[rows], pra[free], pdec[free], radius_arcsec)
+        j, s = mutual_nearest(ra[rows], dec[rows], pra[free], pdec[free], radius_arcsec)
         k = np.flatnonzero(j >= 0)
-        out.append(pd.DataFrame({'ztf_obj': rows[k], 'ps1': free[j[k]], 'sep_arcsec': sep[k]}))
-        taken[free[j[k]]] = True
-    return pd.concat(out, ignore_index=True).sort_values('ztf_obj', ignore_index=True)
+        idx[rows[k]] = free[j[k]]; sep[rows[k]] = s[k]; taken[free[j[k]]] = True
+    return idx, sep
+
+
+def match_ps1(bands: Dict[str, pd.DataFrame], obj: pd.DataFrame, ps1: pd.DataFrame, radius_arcsec: float = MATCH_ARCSEC,
+              kept: Optional[np.ndarray] = None) -> pd.DataFrame:
+    """The ZTF-PS1 match, band by band, one row per matched ZTF object: `ztf_obj` (row in the ZTF objects table), `ps1`
+    (the object's PS1 row), `sep_arcsec`, and `{b}_ps1` (the PS1 row its band b values come from, -1 if none).
+
+    PS1 detects per band and can list one source as several entries with different bands in each, so a PS1 entry is
+    not matched whole. In each band the ZTF objects are matched to the PS1 rows DETECTED in that band (not forced),
+    mutual nearest within the radius, measured from the object's own detection in the band (its position where it has
+    none). Objects with a detection in the band go first, then those without; within each, the objects the culling kept
+    (`kept`, from `kept_objects`) go first. The object's PS1 row is the one it matched in the most bands (the nearest on
+    a tie). A band it matched nothing in takes that row's values (a forced measurement, as a rule), unless the row's
+    detection there is matched to another ZTF object: then the band has no PS1 values, so a fragment does not inherit
+    the main object's detections. An object matched in no band falls back to the PS1 rows with no g, r, i detection
+    (forced only), matched as objects. The two source tables are left as they are."""
+    n = len(obj); kept = np.ones(n, bool) if kept is None else np.asarray(kept, bool)
+    detected = {b: ps1[f'{b}_detected'].values.astype(bool) for b in BANDS}
+    row = np.full((n, len(BANDS)), -1); sep = np.full((n, len(BANDS)), np.nan)
+    for k, b in enumerate(BANDS):
+        zi = obj[f'{b}_idx'].values; has = zi >= 0
+        ra, dec = obj.ra.values.copy(), obj.dec.values.copy()
+        ra[has], dec[has] = bands[b].ra.values[zi[has]], bands[b].dec.values[zi[has]]
+        det = np.flatnonzero(detected[b])
+        rounds = [np.flatnonzero(m) for m in (has & kept, has & ~kept, ~has & kept, ~has & ~kept)]
+        j, sep[:, k] = _match_rounds(ra, dec, rounds, ps1.ra.values[det], ps1.dec.values[det], radius_arcsec)
+        row[j >= 0, k] = det[j[j >= 0]]
+    n_same = (row[:, :, None] == row[:, None, :]).sum(axis=2) * (row >= 0)        # bands matched to the same PS1 row
+    best = np.argmax(n_same - np.nan_to_num(sep, nan=radius_arcsec) / (2 * radius_arcsec), axis=1)
+    main, main_sep = row[np.arange(n), best].copy(), sep[np.arange(n), best].copy()   # -1 where no band matched
+    forced_only = np.flatnonzero(~np.logical_or.reduce(list(detected.values())))
+    none = main < 0
+    j, s = _match_rounds(obj.ra.values, obj.dec.values, [np.flatnonzero(none & kept), np.flatnonzero(none & ~kept)],
+                         ps1.ra.values[forced_only], ps1.dec.values[forced_only], radius_arcsec)
+    main[j >= 0] = forced_only[j[j >= 0]]; main_sep[j >= 0] = s[j >= 0]
+    for k in range(len(BANDS)):                                # an unmatched band: the object's PS1 row, if no other object holds its detection
+        matched = row[:, k] >= 0
+        holder = np.full(len(ps1), -1); holder[row[matched, k]] = np.flatnonzero(matched)
+        free = (main >= 0) & ~matched & (holder[np.clip(main, 0, None)] < 0)
+        row[free, k] = main[free]
+    z = np.flatnonzero(main >= 0)
+    return pd.DataFrame({'ztf_obj': z, 'ps1': main[z], 'sep_arcsec': main_sep[z], **{f'{b}_ps1': row[z, k] for k, b in enumerate(BANDS)}})
 
 
 # ----------------------------------------------------------------------------------------------- Kron
@@ -815,7 +859,7 @@ def build_field(field: int, quadrants: Sequence[Tuple[int, int]], data_dir: Opti
     ps1, ps1_full = ps1_field(field, quadrants, data_dir, n_jobs=n_jobs, full=full, cov=cov.iloc[len(obj):].reset_index(drop=True))
     obj = pd.concat([obj, ps1_neighbourhood(obj.ra.values, obj.dec.values, ps1_full)], axis=1)   # what PS1 has at each ZTF object
     kept_obj = kept_objects(obj, kept)
-    matches = match_ps1(obj, ps1, kept=kept_obj)
+    matches = match_ps1(bands, obj, ps1, kept=kept_obj)
     bands = kron_pass(field, bands, obj, matches, stars, kept, kept_images, data_dir, n_jobs=n_jobs, overwrite=overwrite)
     for b, cat in bands.items():
         cat.to_parquet(os.path.join(out, f'ztf_{b}.parquet'))
