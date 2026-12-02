@@ -119,7 +119,7 @@ values. An object matched in no band falls back to the PS1 rows with no g, r, i 
 | `ps1_idx` | the object's PS1 row in `ps1`: the one matched in the most bands (−1 none) |
 | `match_sep_arcsec` | separation of the band match to that row, from the ZTF detection in the band (NaN unmatched) |
 | `ztf_own_peak` | the ZTF object matches PS1 or psphot's culling kept it (kept in ≥ 2 bands, or in its only band); False: a peak on a brighter object's light, which the filter compares in no band. True where there is no ZTF object |
-| `ps1_ra`, `ps1_dec` | the PS1 object's position |
+| `ps1_ra`, `ps1_dec` | the PS1 object's position (this and the `ps1_…` columns below: the object's PS1 row, `ps1_idx`) |
 | `ps1_objid` | N (`objID`) |
 | `ps1_qualityFlag` | N (`qualityFlag`) |
 | `ps1_nStackDetections` | N (`nStackDetections`) |
@@ -141,6 +141,7 @@ values. An object matched in no band falls back to the PS1 rows with no g, r, i 
 | `{b}_ztf_kron_rap` | Kron aperture radius, arcsec |
 | `{b}_ztf_basin_px` | area of the segmentation basin the detection owns, pixels (`kron.segment`) |
 | `{b}_ps1_idx` | row in `ps1` the band's PS1 values come from (−1 none; can differ from `ps1_idx`) |
+| `{b}_ps1_objid`, `{b}_ps1_ra`, `{b}_ps1_dec`, `{b}_ps1_qualityFlag`, `{b}_ps1_nStackDetections`, `{b}_ps1_n_primary_rows`, `{b}_ps1_epoch` | that row's own identity and quality: the `ps1_…` columns above, for the entry band b comes from (−1 / NaN / 0 none). They differ between bands where PS1 lists the source as several entries |
 | `{b}_ps1_detected` | not forced photometry |
 | `{b}_ps1_psf`, `{b}_ps1_psf_err` | N (`PSFMag`, `PSFMagErr`) |
 | `{b}_ps1_kron`, `{b}_ps1_kron_err` | N (`KronMag`, `KronMagErr`) |

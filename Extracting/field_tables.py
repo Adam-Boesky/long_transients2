@@ -532,6 +532,9 @@ def _julian_year(mjd: np.ndarray) -> np.ndarray:
     return 2000.0 + (np.asarray(mjd, float) - 51544.5) / 365.25
 
 
+PS1_ENTRY_COLS = ('ra', 'dec', 'objid', 'qualityFlag', 'nStackDetections', 'n_primary_rows', 'epoch')   # a PS1 row's own columns, carried as ps1_{c} and {b}_ps1_{c}
+
+
 def merge_tables(bands: Dict[str, pd.DataFrame], obj: pd.DataFrame, ps1: pd.DataFrame, matches: pd.DataFrame,
                  kept: np.ndarray) -> pd.DataFrame:
     """One row per object: every ZTF object (with its PS1 match, if any) followed by every PS1 object no ZTF object draws on, both
@@ -539,9 +542,10 @@ def merge_tables(bands: Dict[str, pd.DataFrame], obj: pd.DataFrame, ps1: pd.Data
     values come from the detection's row in `ztf_{b}`, and the image the band is judged in (`{b}_ccd`, `{b}_qid`,
     `{b}_ztf_nan_dist`, `{b}_ztf_maglim_header`, `{b}_ztf_gpctsig`, `{b}_ztf_medpunc`, `{b}_ztf_mag_5sigma`) is the detection's own, else
     the covering image `ztf_coverage` chose. The
-    PS1 values of band b come from the PS1 row `match_ps1` gave that band (`{b}_ps1_idx`; the object-level PS1 columns
-    from the object's PS1 row, `ps1_idx`); a PS1 row that is some object's row or supplies one of its bands is not a
-    PS1-only object. -1 / NaN / 0 where a survey has nothing. `ztf_own_peak`: the ZTF
+    PS1 values of band b come from the PS1 row `match_ps1` gave that band (`{b}_ps1_idx`), and so do that row's own
+    identity and quality (`{b}_ps1_objid`, `{b}_ps1_ra`, ...: PS1_ENTRY_COLS per band), so every band says which PS1
+    entry it is; the object-level PS1 columns are the same from the object's PS1 row, `ps1_idx`. A PS1 row that is some
+    object's row or supplies one of its bands is not a PS1-only object. -1 / NaN / 0 where a survey has nothing. `ztf_own_peak`: the ZTF
     object matches PS1 or the culling kept it (`kept`, from `kept_objects`); `ps1_epoch`: the Julian year of the PS1
     position, the mean of the g, r, i stack epochs (else of its single-epoch detections); the others are peaks on a brighter object's
     light, kept as rows so the filter can say what became of them. Columns: docs/object_columns.md."""
@@ -556,6 +560,15 @@ def merge_tables(bands: Dict[str, pd.DataFrame], obj: pd.DataFrame, ps1: pd.Data
     has_ps1 = ps1_idx >= 0
     pi = np.where(has_ps1, ps1_idx, 0)
     from_ps1 = lambda values, fill: np.where(has_ps1, values[pi], fill)
+    entry = {                                                             # what a PS1 row says about itself: (values, fill), per object and per band
+        'ra': (ps1.ra.values, np.nan), 'dec': (ps1.dec.values, np.nan),
+        'objid': (ps1.PanSTARR_ID.values.astype(np.int64), -1),
+        'qualityFlag': (ps1.qualityFlag.fillna(0).values.astype(np.int64), 0),
+        'nStackDetections': (ps1.nStackDetections.fillna(0).values.astype(np.int16), 0),
+        'n_primary_rows': (ps1.n_primary_rows.fillna(0).values.astype(np.int16), 0),
+        'epoch': (_julian_year(ps1[[f'{b}Epoch' for b in BANDS]].mean(axis=1).fillna(ps1.epochMean).values).astype(np.float32), np.float32(np.nan)),
+    }
+    assert tuple(entry) == PS1_ENTRY_COLS
     cols = {
         'ra': np.concatenate([obj.ra.values, ps1.ra.values[ps1_only]]),
         'dec': np.concatenate([obj.dec.values, ps1.dec.values[ps1_only]]),
@@ -563,12 +576,7 @@ def merge_tables(bands: Dict[str, pd.DataFrame], obj: pd.DataFrame, ps1: pd.Data
         'ps1_idx': ps1_idx,
         'match_sep_arcsec': np.concatenate([sep, np.full(n_p, np.nan)]).astype(np.float32),
         'ztf_own_peak': np.concatenate([kept | (obj_ps1 >= 0), np.ones(n_p, bool)]),
-        'ps1_ra': from_ps1(ps1.ra.values, np.nan), 'ps1_dec': from_ps1(ps1.dec.values, np.nan),
-        'ps1_objid': from_ps1(ps1.PanSTARR_ID.values.astype(np.int64), -1),
-        'ps1_qualityFlag': from_ps1(ps1.qualityFlag.fillna(0).values.astype(np.int64), 0),
-        'ps1_nStackDetections': from_ps1(ps1.nStackDetections.fillna(0).values.astype(np.int16), 0),
-        'ps1_n_primary_rows': from_ps1(ps1.n_primary_rows.fillna(0).values.astype(np.int16), 0),
-        'ps1_epoch': from_ps1(_julian_year(ps1[[f'{b}Epoch' for b in BANDS]].mean(axis=1).fillna(ps1.epochMean).values), np.nan).astype(np.float32),
+        **{f'ps1_{c}': from_ps1(values, fill) for c, (values, fill) in entry.items()},
     }
     nan_p = np.full(n_p, np.nan)
     for b in BANDS:
@@ -593,6 +601,7 @@ def merge_tables(bands: Dict[str, pd.DataFrame], obj: pd.DataFrame, ps1: pd.Data
         pb = np.concatenate([band_ps1, ps1_only])                         # the PS1 row band b comes from; a PS1-only object: its own
         from_ps1 = lambda values, fill, pb=pb: np.where(pb >= 0, values[np.clip(pb, 0, None)], fill)
         cols[f'{b}_ps1_idx'] = pb
+        cols.update({f'{b}_ps1_{c}': from_ps1(values, fill) for c, (values, fill) in entry.items()})
         cols[f'{b}_ps1_detected'] = from_ps1(ps1[f'{b}_detected'].values.astype(bool), False)
         for kind, col in (('psf', 'PSFMag'), ('psf_err', 'PSFMagErr'), ('kron', 'KronMag'), ('kron_err', 'KronMagErr'),
                           ('flux', 'PSFFlux'), ('flux_err', 'PSFFluxErr'), ('kron_rad', 'KronRad'), ('psfQfPerfect', 'psfQfPerfect'), ('psfChiSq', 'psfChiSq'), ('sky', 'sky')):

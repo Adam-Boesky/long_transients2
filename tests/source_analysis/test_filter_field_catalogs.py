@@ -24,6 +24,8 @@ def object_row(ztf: str, ps1: str, n_stack_detections: int = 3) -> dict:
     r = {'ra': 10.0, 'dec': 20.0, 'ccd': 1, 'qid': 1, **{f'{b}_{c}': v for b in BANDS for c, v in (('ccd', 1), ('qid', 1))}, 'ps1_qualityFlag': 0, 'ps1_catalog_missing': False, **{f'{b}_ps1_covered': True for b in BANDS}, **{f'{b}_ps1_{c}': 0 for b in BANDS for c in ('projcell', 'skycell')},
          'ps1_nStackDetections': n_stack_detections, 'ps1_n_primary_rows': 1,
          'ztf_idx': -1 if set(ztf) <= {'-', 'N'} else 0, 'ps1_idx': -1 if set(ps1) == {'-'} else 0,
+         **{f'{b}_ps1_{c}': v for b in BANDS for c, v in (('idx', -1 if set(ps1) == {'-'} else 0), ('objid', -1 if set(ps1) == {'-'} else 1),   # every band from the one PS1 entry
+                                                          ('nStackDetections', n_stack_detections), ('n_primary_rows', 1))},
          **{c: np.nan for c in ('gaia_pm', 'gaia_pmra', 'gaia_pmdec', 'gaia_pmra_err', 'gaia_pmdec_err')}, 'gaia_parallax_over_error': np.nan, 'bright_star_d_over_R': np.inf, 'in_star_spike': False,
          'nearest_other_arcsec': np.nan}
     for b, zc, pc in zip(BANDS, ztf, ps1):
@@ -608,13 +610,27 @@ def test_a_ps1_band_with_a_failed_psf_fit_is_unusable():
     assert not any('psfChiSq' in label for label, _ in ff.ps1_checks(src, 'r', ff.point_source(src), OFF))
 
 
+def test_an_object_split_over_two_ps1_entries_is_judged_by_their_combined_stack_detections():
+    # PS1 lists the source twice: g in a one-detection entry flagged SUSPECT_STACK, r and i in the object's own entry
+    one = {**object_row('DDD', 'DDD', n_stack_detections=1), 'ps1_qualityFlag': ff.SUSPECT_STACK}
+    rows = {'one entry': one, 'split': {**one, 'g_ps1_objid': 2}, 'clean': object_row('DDD', 'DDD')}
+    src = pd.DataFrame(list(rows.values()), index=list(rows))
+    split, n_stack = ff.ps1_entries(src)
+    assert list(split) == [False, True, False] and list(n_stack) == [1, 2, 3]
+    for catalog in (0, 2):
+        checks = dict(ff.real_checks(src, catalog, OFF))
+        assert list(checks['PS1: not SUSPECT_STACK']) == [False, True, True]    # the flag describes the split-off entry, not the object
+    assert list(dict(ff.real_checks(src, 2, OFF))['PS1: nStackDetections >= 2']) == [False, True, True]
+
+
 def test_a_ps1_object_seen_only_in_a_neighbouring_skycell_is_unusable_in_every_band():
-    rows = {'primary': object_row('DDD', 'DDD'), 'overlap only': {**object_row('DDD', 'DDD'), 'ps1_n_primary_rows': 0},
-            'no ps1': {**object_row('DDD', '---'), 'ps1_n_primary_rows': 0}}
+    overlap = {f'{b}_ps1_n_primary_rows': 0 for b in BANDS}
+    rows = {'primary': object_row('DDD', 'DDD'), 'overlap only': {**object_row('DDD', 'DDD'), **overlap}, 'no ps1': {**object_row('DDD', '---'), **overlap},
+            'g from an overlap-only entry': {**object_row('DDD', 'DDD'), 'g_ps1_n_primary_rows': 0}}       # each band is judged by its own PS1 entry
     src = pd.DataFrame(list(rows.values()), index=list(rows))
     for b in BANDS:
         ok = dict(ff.ps1_checks(src, b, ff.point_source(src), ff.Cuts()))['PS1: a row from the primary skycell']
-        assert list(ok) == [True, False, True]
+        assert list(ok) == [True, False, True, b != 'g']
     assert not any('primary skycell' in label for label, _ in ff.ps1_checks(src, 'r', ff.point_source(src), OFF))
 
 

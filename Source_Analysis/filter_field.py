@@ -23,7 +23,7 @@ unmatched PS1 object), and every band of it is judged in the same order, each st
      object detected at PSF S/N >= SNR_MIN a Kron magnitude (`band_photometry`, the photometry it is judged by; a
      fainter one without a Kron is sub-threshold and its limit stands in), psfQfPerfect >
      PSF_QF_MIN, for point sources PSF-fit reduced chi^2 (psfChiSq) <= `ps1_chisq_max` and, with `ps1_require_primary`, a stack row
-     from the object's primary skycell;
+     from the primary skycell of the band's PS1 entry;
   2. detection (`detection_status`): on a usable side, D a measurement at S/N >= SNR_MIN, L one below it (a ZTF
      detection under SNR_MIN, a PS1 measurement, forced fluxes <= 0 included), U nothing measured (no ZTF detection, no
      PS1 object): the survey's limit stands in. The measurement, its S/N and everything after it are the photometry
@@ -390,7 +390,7 @@ def ps1_checks(src: pd.DataFrame, b: str, point: np.ndarray, cuts: Cuts = Cuts()
     `cuts.ps1_min_nframes`, then a stack of at least that many input frames (nFrames 0, i.e. no stack input, fails);
     then, with `cuts.ps1_chisq_max`, a PSF-fit reduced
     chi^2 at most that (a band without one passes; point sources only with `cuts.chi_point_only`); last, with
-    `cuts.ps1_require_primary`, the object having a stack row in its primary skycell (`ps1_n_primary_rows`, rows with
+    `cuts.ps1_require_primary`, the band's PS1 entry having a stack row in its primary skycell (`{b}_ps1_n_primary_rows`, rows with
     infoFlag3 STACK_PRIMARY): PS1 notes an object can be missed in its primary skycell and appear only in a
     neighbour's overlap; standard primary-only selections drop these, and at 18-21 mag in field 860 they are mostly
     stack artifacts (no single-epoch detections, implausible colours, nothing in ZTF)."""
@@ -413,7 +413,7 @@ def ps1_checks(src: pd.DataFrame, b: str, point: np.ndarray, cuts: Cuts = Cuts()
             + ([(f'PS1: psfChiSq <= {cuts.ps1_chisq_max:g}' + (' (point sources)' if cuts.chi_point_only else ''),
                  none | (~point if cuts.chi_point_only else False) | ~(src[f'{b}_ps1_psfChiSq'].values > cuts.ps1_chisq_max))]
                if cuts.ps1_chisq_max is not None else [])
-            + ([('PS1: a row from the primary skycell', none | (src.ps1_n_primary_rows.values > 0))]
+            + ([('PS1: a row from the primary skycell', none | (src[f'{b}_ps1_idx'].values < 0) | (src[f'{b}_ps1_n_primary_rows'].values > 0))]
                if cuts.ps1_require_primary else []))
 
 
@@ -1193,22 +1193,36 @@ def real_checks(src: pd.DataFrame, catalog: int, cuts: Cuts = Cuts()) -> List[Tu
     (our S/N can call a forced measurement D where that pass found nothing: a blend or an underestimated error); an
     in_both object has a ZTF detection vouching for it, and on field 860 the check removed only real faint objects
     there. Where the PS1 side is a measurement (in_both, in_pstarr), neither BAD_STACK nor SUSPECT_STACK (qualityFlag:
-    at most one good measurement). For in_ztf the PS1 side is a limit and these only say the object is faint there."""
+    at most one good measurement). For in_ztf the PS1 side is a limit and these only say the object is faint there.
+    An object whose bands come from more than one PS1 entry (`ps1_entries`) is judged as a whole: its stack detections
+    are summed over its entries, and that sum stands in for the two flags."""
     checks = []
     isolation_arcsec = cuts.isolation_arcsec
     if catalog == 1 and cuts.in_ztf_basin_px_max is not None:              # a faint detection that owns a huge basin sits on light that is not its own
         checks.append((f'ZTF: segmentation basin <= {cuts.in_ztf_basin_px_max:g} px (extended)',
                        src.point_source.values | ~(ztf_basin_px(src) > cuts.in_ztf_basin_px_max)))
+    split, n_stack = ps1_entries(src)
+    enough = n_stack >= PS1_MIN_STACK_DETECTIONS
     if catalog == 2:                                                       # PS1's own detection pass, where nothing else vouches for the object
-        checks.append((f'PS1: nStackDetections >= {PS1_MIN_STACK_DETECTIONS}',
-                       src.ps1_nStackDetections.values >= PS1_MIN_STACK_DETECTIONS))
+        checks.append((f'PS1: nStackDetections >= {PS1_MIN_STACK_DETECTIONS}', enough))
     if catalog in (0, 2):                                                  # PS1's own verdict on its stack, wherever its side is a measurement
-        checks.append(('PS1: not BAD_STACK', ~_bits(src.ps1_qualityFlag.values, BAD_STACK)))          # <= 1 good or suspect measurement
-        checks.append(('PS1: not SUSPECT_STACK', ~_bits(src.ps1_qualityFlag.values, SUSPECT_STACK)))  # <= 1 good measurement
+        for label, bit in (('BAD_STACK', BAD_STACK), ('SUSPECT_STACK', SUSPECT_STACK)):   # <= 1 good or suspect measurement; <= 1 good one
+            checks.append((f'PS1: not {label}', np.where(split, enough, ~_bits(src.ps1_qualityFlag.values, bit))))
     if isolation_arcsec is not None and catalog == 2:                      # last: the waterfall credits it only with what
         checks.append((f'no other object within {isolation_arcsec:g}"',    # the checks above let through
                        ~(src.nearest_other_arcsec.values <= isolation_arcsec)))
     return checks
+
+
+def ps1_entries(src: pd.DataFrame) -> Tuple[np.ndarray, np.ndarray]:
+    """(split, stack detections) per object. `split`: its bands come from more than one PS1 entry (`{b}_ps1_objid`
+    differ), as when PS1 lists one source as several entries with different bands in each. Stack detections: PS1's
+    nStackDetections summed over the object's distinct entries. A split-off entry has few detections by construction, so
+    its own count and its BAD/SUSPECT_STACK flags (<= 1 good measurement) describe the split, not the object."""
+    ids = np.stack([src[f'{b}_ps1_objid'].values for b in BANDS])
+    first = np.stack([(ids[k] >= 0) & ~np.any(ids[:k] == ids[k], axis=0) for k in range(len(BANDS))])   # the first band of each distinct entry
+    n = np.stack([src[f'{b}_ps1_nStackDetections'].values for b in BANDS]).astype(int)
+    return first.sum(axis=0) > 1, (n * first).sum(axis=0)
 
 
 def branch_band_checks(src: pd.DataFrame, catalog: int, cuts: Cuts = Cuts()) -> List[Tuple[str, Dict[str, np.ndarray]]]:

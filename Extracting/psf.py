@@ -153,7 +153,7 @@ def forced_ztf(field: int, src: pd.DataFrame, targets: Dict[str, np.ndarray], st
             here = (ccd == c) & (qid == q)
             det = src.loc[here & detected, ['ra', 'dec', f'{b}_ztf_psf']].rename(columns={f'{b}_ztf_psf': 'mag'})
             tasks.append((ztf_dir, field, b, int(c), int(q), src.loc[here & stars[b], ['ra', 'dec']], det,
-                          src.loc[here & targets[b], ['ps1_ra', 'ps1_dec']]))
+                          src.loc[here & targets[b], [f'{b}_ps1_ra', f'{b}_ps1_dec']].set_axis(['ps1_ra', 'ps1_dec'], axis=1)))   # the band's own PS1 entry
     if n_jobs > 1 and len(tasks) > 1:
         from concurrent.futures import ProcessPoolExecutor
         with ProcessPoolExecutor(min(n_jobs, len(tasks))) as pool:

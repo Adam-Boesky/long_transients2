@@ -44,7 +44,7 @@ The quality checks (step 1), each answering "is the data at this position sound?
 | | measured in the band (a PS1 object with no row for the band tells us nothing) |
 | | psfQfPerfect > 0.85 |
 | | point sources: psfChiSq ≤ 36 (PSF-fit reduced χ²; the ZTF chi ≤ 6 cut squared) |
-| | a stack row from the object's primary skycell (infoFlag3 STACK_PRIMARY; not seen only in a neighbour's overlap) |
+| | a stack row from the primary skycell of the band's PS1 entry (infoFlag3 STACK_PRIMARY; not seen only in a neighbour's overlap) |
 
 Code: `Source_Analysis/filter_field.py` (`usable_sides`, `detection_status`, `COMPARISON`, `object_catalog`, `real_checks`, `completeness_limits`, `kde_envelopes`,
 `judge_bands`); every object's record of what happened to it is in `objects.parquet` (`{b}_dropped_by`, `outcome`; `python -m Source_Analysis.filter_field explain FIELD RA DEC`).
