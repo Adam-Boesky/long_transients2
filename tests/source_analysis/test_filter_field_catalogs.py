@@ -565,6 +565,7 @@ def test_without_a_ps1_object_a_band_needs_ps1_objects_nearby_for_its_limit_to_s
 
 
 def test_the_proper_motion_cut_uses_the_components_errors_in_quadrature():
+    assert list(ps1_skycells.catalog_missing([200.0, 200.0, 200.0, 200.0], [35.4579, 35.4995, 35.4565, 35.5025])) == [True, True, False, False]  # 10" pad
     s = pd.DataFrame({'gaia_pmra': [3.0, 3.0, np.nan], 'gaia_pmdec': [4.0, 4.0, np.nan], 'gaia_pmra_err': [0.5, 1.5, np.nan],
                       'gaia_pmdec_err': [0.5, 1.5, np.nan], 'gaia_parallax_over_error': [1.0, 1.0, np.nan]})
     assert ff.gaia_pm_significance(s)[:2] == pytest.approx([10.0, 10 / 3])       # pm 5, sigma 0.5 and 1.5

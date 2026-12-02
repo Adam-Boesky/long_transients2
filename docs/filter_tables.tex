@@ -19,7 +19,7 @@ Kron measured & Extended objects only: a ZTF detection whose PSF S/N is $\ge 5$ 
 \multicolumn{2}{c}{PS1} \\
 \hline
 Bad skycells & The band's stack row is not from one of MAST's mis-registered polar skycells\footnote{\url{https://outerspace.stsci.edu/spaces/PANSTARRS/pages/298812222/Plot+of+bad+skycells+near+the+North+Pole}}\\
-Catalog coverage & Without a PS1 object: the position is not in a DR2 missing-data region and $\delta > -30^\circ$\footnote{\url{https://outerspace.stsci.edu/spaces/PANSTARRS/pages/298812214/PS1+DR2+caveats}}, so the absence of an object means something \\
+Catalog coverage & Without a PS1 object: the position is not in a DR2 missing-data region (each grown by $10''$, since the published boundaries are rounded) and $\delta > -30^\circ$\footnote{\url{https://outerspace.stsci.edu/spaces/PANSTARRS/pages/298812214/PS1+DR2+caveats}}, so the absence of an object means something \\
 PS1 coverage & Without a PS1 object: some PS1 object is measured in the band within $1'$, so the band's stack reaches the position and its limit can stand in \\
 Stack recovery & Without a PS1 detection in the band: the band's deep stack recovers 75\% of PS1's injected sources at some magnitude (a stack that never does, partly exposed on the survey edge or crowded in the Galactic plane, gives no limit to stand in) \\
 Residual sky & Band \texttt{sky} $\le 10^{-7}$\,Jy\,arcsec$^{-2}$ \\

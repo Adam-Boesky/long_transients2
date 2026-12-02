@@ -161,7 +161,7 @@ Every `merged` column (errors and S/N with a 0.01 mag floor, `floor_err`), plus:
 | `gaia_pm`, `gaia_pmra`, `gaia_pmdec` | N (Gaia DR3), mas/yr |
 | `gaia_pmra_err`, `gaia_pmdec_err` | N (Gaia DR3), mas/yr |
 | `gaia_parallax_over_error` | N (Gaia DR3) |
-| `ps1_catalog_missing` | no PS1 object, in a DR2 missing-data box or Dec < −30 (`annotate_skycells`) |
+| `ps1_catalog_missing` | no PS1 object, in a DR2 missing-data box (grown by 10″) or Dec < −30 (`annotate_skycells`) |
 | `bright_star_d_over_R` | to the nearest G < 16 star, in its mask radii (`annotate_bright_stars`) |
 | `in_star_spike` | in one of its four spike boxes |
 | `{b}_ztf_rec75_limit` | ZTF's 75% point-source recovery limit of the image the band is judged in, from `{b}_ztf_mag_5sigma` and `{b}_ztf_gpctsig` / `{b}_ztf_medpunc` (`ztf_recovery_mag`, `completeness_limits`; the 90 follows `LIMIT_COMPLETENESS`, `limit_col`) |

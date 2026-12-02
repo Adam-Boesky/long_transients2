@@ -47,6 +47,7 @@ MISSING_BOXES = np.array([                      # (dec_min, dec_max, ra_min, ra_
     (73.60, 74.06, 343.50, 345.00),
     (-27.18, -26.72, 76.40, 76.91),
 ])
+MISSING_PAD_ARCSEC = 10.0                       # the table's edges are rounded: the 35.46 strip is really empty from 35.4578 (field 672)
 OVERLAP_PX = 240                # each skycell extends this far into its neighbours, on every side
 GRID = np.array([               # ZONE, PROJCELL, NBAND, DEC, DEC_MIN, DEC_MAX, XCELL, YCELL, CRPIX1, CRPIX2  (ps1grid.fits)
     (13, 487, 72, -38.0, -39.98569922229713, -35.98748871852416, 6305, 6279, 239.5, 238.0),
@@ -215,9 +216,12 @@ def is_bad(ra: np.ndarray, dec: np.ndarray, any_covering: bool = True) -> np.nda
 
 
 def catalog_missing(ra: np.ndarray, dec: np.ndarray) -> np.ndarray:
-    """Whether the DR2 catalog has no sources at a position: inside one of MISSING_BOXES, or south of DEC_LIMIT."""
+    """Whether the DR2 catalog has no sources at a position: inside one of MISSING_BOXES (grown by MISSING_PAD_ARCSEC
+    on every side), or south of DEC_LIMIT."""
     ra, dec = np.asarray(ra, float) % 360, np.asarray(dec, float)
     out = dec < DEC_LIMIT
+    pad = MISSING_PAD_ARCSEC / 3600
+    pad_ra = pad / np.cos(np.radians(dec))
     for d0, d1, r0, r1 in MISSING_BOXES:
-        out |= (dec >= d0) & (dec <= d1) & (ra >= r0) & (ra <= r1)
+        out |= (dec >= d0 - pad) & (dec <= d1 + pad) & (ra >= r0 - pad_ra) & (ra <= r1 + pad_ra)
     return out

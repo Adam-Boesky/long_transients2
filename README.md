@@ -32,7 +32,7 @@ The quality checks (step 1), each answering "is the data at this position sound?
 | the object is its own peak: matched to PS1, or kept by the culling in ≥ 2 bands (its only band, if one) | |
 | outside every Gaia G < 13.5 star's mask: its circle and four spike boxes | not one of MAST's mis-registered polar skycells (with or without a PS1 object) |
 | the reference image covers the position | |
-| | the DR2 catalog covers the position: not in one of MAST's missing-data boxes, Dec > −30 (without a PS1 object) |
+| | the DR2 catalog covers the position: not in one of MAST's missing-data boxes (grown by 10″), Dec > −30 (without a PS1 object) |
 | | PS1 measured some object in the band within 1′ (without a PS1 object: its stack reaches the position) |
 | | the band's deep stack recovers 75 % of injected sources at some magnitude (without a PS1 detection in the band; no stack, or one that never reaches 90 %: partly exposed on the survey edge or crowded in the Galactic plane) |
 | DAOPhot flags = 0 | stack nFrames ≥ 4 |
