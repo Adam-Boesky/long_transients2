@@ -532,7 +532,7 @@ def _julian_year(mjd: np.ndarray) -> np.ndarray:
     return 2000.0 + (np.asarray(mjd, float) - 51544.5) / 365.25
 
 
-PS1_ENTRY_COLS = ('ra', 'dec', 'objid', 'qualityFlag', 'nStackDetections', 'n_primary_rows', 'epoch')   # a PS1 row's own columns, carried as ps1_{c} and {b}_ps1_{c}
+PS1_ENTRY_COLS = ('ra', 'dec', 'objid', 'qualityFlag', 'nStackDetections', 'nDetections', 'n_primary_rows', 'epoch')   # a PS1 row's own columns, carried as ps1_{c} and {b}_ps1_{c}
 
 
 def merge_tables(bands: Dict[str, pd.DataFrame], obj: pd.DataFrame, ps1: pd.DataFrame, matches: pd.DataFrame,
@@ -565,6 +565,7 @@ def merge_tables(bands: Dict[str, pd.DataFrame], obj: pd.DataFrame, ps1: pd.Data
         'objid': (ps1.PanSTARR_ID.values.astype(np.int64), -1),
         'qualityFlag': (ps1.qualityFlag.fillna(0).values.astype(np.int64), 0),
         'nStackDetections': (ps1.nStackDetections.fillna(0).values.astype(np.int16), 0),
+        'nDetections': (ps1.nDetections.fillna(0).clip(lower=0).values.astype(np.int32), 0),   # single-exposure detections, all PS1 filters
         'n_primary_rows': (ps1.n_primary_rows.fillna(0).values.astype(np.int16), 0),
         'epoch': (_julian_year(ps1[[f'{b}Epoch' for b in BANDS]].mean(axis=1).fillna(ps1.epochMean).values).astype(np.float32), np.float32(np.nan)),
     }
@@ -602,6 +603,7 @@ def merge_tables(bands: Dict[str, pd.DataFrame], obj: pd.DataFrame, ps1: pd.Data
         from_ps1 = lambda values, fill, pb=pb: np.where(pb >= 0, values[np.clip(pb, 0, None)], fill)
         cols[f'{b}_ps1_idx'] = pb
         cols.update({f'{b}_ps1_{c}': from_ps1(values, fill) for c, (values, fill) in entry.items()})
+        cols[f'{b}_ps1_nDetections_band'] = from_ps1(ps1[f'n{b}'].fillna(0).clip(lower=0).values.astype(np.int32), 0)   # that entry's single-exposure detections in band b
         cols[f'{b}_ps1_detected'] = from_ps1(ps1[f'{b}_detected'].values.astype(bool), False)
         for kind, col in (('psf', 'PSFMag'), ('psf_err', 'PSFMagErr'), ('kron', 'KronMag'), ('kron_err', 'KronMagErr'),
                           ('flux', 'PSFFlux'), ('flux_err', 'PSFFluxErr'), ('kron_rad', 'KronRad'), ('psfQfPerfect', 'psfQfPerfect'), ('psfChiSq', 'psfChiSq'), ('sky', 'sky')):

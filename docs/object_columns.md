@@ -123,6 +123,7 @@ values. An object matched in no band falls back to the PS1 rows with no g, r, i 
 | `ps1_objid` | N (`objID`) |
 | `ps1_qualityFlag` | N (`qualityFlag`) |
 | `ps1_nStackDetections` | N (`nStackDetections`) |
+| `ps1_nDetections` | N (`nDetections`): detections in single exposures, over all PS1 filters. 0 for an object found only on the stacks |
 | `ps1_n_primary_rows` | N (`n_primary_rows`: stack rows with infoFlag3 STACK_PRIMARY in any band) |
 | `ps1_epoch` | Julian year of the PS1 position: mean of the g, r, i stack epochs (`{b}Epoch`), else `epochMean`; NaN without a PS1 object. The Gaia match of a PS1-only object is made at this epoch |
 | `{b}_ccd`, `{b}_qid` | image the band is judged in: the detection's, else the chosen covering one |
@@ -141,7 +142,8 @@ values. An object matched in no band falls back to the PS1 rows with no g, r, i 
 | `{b}_ztf_kron_rap` | Kron aperture radius, arcsec |
 | `{b}_ztf_basin_px` | area of the segmentation basin the detection owns, pixels (`kron.segment`) |
 | `{b}_ps1_idx` | row in `ps1` the band's PS1 values come from (−1 none; can differ from `ps1_idx`) |
-| `{b}_ps1_objid`, `{b}_ps1_ra`, `{b}_ps1_dec`, `{b}_ps1_qualityFlag`, `{b}_ps1_nStackDetections`, `{b}_ps1_n_primary_rows`, `{b}_ps1_epoch` | that row's own identity and quality: the `ps1_…` columns above, for the entry band b comes from (−1 / NaN / 0 none). They differ between bands where PS1 lists the source as several entries |
+| `{b}_ps1_objid`, `{b}_ps1_ra`, `{b}_ps1_dec`, `{b}_ps1_qualityFlag`, `{b}_ps1_nStackDetections`, `{b}_ps1_nDetections`, `{b}_ps1_n_primary_rows`, `{b}_ps1_epoch` | that row's own identity and quality: the `ps1_…` columns above, for the entry band b comes from (−1 / NaN / 0 none). They differ between bands where PS1 lists the source as several entries |
+| `{b}_ps1_nDetections_band` | N (`ng`, `nr`, `ni`): single-exposure detections in band b of the entry band b comes from |
 | `{b}_ps1_detected` | not forced photometry |
 | `{b}_ps1_psf`, `{b}_ps1_psf_err` | N (`PSFMag`, `PSFMagErr`) |
 | `{b}_ps1_kron`, `{b}_ps1_kron_err` | N (`KronMag`, `KronMagErr`) |
