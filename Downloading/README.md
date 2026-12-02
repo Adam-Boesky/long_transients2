@@ -11,7 +11,7 @@ Survey data the pipeline needs, fetched for one footprint.
 Every download is resumable; add `--status` to see what is left and `--fields 860` to restrict it. On Cannon, submit
 the matching script in `jobs/`.
 
-Beyond the pipeline's own packages: `ztffields` for the footprint, `fsspec` and `aiohttp` for Gaia.
+Rebuilding the footprint needs `ztffields`; the downloads need nothing beyond the pipeline's own packages.
 
 ## Footprint
 

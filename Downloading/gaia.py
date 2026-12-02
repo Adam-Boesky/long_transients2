@@ -23,6 +23,7 @@ from typing import List
 
 import numpy as np
 import pandas as pd
+import requests
 
 from Downloading import footprint
 from Extracting.utils import get_data_path
@@ -36,6 +37,7 @@ COLUMNS = ['source_id', 'ra', 'dec', 'ref_epoch', 'parallax', 'parallax_error', 
 REACH_DEG = 0.85                # from an image centre: half a quadrant's diagonal (~0.45) plus the bright-star pad (0.4)
 SAMPLE_DEG = 0.1                # sampling step within that reach; the smallest region cell is ~0.9 deg across
 RETRIES = 4
+BLOCK_BYTES = 8 * 2 ** 20       # a remote file is read in ranges of this size
 
 
 def out_dir() -> str:
@@ -97,16 +99,48 @@ def needed_files(quadrants: pd.DataFrame, files: pd.DataFrame) -> pd.DataFrame:
     return files[files.region.isin(wanted)].reset_index(drop=True)
 
 
-def mirror_file(filesystem, path: str, out: str) -> tuple:
+class RemoteFile(io.RawIOBase):
+    """A read-only, seekable view of a file behind a URL, fetched in ranges of BLOCK_BYTES as they are asked for: what
+    lets Parquet read a few columns of a remote file without downloading the rest."""
+
+    def __init__(self, session: requests.Session, url: str):
+        self.session, self.url, self.position, self.blocks = session, url, 0, {}
+        self.size = int(session.head(url, timeout=60).headers['Content-Length'])
+
+    def readable(self): return True
+    def seekable(self): return True
+    def tell(self): return self.position
+
+    def seek(self, offset, whence=io.SEEK_SET):
+        self.position = offset + {io.SEEK_SET: 0, io.SEEK_CUR: self.position, io.SEEK_END: self.size}[whence]
+        return self.position
+
+    def block(self, index: int) -> bytes:
+        if index not in self.blocks:
+            first = index * BLOCK_BYTES; last = min(first + BLOCK_BYTES, self.size) - 1
+            reply = self.session.get(self.url, headers={'Range': f'bytes={first}-{last}'}, timeout=300); reply.raise_for_status()
+            self.blocks = {index: reply.content}                                  # reads move forward: keep only the latest
+        return self.blocks[index]
+
+    def read(self, size=-1):
+        end = self.size if size < 0 else min(self.position + size, self.size)
+        parts = []
+        while self.position < end:
+            index, start = divmod(self.position, BLOCK_BYTES)
+            piece = self.block(index)[start:start + end - self.position]
+            parts.append(piece); self.position += len(piece)
+        return b''.join(parts)
+
+
+def mirror_file(session: requests.Session, path: str, out: str) -> tuple:
     """Copy COLUMNS of one source file into `out`; (rows, bytes written). The row count is checked against the source's."""
     import pyarrow.parquet as pq
     target = os.path.join(out, 'dataset', path.split('/')[1], os.path.basename(path))
     os.makedirs(os.path.dirname(target), exist_ok=True)
-    with filesystem.open(BULK + path, block_size=4 * 2 ** 20, cache_type='readahead') as remote:
-        source = pq.ParquetFile(remote)
-        table = source.read(columns=COLUMNS)
-        if table.num_rows != source.metadata.num_rows:
-            raise IOError(f'{path}: read {table.num_rows} of {source.metadata.num_rows} rows')
+    source = pq.ParquetFile(RemoteFile(session, BULK + path))
+    table = source.read(columns=COLUMNS)
+    if table.num_rows != source.metadata.num_rows:
+        raise IOError(f'{path}: read {table.num_rows} of {source.metadata.num_rows} rows')
     pq.write_table(table, target + '.part', compression='zstd')
     os.replace(target + '.part', target)
     return table.num_rows, os.path.getsize(target)
@@ -118,11 +152,10 @@ def mirrored(out: str) -> pd.DataFrame:
 
 
 def mirror(files: pd.DataFrame, out: str) -> None:
-    import fsspec
     os.makedirs(out, exist_ok=True)
     done = mirrored(out)
     todo = files[~files.path.isin(done.path)]
-    filesystem = fsspec.filesystem('https'); start = time.time()
+    session = requests.Session(); start = time.time()
     with open(os.path.join(out, 'manifest.csv'), 'a', newline='') as handle:
         writer = csv.writer(handle)
         if done.empty:
@@ -130,7 +163,7 @@ def mirror(files: pd.DataFrame, out: str) -> None:
         for count, row in enumerate(todo.itertuples(), 1):
             for attempt in range(RETRIES):
                 try:
-                    rows, size = mirror_file(filesystem, row.path, out); break
+                    rows, size = mirror_file(session, row.path, out); break
                 except Exception as error:
                     if attempt == RETRIES - 1:
                         raise
