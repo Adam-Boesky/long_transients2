@@ -264,6 +264,7 @@ export function CutoutGrid({ images, loading, catalog, pixelArcsec,
                         recovery={recoveryFor(catalog, row.prefix, band)}
                         recoveryPct={recoveryPct(catalog)}
                         forced={catalog?.[`${row.prefix}_${band}_forced`] === true}
+                        otherEntry={otherPs1Entry(catalog, row.prefix, band)}
                         onEnlarge={setEnlarged} onSettled={settle} />
             ))}
           </Fragment>
@@ -277,13 +278,19 @@ export function CutoutGrid({ images, loading, catalog, pixelArcsec,
   )
 }
 
+/** The id of the PS1 object this band's values come from, when it is not the source's main PS1 object. */
+function otherPs1Entry(catalog: Record<string, unknown> | null | undefined, prefix: string, band: string): string | null {
+  const id = catalog?.[`${prefix}_${band}_PanSTARR_ID`], main = catalog?.[`${prefix}_PanSTARR_ID`]
+  return id != null && main != null && String(id) !== String(main) ? String(id) : null
+}
+
 /** One stamp, its band label underneath, and its magnitudes to the right. */
-function BandCell({ url, band, loading, psf, kron, limit, recovery, recoveryPct, forced,
+function BandCell({ url, band, loading, psf, kron, limit, recovery, recoveryPct, forced, otherEntry,
                     arcsecPerPixel, drawn, survey, onEnlarge, onSettled }:
                   { url: string | null; band: string
                     loading?: boolean; psf: Mag; kron: Mag
                     limit: number | null; recovery: number | null
-                    recoveryPct: number | null; forced: boolean
+                    recoveryPct: number | null; forced: boolean; otherEntry: string | null
                     arcsecPerPixel: number | null; drawn: DrawnRegion[]
                     survey: string
                     onEnlarge: (m: Magnified) => void
@@ -334,6 +341,14 @@ function BandCell({ url, band, loading, psf, kron, limit, recovery, recoveryPct,
           <div style={{ color: 'var(--danger, #d33)', fontWeight: 600, paddingLeft: 2 }}
                title="Forced photometry: this survey's catalog has no detection here in this band">
             forced
+          </div>
+        )}
+        {/* PS1 can list one source as several objects with different bands in each: this band's values are
+            from one that is not the source's main PS1 object. */}
+        {otherEntry && (
+          <div style={{ opacity: 0.75, paddingLeft: 2 }}
+               title={`This band comes from a second Pan-STARRS object of the same source: ${otherEntry}`}>
+            2nd PS1 entry
           </div>
         )}
         <MagBlock label="Kron" m={kron} style={{ marginTop: 5 }} />
