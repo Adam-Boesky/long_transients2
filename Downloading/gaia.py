@@ -7,7 +7,8 @@ Only COLUMNS are kept. One output file per source file, under <data>/gaia_dr4/:
 
 ESA tiles the table by nested HEALPix cells of varying depth: a region's code is its base cell as one hex digit
 (0-B) followed by one base-4 digit per level. A file is mirrored if its cell comes within REACH_DEG of the centre of a
-footprint image. Files already in the manifest are skipped, so a rerun resumes.
+footprint image. A file on disk that already holds every one of COLUMNS is skipped, so a rerun resumes; one mirrored
+before a column was added to COLUMNS gets only the new columns fetched and appended.
 
     python -m Downloading.gaia                    # mirror the whole footprint
     python -m Downloading.gaia --fields 860       # only the files these fields need
@@ -31,12 +32,13 @@ from Extracting.utils import get_data_path
 
 BULK = 'https://gaia-dr4.eu-1.cdn77-storage.com/Gaia/gdr4/GaiaSource/'
 COLUMNS = ['source_id', 'ra', 'dec', 'ref_epoch', 'parallax', 'parallax_error', 'parallax_over_error',
-           'pm', 'pmra', 'pmdec', 'pmra_error', 'pmdec_error', 'astrometric_params', 'ruwe', 'astrometric_excess_noise',
+           'pm', 'pmra', 'pmdec', 'pmra_error', 'pmdec_error', 'pmra_pmdec_corr', 'astrometric_params', 'ruwe', 'astrometric_excess_noise',
            'visibility_periods_used', 'unreliable_astrometry', 'unreliable_g_photometry', 'blended',
            'phot_g_mean_mag', 'phot_bp_mean_mag', 'phot_rp_mean_mag',
            'classprob_dsc_combmod_quasar', 'classprob_dsc_combmod_galaxy', 'classprob_dsc_combmod_star']
 REACH_DEG = 0.85                # from an image centre: half a quadrant's diagonal (~0.45) plus the bright-star pad (0.4)
 SAMPLE_DEG = 0.1                # sampling step within that reach; the smallest region cell is ~0.9 deg across
+MANIFEST_COLUMNS = ['path', 'region', 'rows', 'source_bytes', 'bytes']
 RETRY_WAITS_S = (30, 120, 600, 1800)    # a failed file is tried again after each of these; ESA's server answers 503 in bursts
 BLOCK_BYTES = 8 * 2 ** 20       # a remote file is read in ranges of this size
 
@@ -134,23 +136,48 @@ class RemoteFile(io.RawIOBase):
         return b''.join(parts)
 
 
-def mirror_file(session: requests.Session, path: str, out: str) -> tuple:
-    """Copy COLUMNS of one source file into `out`; (rows, bytes written). The row count is checked against the source's."""
+def local_path(out: str, path: str) -> str:
+    """Where a source file's mirror lives: <out>/dataset/region=<code>/<name>."""
+    return os.path.join(out, 'dataset', path.split('/')[1], os.path.basename(path))
+
+
+def missing_columns(out: str, path: str) -> List[str]:
+    """The COLUMNS a source file's mirror does not hold yet (all of them if there is no mirror)."""
     import pyarrow.parquet as pq
-    target = os.path.join(out, 'dataset', path.split('/')[1], os.path.basename(path))
+    target = local_path(out, path)
+    have = set(pq.read_schema(target).names) if os.path.exists(target) else set()
+    return [c for c in COLUMNS if c not in have]
+
+
+def mirror_file(session: requests.Session, path: str, out: str) -> tuple:
+    """Fetch the COLUMNS one source file's mirror lacks and write the mirror with all COLUMNS; (rows, bytes written).
+    The row count is checked against the source's, and against the mirror's when columns are appended to it."""
+    import pyarrow.parquet as pq
+    target = local_path(out, path)
     os.makedirs(os.path.dirname(target), exist_ok=True)
+    wanted = missing_columns(out, path)
     source = pq.ParquetFile(RemoteFile(session, BULK + path))
-    table = source.read(columns=COLUMNS)
-    if table.num_rows != source.metadata.num_rows:
-        raise IOError(f'{path}: read {table.num_rows} of {source.metadata.num_rows} rows')
-    pq.write_table(table, target + '.part', compression='zstd')
+    fetched = source.read(columns=wanted)
+    if fetched.num_rows != source.metadata.num_rows:
+        raise IOError(f'{path}: read {fetched.num_rows} of {source.metadata.num_rows} rows')
+    table = fetched
+    if len(wanted) < len(COLUMNS):                                                # append to the columns already mirrored
+        table = pq.read_table(target)
+        if table.num_rows != fetched.num_rows:
+            raise IOError(f'{path}: the mirror has {table.num_rows} rows, the source {fetched.num_rows}')
+        for name in wanted:
+            table = table.append_column(name, fetched[name])
+    pq.write_table(table.select(COLUMNS), target + '.part', compression='zstd')
     os.replace(target + '.part', target)
     return table.num_rows, os.path.getsize(target)
 
 
 def mirrored(out: str) -> pd.DataFrame:
+    """The manifest: one row per file mirrored, the latest if a file was mirrored again."""
     path = os.path.join(out, 'manifest.csv')
-    return pd.read_csv(path) if os.path.exists(path) else pd.DataFrame(columns=['path', 'region', 'rows', 'source_bytes', 'bytes'])
+    if not os.path.exists(path):
+        return pd.DataFrame(columns=MANIFEST_COLUMNS)
+    return pd.read_csv(path).drop_duplicates('path', keep='last')
 
 
 def mirror_patiently(session: requests.Session, path: str, out: str) -> Optional[tuple]:
@@ -166,15 +193,15 @@ def mirror_patiently(session: requests.Session, path: str, out: str) -> Optional
 
 
 def mirror(files: pd.DataFrame, out: str) -> int:
-    """Mirror the files not yet in the manifest; returns how many could not be fetched (a rerun takes those up)."""
+    """Mirror the files whose mirror lacks any of COLUMNS; returns how many could not be fetched (a rerun takes those up)."""
     os.makedirs(out, exist_ok=True)
-    done = mirrored(out)
-    todo = files[~files.path.isin(done.path)]
+    manifest = os.path.join(out, 'manifest.csv'); new_manifest = not os.path.exists(manifest)
+    todo = files[[bool(missing_columns(out, p)) for p in files.path]]
     session = requests.Session(); start = time.time(); failed = 0
-    with open(os.path.join(out, 'manifest.csv'), 'a', newline='') as handle:
+    with open(manifest, 'a', newline='') as handle:
         writer = csv.writer(handle)
-        if done.empty:
-            writer.writerow(done.columns)
+        if new_manifest:
+            writer.writerow(MANIFEST_COLUMNS)
         for count, row in enumerate(todo.itertuples(), 1):
             result = mirror_patiently(session, row.path, out)
             if result is None:
@@ -192,9 +219,9 @@ def main():
     parser.add_argument('--status', action='store_true', help='report and exit')
     args = parser.parse_args()
     files = needed_files(footprint.load(args.fields), source_files())
-    done = mirrored(out_dir()); have = files.path.isin(done.path)
-    print(f'{len(files)} files needed ({files.source_bytes.sum() / 1e9:.0f} GB at the source, all columns); '
-          f'{have.sum()} mirrored ({done[done.path.isin(files.path)].bytes.sum() / 1e9:.1f} GB on disk) in {out_dir()}', flush=True)
+    complete = sum(not missing_columns(out_dir(), p) for p in files.path)
+    print(f'{len(files)} files needed ({files.source_bytes.sum() / 1e9:.0f} GB at the source); '
+          f'{complete} complete (all {len(COLUMNS)} columns) in {out_dir()}', flush=True)
     if not args.status and mirror(files, out_dir()):
         sys.exit(1)                                                               # some files are still missing: run again
 
