@@ -29,6 +29,7 @@ import type {
   ZtforceResult,
 } from '../api/types'
 import { LightCurveChart, type EpochClick } from '../charts/LightCurveChart'
+import { AgnDbDialog } from '../components/AgnDbDialog'
 import { EpochImageDialog } from '../components/EpochImageDialog'
 import { DEFAULT_BIN_WINDOW, ZtforcePanel } from '../components/ZtforcePanel'
 import { useSourceWindow } from '../lib/useSourceWindow'
@@ -96,6 +97,7 @@ export function ClassifyPage({ member, schema }:
   const stampsFor = useRef<string | undefined>(undefined)          // the source the grid's stamps belong to
   // The light-curve point whose exposure is open, if any.
   const [epoch, setEpoch] = useState<(EpochClick & { objectid?: string | null }) | null>(null)
+  const [agnDbOpen, setAgnDbOpen] = useState(false)
   const [ztf, setZtf] = useState<ZtforceResult | null>(null)
   const [ztfWindow, setZtfWindow] = useState(DEFAULT_BIN_WINDOW)
   // Display stretch for the postage stamps. The renderer takes these as
@@ -353,7 +355,7 @@ export function ClassifyPage({ member, schema }:
   // the source window refreshes, which is not a reason to drop the panel.
   const epochFor = useRef(uuid)
   useEffect(() => {
-    if (uuid && uuid !== epochFor.current) { epochFor.current = uuid; setEpoch(null) }
+    if (uuid && uuid !== epochFor.current) { epochFor.current = uuid; setEpoch(null); setAgnDbOpen(false) }
   }, [uuid])
 
   const lcWithZtforce = useMemo<LightCurve | null>(() => {
@@ -653,7 +655,13 @@ export function ClassifyPage({ member, schema }:
               <Classifications classes={detail?.classes ?? null}
                                redshifts={detail?.redshifts ?? null}
                                classRedshifts={detail?.class_redshifts ?? null}
-                               loading={detail === null} />
+                               loading={detail === null}
+                               onOpen={detail?.catalog?.agn_db_id != null
+                                 ? { 'AGN-DB': () => setAgnDbOpen(true) } : {}} />
+              {agnDbOpen && uuid && detail?.ra != null && detail.dec != null && (
+                <AgnDbDialog sourceUuid={uuid} ra={detail.ra} dec={detail.dec}
+                             onClose={() => setAgnDbOpen(false)} />
+              )}
               <GaiaTag catalog={detail?.catalog ?? null} />
               <XRayTag catalog={detail?.catalog ?? null} />
               {/* With the other classifications: it answers the same question
@@ -826,11 +834,13 @@ async function copyText(text: string): Promise<boolean> {
  * entirely, and is why the empty case says "no known classifications"
  * rather than showing nothing at all.
  */
-function Classifications({ classes, redshifts, classRedshifts, loading }:
+function Classifications({ classes, redshifts, classRedshifts, loading, onOpen = {} }:
                          { classes: Record<string, string[]> | null
                            redshifts: Record<string, number> | null
                            classRedshifts: Record<string, Record<string, number>> | null
-                           loading: boolean }) {
+                           loading: boolean
+                           /** Catalogs whose chip opens their full record, e.g. AGN-DB's dialog. */
+                           onOpen?: Partial<Record<string, () => void>> }) {
   if (loading) return <span style={{ opacity: 0.4 }}>·</span>
   const entries = Object.entries(classes ?? {})
   if (entries.length === 0) {
@@ -851,12 +861,17 @@ function Classifications({ classes, redshifts, classRedshifts, loading }:
         // SDSS: every spectrum of the source counts, so each class carries
         // its own redshift.
         const perClass = classRedshifts?.[catalog]
+        const open = onOpen[catalog]
+        // A chip with a full record behind it is a button, so it is reachable by keyboard too.
+        const Chip = open ? 'button' : 'span'
         return (
-          <span key={catalog}
+          <Chip key={catalog} type={open ? 'button' : undefined} onClick={open}
+                title={open ? `Everything ${catalog} has on this source` : undefined}
                 style={{ display: 'inline-flex', gap: 5, alignItems: 'baseline',
                          padding: '2px 8px', borderRadius: 999, fontSize: 12,
-                         background: 'var(--class-bg)',
-                         border: '1px solid var(--class-border)' }}>
+                         background: 'var(--class-bg)', color: 'inherit', fontFamily: 'inherit', lineHeight: 'inherit',
+                         border: '1px solid var(--class-border)',
+                         cursor: open ? 'pointer' : undefined }}>
             <span style={{ opacity: 0.6 }}>{catalog}</span>
             <b style={{ color: 'var(--class)' }}>
               {perClass
@@ -877,7 +892,7 @@ function Classifications({ classes, redshifts, classRedshifts, loading }:
               // already uses for the AGN-DB and SIMBAD redshifts.
               <span style={{ opacity: 0.75 }}>(z={z.toFixed(4)})</span>
             )}
-          </span>
+          </Chip>
         )
       })}
     </span>

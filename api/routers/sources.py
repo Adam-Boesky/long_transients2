@@ -441,6 +441,23 @@ def get_lightcurve(source_uuid: str, request: Request,
     return Response(content=gzip.decompress(blob), media_type='application/json')
 
 
+@router.get('/sources/{source_uuid}/agn_db')
+def get_agn_db(source_uuid: str, request: Request,
+               sci: sqlite3.Connection = Depends(get_science)):
+    """The source's full AGN-DB row, as AGN-DB stores it (columns, codes, catalog IDs); the page
+    translates it. Same gzip-passthrough contract as the light curves. 404 if the source has no
+    AGN-DB match."""
+    row = sci.execute('SELECT payload FROM agn_db WHERE source_uuid=?', (source_uuid,)).fetchone()
+    if row is None:
+        raise HTTPException(404, f'no AGN-DB match for {source_uuid}')
+    blob = row['payload']
+    if 'gzip' in request.headers.get('accept-encoding', ''):
+        return Response(content=blob, media_type='application/json',
+                        headers={'Content-Encoding': 'gzip',
+                                 'Cache-Control': 'public, max-age=31536000, immutable'})
+    return Response(content=gzip.decompress(blob), media_type='application/json')
+
+
 @router.get('/sources/{source_uuid}/spectra')
 def get_spectra(source_uuid: str, request: Request,
                 sci: sqlite3.Connection = Depends(get_science)):

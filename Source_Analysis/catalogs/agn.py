@@ -12,9 +12,11 @@ into memory. Regenerate the Parquet file if the source CSV changes:
 """
 from __future__ import annotations
 
+import ast
+import json
 import math
 from pathlib import Path
-from typing import Optional, Sequence
+from typing import Any, Optional, Sequence
 
 import duckdb
 import pandas as pd
@@ -98,6 +100,48 @@ def cone_search(
     return box.sort_values('sep_arcsec').reset_index(drop=True)
 
 
+def decode(value: Any) -> Any:
+    """One stored AGN-DB value as a plain JSON-able value, or None if it is missing.
+
+    The parquet came from AGN-DB's CSV, so arrays and some numbers are text: JSON arrays
+    ('["type2"]', '[0.186, null]'), Python tuples ('(8, 17, 32)', the `origin` column) and
+    numeric strings ('20.66'). Text that is none of these (a tier, a flag value) is kept."""
+    if value is None or (isinstance(value, float) and math.isnan(value)):
+        return None
+    if hasattr(value, 'item'):                                                   # numpy scalar
+        value = value.item()
+    if not isinstance(value, str):
+        return value
+    text = value.strip()
+    for parse in (json.loads, ast.literal_eval):
+        try:
+            parsed = parse(text)
+        except (ValueError, SyntaxError, json.JSONDecodeError):
+            continue
+        if isinstance(parsed, tuple):
+            parsed = list(parsed)
+        if isinstance(parsed, (list, int, float)):
+            return parsed
+    return value
+
+
+def records(ids: Sequence[int]) -> dict[int, dict[str, Any]]:
+    """The full rows of the given AGN-DB IDs, each as {column: decoded value} with missing
+    values left out: everything AGN-DB says about the source, with the contributing catalogs
+    by ID (CATALOG_ID_TO_NAME). Columns keep AGN-DB's names, including the `_1` suffix the CSV
+    import gave the second of each case-colliding pair (`U_mag_merged_1` is Johnson U,
+    `u_mag_merged` SDSS u; `G_mag_*_1` Gaia G; `1450mag_*_1` the apparent 1450 A magnitude)."""
+    import pyarrow.dataset as ds
+    ids = sorted({int(i) for i in ids})
+    if not ids:
+        return {}
+    table = ds.dataset(str(CATALOG_PARQUET)).to_table(filter=ds.field('AGN-DB_ID').isin(ids))
+    out = {}
+    for row in table.to_pylist():
+        out[int(row['AGN-DB_ID'])] = {k: v for k, v in ((k, decode(v)) for k, v in row.items()) if v is not None}
+    return out
+
+
 # ---------------------------------------------------------------------------
 # Bulk path
 #
@@ -112,10 +156,12 @@ def cone_search(
 SLIM_PARQUET = CATALOG_PARQUET.parent / 'agn_db_slim.parquet'
 
 # (source column, output column). Covers what Sources.agn_match asks for, plus
-# the redshift provenance companions to best_Z_merged.
+# the redshift provenance companions to best_Z_merged, and the stable ID that
+# keys a match back to its full row (`records`).
 _SLIM_COLUMNS: list[tuple[str, str]] = [
     ('RA', 'ra'),
     ('DEC', 'dec'),
+    ('AGN-DB_ID', 'agn_db_id'),
     ('best_class_all', 'agn_db_best_class_all'),
     ('best_class_origin', 'agn_db_best_class_origin'),
     ('best_class_sub_all', 'agn_db_best_class_sub_all'),
@@ -132,7 +178,7 @@ _CATALOG = LocalCatalog(SLIM_PARQUET, prefix='agn_db')
 
 
 def build_parquet(out_path: Path = SLIM_PARQUET) -> Path:
-    """Project the nine crossmatching columns out of the 564-column catalog.
+    """Project the crossmatching columns out of the 564-column catalog.
 
     DuckDB streams this, so it never holds the 1.6 GB source file in memory.
     """

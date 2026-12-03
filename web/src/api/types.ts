@@ -165,6 +165,14 @@ export interface Spectra {
   spectra: Spectrum[]
 }
 
+/** A source's full AGN-DB row, as AGN-DB stores it: its column names, codes and catalogue IDs,
+ *  missing values left out (`lib/agnDb` says what they mean). */
+export interface AgnDbRecord {
+  source_uuid: string
+  agn_db_id: number
+  fields: Record<string, unknown>
+}
+
 export interface SourceQuery {
   offset?: number
   limit?: number

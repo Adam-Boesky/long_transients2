@@ -6,7 +6,7 @@
  * drives explicitly, not something a cache heuristic should be guessing at.
  */
 import type {
-  Annotation, CatalogSchema, ColumnStats, CoordListPreview, CoordListSummary, Cutouts, EpochImage, FilterNode, FilterPreview,
+  AgnDbRecord, Annotation, CatalogSchema, ColumnStats, CoordListPreview, CoordListSummary, Cutouts, EpochImage, FilterNode, FilterPreview,
   FilterSchema, Followup, FollowupStatus, GroupMember, Label, LightCurve, Progress, SourceDetail, SourcePage,
   SourceQuery, Spectra, TableAnnotations, TablePayload, TableQuery, ZtforceQueue,
   ZtforceResult,
@@ -181,6 +181,9 @@ export const getLightCurve = (uuid: string, signal?: AbortSignal) =>
 
 export const getSpectra = (uuid: string, signal?: AbortSignal) =>
   get<Spectra>(`/api/sources/${encodeURIComponent(uuid)}/spectra`, {}, signal)
+
+export const getAgnDb = (uuid: string, signal?: AbortSignal) =>
+  get<AgnDbRecord>(`/api/sources/${encodeURIComponent(uuid)}/agn_db`, {}, signal)
 
 /** Image *addresses*, not images: the browser fetches the PNGs itself.
  *

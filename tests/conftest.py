@@ -132,6 +132,11 @@ def _spectra_frames() -> dict[str, pd.DataFrame]:
     return {'sdss_spectra': sdss, 'desi_spectra': desi}
 
 
+# The one source matched in AGN-DB (UUIDS[0]) and its stored row.
+AGN_DB_ID = 2066724
+AGN_DB_FIELDS = {'AGN-DB_name': '1AGNDB J100022.943+021312.489', 'origin': [8, 17, 32], 'spec_Z_all': [0.186], 'spec_Z_origin': [17]}
+
+
 @pytest.fixture(scope='session', autouse=True)
 def built_db(monkeypatch_session) -> Iterator[Path]:
     """A real science.sqlite, built by the real build code from synthetic input.
@@ -153,7 +158,12 @@ def built_db(monkeypatch_session) -> Iterator[Path]:
         'sdss_specobjid': [SDSS_SPECOBJID, None, None, None, None],
         # UUIDS[0] and UUIDS[2] are the same object seen in two fields.
         'group_id': [7, -1, 7, -1, -1],
+        'agn_db_id': pd.array([AGN_DB_ID, None, None, None, None], dtype='Int64'),
     }).to_parquet(out / 'sources.parquet', index=False)
+    # The serving build reads the full AGN-DB rows from the 1.8 GB catalogue; stand in for it.
+    from Source_Analysis.catalogs import agn
+    monkeypatch_session.setattr(agn, 'CATALOG_PARQUET', out / 'sources.parquet')
+    monkeypatch_session.setattr(agn, 'records', lambda ids: {AGN_DB_ID: AGN_DB_FIELDS} if AGN_DB_ID in ids else {})
 
     with _base.BucketedWriter(out) as w:
         w.write(_lightcurve_frame())

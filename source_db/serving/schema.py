@@ -77,6 +77,15 @@ CREATE TABLE IF NOT EXISTS cutout_sources (
     PRIMARY KEY (source_uuid, survey, band)
 );
 
+-- One row per source matched in AGN-DB: its full AGN-DB row (`catalogs.agn.records`), gzipped
+-- JSON {"source_uuid", "agn_db_id", "fields": {column: value}} with AGN-DB's own column names and
+-- codes, missing values left out. The page translates them; storing them raw keeps every value
+-- traceable to the release.
+CREATE TABLE IF NOT EXISTS agn_db (
+    source_uuid  TEXT PRIMARY KEY,
+    payload      BLOB NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS meta (
     key    TEXT PRIMARY KEY,
     value  TEXT

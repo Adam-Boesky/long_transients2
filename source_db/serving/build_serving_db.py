@@ -24,6 +24,7 @@ Memory stays flat because buckets are processed one at a time; a bucket is
 from __future__ import annotations
 
 import argparse
+import gzip
 import sqlite3
 import sys
 import time
@@ -269,6 +270,33 @@ def _source_pointings(con: sqlite3.Connection) -> 'pd.DataFrame':
     return pd.DataFrame(out, columns=['source_uuid', 'fieldid', 'ccdid', 'qid'])
 
 
+def _write_agn_db(con: sqlite3.Connection, out_dir: Path, wanted: set[str] | None) -> int:
+    """The full AGN-DB row of every source the enrichment matched in AGN-DB (`agn_db_id`).
+
+    Read from the 1.8 GB catalogue on the building machine, so the serving host needs only
+    these rows. Sources enriched before `agn_db_id` existed are skipped, with a note."""
+    from Source_Analysis.catalogs import agn
+    import pyarrow.parquet as pq
+    path = Path(out_dir) / 'sources.parquet'
+    if 'agn_db_id' not in pq.read_schema(path).names:
+        print('  agn_db: no agn_db_id column (re-run the agn_db enrichment); skipped')
+        return 0
+    if not agn.CATALOG_PARQUET.exists():
+        print(f'  agn_db: {agn.CATALOG_PARQUET} missing; skipped')
+        return 0
+    src = pd.read_parquet(path, columns=['source_uuid', 'agn_db_id']).dropna(subset=['agn_db_id'])
+    if wanted is not None:
+        src = src[src.source_uuid.isin(wanted)]
+    rows = agn.records(src.agn_db_id.astype('int64').tolist())
+    batch = [(str(uuid), gzip.compress(orjson.dumps({'source_uuid': str(uuid), 'agn_db_id': int(i), 'fields': rows[int(i)]})))
+             for uuid, i in zip(src.source_uuid, src.agn_db_id) if int(i) in rows]
+    con.executemany('INSERT OR REPLACE INTO agn_db (source_uuid, payload) VALUES (?,?)', batch)
+    con.commit()
+    if len(batch) != len(src):
+        print(f'  agn_db: {len(src) - len(batch)} matched IDs not found in {agn.CATALOG_PARQUET.name}')
+    return len(batch)
+
+
 def build(out_dir: Path = DEFAULT_OUT_DIR, limit: int | None = None,
           db_path: Path | None = None) -> Path:
     path = Path(db_path) if db_path else Path(out_dir) / SCIENCE_DB
@@ -291,6 +319,9 @@ def build(out_dir: Path = DEFAULT_OUT_DIR, limit: int | None = None,
 
     n_cut = _write_cutouts(con, RAW_DIR, wanted)
     print(f'  cutouts: {n_cut:,} sources with image addresses')
+
+    n_agn = _write_agn_db(con, out_dir, wanted)
+    print(f'  agn_db: {n_agn:,} sources with their full AGN-DB row')
 
     # Denormalise the light-curve and spectrum summaries onto `sources` so the
     # candidate list can sort and filter on them without touching the blobs.
@@ -317,6 +348,7 @@ def build(out_dir: Path = DEFAULT_OUT_DIR, limit: int | None = None,
         ('n_sources_with_spectra', str(n_spec_src)),
         ('n_spectra', str(n_spec)),
         ('n_sources_with_cutouts', str(n_cut)),
+        ('n_sources_with_agn_db', str(n_agn)),
     ])
     con.commit()
     # No VACUUM: the file is unlinked and recreated every build, so there is
