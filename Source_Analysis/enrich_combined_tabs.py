@@ -38,7 +38,7 @@ from astropy.table import Table, hstack
 sys.path.append('/Users/adamboesky/Research/long_transients')
 
 from Extracting.utils import load_ecsv
-from Source_Analysis.catalogs import agn, desi, erosita, sdss, simbad, tns, wise
+from Source_Analysis.catalogs import agn, desi, erosita, gaia_vari_agn, sdss, simbad, tns, wise
 from Source_Analysis.catalogs._base import text_column_names, to_astropy_table
 
 # Matches Source.max_arcsec, the association radius every per-source lookup in
@@ -46,7 +46,7 @@ from Source_Analysis.catalogs._base import text_column_names, to_astropy_table
 MATCH_RADIUS_ARCSEC = 1.5
 
 CATALOGS = {'sdss': sdss, 'desi': desi, 'tns': tns, 'wise': wise, 'agn_db': agn,
-            'simbad': simbad, 'erosita': erosita}
+            'simbad': simbad, 'erosita': erosita, 'gaia_vari_agn': gaia_vari_agn}
 
 # Catalogs matched at their own fixed radius rather than the shared one: eROSITA's
 # positional errors are a few arcsec, far beyond 1.5".

@@ -36,3 +36,15 @@ def test_the_footprint_on_disk_has_g_and_r_for_every_field():
     quadrants = footprint.load()
     bands = quadrants.groupby('field').band.agg(set)
     assert all({'g', 'r'} <= b for b in bands) and len(quadrants) == len(quadrants.drop_duplicates(['field', 'ccdid', 'qid', 'band']))
+
+
+def test_vari_agn_build_takes_positions_and_g_from_the_mirror_and_prefixes_the_rest(tmp_path):
+    from Downloading import gaia_vari_agn
+    (tmp_path / 'vari' / 'region=1').mkdir(parents=True); (tmp_path / 'mirror' / 'dataset' / 'region=1').mkdir(parents=True)
+    pd.DataFrame({'source_id': [1, 2, 3], **{c: [0.1, 0.2, 0.3] for c in gaia_vari_agn.VARIABILITY}}).to_parquet(tmp_path / 'vari' / 'region=1' / 'a.parquet')
+    pd.DataFrame({'source_id': [2, 3, 4], 'ra': [10.0, 11.0, 12.0], 'dec': [5.0, 6.0, 7.0], 'phot_g_mean_mag': [19.0, 20.0, 21.0],
+                  'pm': 0.0}).to_parquet(tmp_path / 'mirror' / 'dataset' / 'region=1' / 'b.parquet')
+    slim = gaia_vari_agn.build(str(tmp_path / 'vari'), str(tmp_path / 'mirror'), str(tmp_path / 'slim.parquet'))
+    assert slim.gaia_vari_agn_source_id.tolist() == [2, 3]                    # 1 is outside the mirror, 4 is no variable AGN
+    assert slim.ra.tolist() == [10.0, 11.0] and slim.gaia_vari_agn_g.tolist() == [19.0, 20.0]
+    assert set(slim.columns) == {'ra', 'dec', 'gaia_vari_agn_source_id', 'gaia_vari_agn_g', *(f'gaia_vari_agn_{c}' for c in gaia_vari_agn.VARIABILITY)}

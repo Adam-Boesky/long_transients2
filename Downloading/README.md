@@ -6,6 +6,7 @@ Survey data the pipeline needs, fetched for one footprint.
 |---|---|---|
 | `python -m Downloading.footprint` | Rebuilds the footprint from IRSA's current listing | `Downloading/quadrants.csv` |
 | `python -m Downloading.gaia` | Mirrors Gaia DR4 `gaia_source` (25 columns) | `<data>/gaia_dr4/` |
+| `python -m Downloading.gaia_vari_agn` | Builds the Gaia DR4 variable-AGN crossmatch table, positions from the Gaia mirror | `<data>/catalogs/gaia_vari_agn_slim.parquet` |
 | `python tools/fetch_ztf_products.py --products refimg refpsfcat` | Downloads the ZTF deep reference image and PSF catalogue of every footprint image | `<data>/ztf_data/field<6>/` |
 
 Every download is resumable; add `--status` to see what is left and `--fields 860` to restrict it. On Cannon, submit
