@@ -17,9 +17,10 @@ import argparse
 import csv
 import io
 import os
+import sys
 import time
 import urllib.request
-from typing import List
+from typing import List, Optional
 
 import numpy as np
 import pandas as pd
@@ -36,7 +37,7 @@ COLUMNS = ['source_id', 'ra', 'dec', 'ref_epoch', 'parallax', 'parallax_error', 
            'classprob_dsc_combmod_quasar', 'classprob_dsc_combmod_galaxy', 'classprob_dsc_combmod_star']
 REACH_DEG = 0.85                # from an image centre: half a quadrant's diagonal (~0.45) plus the bright-star pad (0.4)
 SAMPLE_DEG = 0.1                # sampling step within that reach; the smallest region cell is ~0.9 deg across
-RETRIES = 4
+RETRY_WAITS_S = (30, 120, 600, 1800)    # a failed file is tried again after each of these; ESA's server answers 503 in bursts
 BLOCK_BYTES = 8 * 2 ** 20       # a remote file is read in ranges of this size
 
 
@@ -105,7 +106,8 @@ class RemoteFile(io.RawIOBase):
 
     def __init__(self, session: requests.Session, url: str):
         self.session, self.url, self.position, self.blocks = session, url, 0, {}
-        self.size = int(session.head(url, timeout=60).headers['Content-Length'])
+        head = session.head(url, timeout=60); head.raise_for_status()
+        self.size = int(head.headers['Content-Length'])
 
     def readable(self): return True
     def seekable(self): return True
@@ -151,26 +153,37 @@ def mirrored(out: str) -> pd.DataFrame:
     return pd.read_csv(path) if os.path.exists(path) else pd.DataFrame(columns=['path', 'region', 'rows', 'source_bytes', 'bytes'])
 
 
-def mirror(files: pd.DataFrame, out: str) -> None:
+def mirror_patiently(session: requests.Session, path: str, out: str) -> Optional[tuple]:
+    """`mirror_file`, tried again after each of RETRY_WAITS_S; None if it still fails."""
+    for wait in (*RETRY_WAITS_S, None):
+        try:
+            return mirror_file(session, path, out)
+        except Exception as error:
+            print(f'failed {path}: {error}' + (f'; again in {wait} s' if wait else '; giving up on it for this run'), flush=True)
+            if wait is None:
+                return None
+            time.sleep(wait)
+
+
+def mirror(files: pd.DataFrame, out: str) -> int:
+    """Mirror the files not yet in the manifest; returns how many could not be fetched (a rerun takes those up)."""
     os.makedirs(out, exist_ok=True)
     done = mirrored(out)
     todo = files[~files.path.isin(done.path)]
-    session = requests.Session(); start = time.time()
+    session = requests.Session(); start = time.time(); failed = 0
     with open(os.path.join(out, 'manifest.csv'), 'a', newline='') as handle:
         writer = csv.writer(handle)
         if done.empty:
             writer.writerow(done.columns)
         for count, row in enumerate(todo.itertuples(), 1):
-            for attempt in range(RETRIES):
-                try:
-                    rows, size = mirror_file(session, row.path, out); break
-                except Exception as error:
-                    if attempt == RETRIES - 1:
-                        raise
-                    print(f'retry {row.path}: {error}', flush=True); time.sleep(20 * (attempt + 1))
-            writer.writerow([row.path, row.region, rows, row.source_bytes, size]); handle.flush()
+            result = mirror_patiently(session, row.path, out)
+            if result is None:
+                failed += 1
+            else:
+                writer.writerow([row.path, row.region, *result[:1], row.source_bytes, result[1]]); handle.flush()
             if count % 20 == 0 or count == len(todo):
-                print(f'{count}/{len(todo)} files, {(time.time() - start) / 60:.1f} min', flush=True)
+                print(f'{count}/{len(todo)} files, {failed} failed, {(time.time() - start) / 60:.1f} min', flush=True)
+    return failed
 
 
 def main():
@@ -182,8 +195,8 @@ def main():
     done = mirrored(out_dir()); have = files.path.isin(done.path)
     print(f'{len(files)} files needed ({files.source_bytes.sum() / 1e9:.0f} GB at the source, all columns); '
           f'{have.sum()} mirrored ({done[done.path.isin(files.path)].bytes.sum() / 1e9:.1f} GB on disk) in {out_dir()}', flush=True)
-    if not args.status:
-        mirror(files, out_dir())
+    if not args.status and mirror(files, out_dir()):
+        sys.exit(1)                                                               # some files are still missing: run again
 
 
 if __name__ == '__main__':
