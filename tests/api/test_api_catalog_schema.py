@@ -21,6 +21,8 @@ def test_known_prefixes_map_to_their_group():
         'tns_name': 'tns',
         'desi_targetid': 'desi',
         'agn_db_type': 'agn',
+        'gaia_pm_sig': 'gaia',
+        'gaia_vari_agn_matched': 'gaia_vari_agn',
     }
     for col, group in cases.items():
         assert CS.group_of(col) == group, col

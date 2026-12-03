@@ -22,6 +22,7 @@ GROUP_RULES: list[tuple[str, str, re.Pattern]] = [
     ('panstarrs', 'Pan-STARRS',     re.compile(r'^((PSTARR|PanSTARR)[_.]|([gri]_)?ps1_)')),
     ('wise',      'WISE',           re.compile(r'^wise[_.]')),
     ('simbad',    'SIMBAD',         re.compile(r'^simbad[_.]')),
+    ('gaia_vari_agn', 'Gaia variable AGN', re.compile(r'^gaia_vari_agn[_.]')),       # its own catalogue, before the pipeline's gaia_ match
     ('gaia',      'Gaia',           re.compile(r'^gaia[_.]')),
     ('erosita',   'eROSITA (X-ray)', re.compile(r'^erosita[_.]')),
     ('sdss',      'SDSS',           re.compile(r'^sdss[_.]')),
