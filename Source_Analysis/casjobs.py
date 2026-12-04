@@ -7,6 +7,7 @@ import numpy as np
 from astropy.table import Table
 from mastcasjobs import MastCasJobs
 
+from Extracting.ps1_stack import flag_set
 from Extracting.utils import get_credentials, img_flux_to_ab_mag
 
 MAST_CREDENTIAL_FNAME = 'mast_dino_login.txt'
@@ -24,8 +25,8 @@ def _add_pstarr_mag_cols(tab: Table) -> Table:
 
 def _drop_bad_pstarr_flags(tab: Table) -> Table:
     """Drop bad flags. For flag references see https://outerspace.stsci.edu/display/PANSTARRS/PS1+Detection+Flags."""
-    tab = tab[tab['infoFlag'] & 2048 == 0]  # source is thought to be a defect
-    tab = tab[tab['infoFlag2'] & 4 == 0]    # weird forced photometry thing
+    tab = tab[~flag_set(np.asarray(tab['infoFlag']), 2048)]   # source is thought to be a defect
+    tab = tab[~flag_set(np.asarray(tab['infoFlag2']), 4)]     # weird forced photometry thing
 
     return tab
 

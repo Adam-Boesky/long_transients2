@@ -227,7 +227,7 @@ def normalise(raw: pd.DataFrame) -> pd.DataFrame:
         return _base.empty_lightcurves()
     flux = raw['psfFlux'].to_numpy(float)
     ferr = raw['psfFluxErr'].to_numpy(float)
-    ok = np.isfinite(flux) & (flux > 0)
+    ok = np.isfinite(flux) & (flux > 0) & (ferr > 0)        # PS1 writes -999 for no value: no flux, or no error to weight it by
     sub = raw[ok]
     flux, ferr = flux[ok], ferr[ok]
     mag = AB_ZERO_POINT - 2.5 * np.log10(flux)
