@@ -157,7 +157,7 @@ values. An object matched in no band falls back to the PS1 rows with no g, r, i 
 | `{b}_ps1_psfQfPerfect` | N |
 | `{b}_ps1_psfChiSq` | N (`{b}psfChiSq`: reduced χ² of the PSF fit) |
 | `{b}_ps1_sky` | N |
-| `{b}_ps1_infoFlag`, `{b}_ps1_infoFlag2` | N |
+| `{b}_ps1_infoFlag`, `{b}_ps1_infoFlag2`, `{b}_ps1_infoFlag3` | N (the band's row; infoFlag3 holds STACK_PRIMARY and STACK_PHOT_SRC) |
 | `{b}_ps1_projcell`, `{b}_ps1_skycell` | N (the band row's skycell) |
 | `{b}_ps1_nFrames` | N (the object's own stack frames; NaN without a PS1 row, −999 where its row has no band b) |
 | `{b}_ps1_nframes_local` | median nFrames of the 5 nearest PS1 objects; used where the object has no frames of its own |
