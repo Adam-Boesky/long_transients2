@@ -25,7 +25,8 @@ def object_row(ztf: str, ps1: str, n_stack_detections: int = 3) -> dict:
          'ps1_nStackDetections': n_stack_detections, 'ps1_n_primary_rows': 1,
          'ztf_idx': -1 if set(ztf) <= {'-', 'N'} else 0, 'ps1_idx': -1 if set(ps1) == {'-'} else 0,
          **{f'{b}_ps1_{c}': v for b in BANDS for c, v in (('idx', -1 if set(ps1) == {'-'} else 0), ('objid', -1 if set(ps1) == {'-'} else 1),   # every band from the one PS1 entry
-                                                          ('nStackDetections', n_stack_detections), ('n_primary_rows', 1))},
+                                                          ('nStackDetections', n_stack_detections), ('n_primary_rows', 1), ('qualityFlag', 0),
+                                                          ('infoFlag3', ff.ps1_stack.STACK_PRIMARY | ff.ps1_stack.STACK_PHOT_SRC))},
          **{c: np.nan for c in ('gaia_pm', 'gaia_pmra', 'gaia_pmdec', 'gaia_pmra_err', 'gaia_pmdec_err')}, 'gaia_parallax_over_error': np.nan, 'bright_star_d_over_R': np.inf, 'in_star_spike': False,
          'nearest_other_arcsec': np.nan}
     for b, zc, pc in zip(BANDS, ztf, ps1):
@@ -201,16 +202,16 @@ def test_in_ztf_point_sources_need_a_good_psf_fit_in_each_band_and_the_other_cat
     assert list(ff.cut_bands(extended, 1, cuts)[1]['g'])[:3] == [True, True, True]                  # point sources only
 
 
-def test_the_stack_flags_are_confident_checks_of_in_both_and_in_pstarr_and_do_not_touch_in_ztf():
-    rows = {'suspect': {**object_row('DDD', 'DDD'), 'ps1_qualityFlag': ff.SUSPECT_STACK}, 'bad': {**object_row('DDD', 'DDD'), 'ps1_qualityFlag': ff.BAD_STACK},
-            'clean': object_row('DDD', 'DDD'), 'ztf only, bad': {**object_row('DDD', 'LLL'), 'ps1_qualityFlag': ff.BAD_STACK}}
+def test_the_stack_flags_make_a_detected_band_from_a_flagged_entry_unusable_and_leave_limits_alone():
+    flagged = lambda row, bit, bands=BANDS: {**row, **{f'{b}_ps1_qualityFlag': bit for b in bands}}
+    rows = {'suspect': flagged(object_row('DDD', 'DDD'), ff.SUSPECT_STACK), 'bad': flagged(object_row('DDD', 'DDD'), ff.BAD_STACK),
+            'clean': object_row('DDD', 'DDD'), 'ztf only, bad': flagged(object_row('DDD', 'LLL'), ff.BAD_STACK),
+            'g from a bad entry': {**flagged(object_row('DDD', 'DDD'), ff.BAD_STACK, 'g'), 'g_ps1_objid': 2}}
     s = ff.assign_catalogs(pd.DataFrame(list(rows.values()), index=list(rows)), OFF)
-    assert list(s.catalog) == [0, 0, 0, 1]                                                       # the flag no longer sets the status
-    wf = ff.run_branch(s, 0, OFF)[1]
-    after = lambda step: list(sum(wf.mask(wf.steps.index(step))[b] for b in BANDS) > 0)[:3]
-    assert after('PS1: not BAD_STACK') == [True, False, True] and after('PS1: not SUSPECT_STACK') == [False, False, True]
-    assert all(step not in ff.run_branch(s, 1, OFF)[1].steps for step in ('PS1: not BAD_STACK', 'PS1: not SUSPECT_STACK'))
-    assert list(sum(ff.run_branch(s, 1, OFF)[1].mask(2)[b] for b in BANDS) > 0)[3:] == [True]    # in_ztf keeps it
+    assert list(s.catalog) == [-1, -1, 0, 1, 0]                       # nothing left to compare; a PS1 limit is not judged by the flag
+    assert list(s.g_ps1_status) == ['X', 'X', 'D', 'L', 'X'] and list(s.r_ps1_status) == ['X', 'X', 'D', 'L', 'D']
+    assert list(s.g_cat) == [-1, -1, 0, 1, -1] and list(s.r_cat) == [-1, -1, 0, 1, 0]
+    assert all(step not in ff.run_branch(s, c, OFF)[1].steps for c in (0, 1, 2) for step in ('PS1: not BAD_STACK', 'PS1: not SUSPECT_STACK'))
 
 
 def test_the_error_floor_adds_in_quadrature_and_caps_snr_consistently():
@@ -610,17 +611,35 @@ def test_a_ps1_band_with_a_failed_psf_fit_is_unusable():
     assert not any('psfChiSq' in label for label, _ in ff.ps1_checks(src, 'r', ff.point_source(src), OFF))
 
 
-def test_an_object_split_over_two_ps1_entries_is_judged_by_their_combined_stack_detections():
-    # PS1 lists the source twice: g in a one-detection entry flagged SUSPECT_STACK, r and i in the object's own entry
-    one = {**object_row('DDD', 'DDD', n_stack_detections=1), 'ps1_qualityFlag': ff.SUSPECT_STACK}
-    rows = {'one entry': one, 'split': {**one, 'g_ps1_objid': 2}, 'clean': object_row('DDD', 'DDD')}
+def test_stack_detections_count_only_the_ps1_entries_that_lend_a_detected_band():
+    pstarr = lambda n=3, **band: {**object_row('LLL', 'DDD', n_stack_detections=n), **band}
+    rows = {'one entry': pstarr(),
+            'g from a second detected entry': pstarr(g_ps1_objid=2, g_ps1_nStackDetections=2),
+            'i forced from a second entry': {**object_row('LLL', 'DDL'), 'i_ps1_objid': 2, 'i_ps1_nStackDetections': 5},
+            'g from a bad one-detection entry': pstarr(g_ps1_objid=2, g_ps1_nStackDetections=1, g_ps1_qualityFlag=ff.BAD_STACK),
+            'two one-detection entries': pstarr(1, g_ps1_objid=2)}           # unflagged, both detected: they add up
+    s = ff.assign_catalogs(pd.DataFrame(list(rows.values()), index=list(rows)), OFF)
+    assert list(s.catalog) == [2, 2, 2, 2, 2] and s.loc['g from a bad one-detection entry', 'g_ps1_status'] == 'X'
+    assert list(ff.ps1_stack_detections(s)) == [3, 5, 3, 3, 2]
+    two = {f'{b}_ps1_qualityFlag': ff.BAD_STACK for b in BANDS}                # in PS1 a one-detection entry is BAD_STACK
+    s = ff.assign_catalogs(pd.DataFrame([pstarr(1, g_ps1_objid=2, **two)]), OFF)
+    assert list(s.catalog) == [-1]
+
+
+def test_ps1s_missing_value_in_a_flag_or_count_is_no_flag_and_no_count():
+    # -999 read as bits would be BAD_STACK, SUSPECT_STACK, DEFECT, ON_SPIKE, ... all at once
+    missing = {f'{b}_ps1_{c}': -999 for b in BANDS for c in ('infoFlag', 'infoFlag2', 'qualityFlag', 'nStackDetections')}
+    rows = {'clean': object_row('LLL', 'DDD'), 'missing flags': {**object_row('LLL', 'DDD'), **missing}}
     src = pd.DataFrame(list(rows.values()), index=list(rows))
-    split, n_stack = ff.ps1_entries(src)
-    assert list(split) == [False, True, False] and list(n_stack) == [1, 2, 3]
-    for catalog in (0, 2):
-        checks = dict(ff.real_checks(src, catalog, OFF))
-        assert list(checks['PS1: not SUSPECT_STACK']) == [False, True, True]    # the flag describes the split-off entry, not the object
-    assert list(dict(ff.real_checks(src, 2, OFF))['PS1: nStackDetections >= 2']) == [False, True, True]
+    point = ff.point_source(src)
+    for b in BANDS:
+        checks = dict(ff.ps1_checks(src, b, point, ff.Cuts()))
+        for label in [l for l, _, _ in ff.PS1_BAND_FLAGS] + [l for l, _ in ff.PS1_ENTRY_FLAGS]:
+            assert list(checks[label]) == [True, True], label
+    s = ff.assign_catalogs(src, OFF)
+    assert list(ff.ps1_stack_detections(s)) == [3, 0]                    # a missing count adds nothing (not -999 detections) ...
+    frames = src.assign(r_ps1_nFrames=[10.0, -999.0])                   # ... and a missing frame count is not "enough frames"
+    assert list(dict(ff.ps1_checks(frames, 'r', point, ff.Cuts(ps1_min_nframes=4)))['PS1: stack nFrames >= 4']) == [True, False]
 
 
 def test_a_ps1_object_seen_only_in_a_neighbouring_skycell_is_unusable_in_every_band():
@@ -632,6 +651,17 @@ def test_a_ps1_object_seen_only_in_a_neighbouring_skycell_is_unusable_in_every_b
         ok = dict(ff.ps1_checks(src, b, ff.point_source(src), ff.Cuts()))['PS1: a row from the primary skycell']
         assert list(ok) == [True, False, True, b != 'g']
     assert not any('primary skycell' in label for label, _ in ff.ps1_checks(src, 'r', ff.point_source(src), OFF))
+
+
+def test_a_ps1_detection_measured_off_the_primary_stack_is_unusable_and_a_limit_is_not_judged_by_it():
+    off = lambda bands, flag=ff.ps1_stack.STACK_PHOT_SRC: {f'{b}_ps1_infoFlag3': flag for b in bands}      # PS1 used it, but not from the primary stack
+    rows = {'primary': object_row('LLL', 'DDD'), 'g off primary': {**object_row('LLL', 'DDD'), **off('g')},
+            'all off primary': {**object_row('LLL', 'DDD'), **off(BANDS)}, 'missing flag': {**object_row('LLL', 'DDD'), **off('g', -999)},
+            'off primary, only a limit': {**object_row('DDD', 'LLL'), **off(BANDS)}}
+    s = ff.assign_catalogs(pd.DataFrame(list(rows.values()), index=list(rows)), ff.Cuts())
+    assert list(s.g_ps1_status) == ['D', 'X', 'X', 'X', 'L'] and list(s.r_ps1_status) == ['D', 'D', 'X', 'D', 'L']
+    assert list(s.catalog) == [2, 2, -1, 2, 1]                          # in_ztf keeps its PS1 limits; a missing flag is not primary
+    assert not any('primary stack' in label for label, _ in ff.ps1_checks(s, 'r', s.point_source.values, OFF))
 
 
 

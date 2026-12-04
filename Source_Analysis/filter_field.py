@@ -22,8 +22,10 @@ unmatched PS1 object), and every band of it is judged in the same order, each st
      SATSTAR_PROFILE flags (PS1_BAND_FLAGS), a measurement in the band (forced photometry counts), for an extended
      object detected at PSF S/N >= SNR_MIN a Kron magnitude (`band_photometry`, the photometry it is judged by; a
      fainter one without a Kron is sub-threshold and its limit stands in), psfQfPerfect >
-     PSF_QF_MIN, for point sources PSF-fit reduced chi^2 (psfChiSq) <= `ps1_chisq_max` and, with `ps1_require_primary`, a stack row
-     from the primary skycell of the band's PS1 entry;
+     PSF_QF_MIN, for point sources PSF-fit reduced chi^2 (psfChiSq) <= `ps1_chisq_max`, where PS1 detected the object
+     in the band its entry neither BAD_STACK nor SUSPECT_STACK (PS1_ENTRY_FLAGS) and, with `ps1_require_primary`, a stack row
+     from the primary skycell of the band's PS1 entry and, for a detection, the band measured on the primary stack
+     (infoFlag3 STACK_PRIMARY);
   2. detection (`detection_status`): on a usable side, D a measurement at S/N >= SNR_MIN, L one below it (a ZTF
      detection under SNR_MIN, a PS1 measurement, forced fluxes <= 0 included), U nothing measured (no ZTF detection, no
      PS1 object): the survey's limit stands in. The measurement, its S/N and everything after it are the photometry
@@ -45,9 +47,8 @@ unmatched PS1 object), and every band of it is judged in the same order, each st
      where no stack exists in the band or its recovery never reaches LIMIT_COMPLETENESS (survey edge, crowding), and
      such a band is uncovered by PS1 (`ps1_checks`): without a PS1 detection in it nothing is compared;
   4. confident (`real_checks`, object-wide): for in_pstarr, PS1's own detection
-     pass found the object in >= PS1_MIN_STACK_DETECTIONS stacks (nothing else vouches for it); for in_both and in_pstarr,
-     neither BAD_STACK nor SUSPECT_STACK (for in_ztf the PS1 side is a limit and these only say the object is faint
-     there); for an extended in_ztf object, optionally a ZTF segmentation basin of at most `in_ztf_basin_px_max` pixels
+     pass found the object in >= PS1_MIN_STACK_DETECTIONS stacks, counted over the PS1 entries its detected bands come
+     from (`ps1_stack_detections`; nothing else vouches for it); for an extended in_ztf object, optionally a ZTF segmentation basin of at most `in_ztf_basin_px_max` pixels
      in every band (`ztf_basin_px`: a faint detection owning more is on light that is not its own, a streak, a trail
      or scattered light); last, for in_pstarr, optionally no other object of either survey within `isolation_arcsec`
      (`nearest_other_arcsec`, from the builder): a PS1-only object that close to another is most often a piece of
@@ -157,7 +158,7 @@ class Cuts:
     ps1_chisq_max: Optional[float] = 36.0     # a PS1 band whose PSF-fit reduced chi^2 exceeds this is X (ztf_chi_max squared: DAOPhot chi ~ sqrt(chi^2_nu))
     chi_point_only: bool = True               # ... both for point sources only: a PSF fit to an extended object fails by nature
     kron_masked_max: Optional[float] = 0.10   # an extended object's ZTF band whose Kron aperture is more than this masked is X (SExtractor FLAGS bit 1 uses 10%)
-    ps1_require_primary: bool = True          # a PS1 object with no stack row in its primary skycell (seen only in a neighbour's overlap) is X
+    ps1_require_primary: bool = True          # a PS1 object with no stack row in its primary skycell is X, and so is a PS1 detection whose band was not measured on the primary stack
     sharp_max: Optional[float] = 0.5          # a ZTF detection at S/N >= SNR_MIN whose DAOPhot |sharp| exceeds this is X (ZSDS: -0.5 <~ sharp <~ 0.5 for a point source)
     sharp_point_only: bool = True             # ... point sources only: extended objects are broad by nature
     in_ztf_chi_max: Optional[float] = 2.5     # an in_ztf point source's ZTF band whose DAOPhot chi exceeds this is dropped: ZTF alone vouches for it, so its fit must be a point source's (ZSDS: chi <~ 1.5)
@@ -199,10 +200,6 @@ def load_merged(field_id: int, data_dir: Optional[str] = None) -> pd.DataFrame:
     return _attach(src, cols)
 
 
-def _bits(values: np.ndarray, bit: int) -> np.ndarray:
-    return (values & bit) != 0
-
-
 # PS1 per-band flags that make a band's PS1 measurement untrustworthy, in flowchart order: (label, column, bit)
 PS1_BAND_FLAGS = [
     ('PS1: not DEFECT', 'infoFlag', DEFECT),
@@ -213,6 +210,9 @@ PS1_BAND_FLAGS = [
     ('PS1: not SATSTAR', 'infoFlag', SATSTAR),
     ('PS1: not SATSTAR_PROFILE', 'infoFlag2', SATSTAR_PROFILE),
 ]
+# qualityFlag bits of the PS1 entry a band comes from that make the band's PS1 detection unusable: (label, bit)
+PS1_ENTRY_FLAGS = [('PS1: not BAD_STACK', BAD_STACK),           # <= 1 good or suspect stack measurement
+                   ('PS1: not SUSPECT_STACK', SUSPECT_STACK)]   # <= 1 good one
 # ----------------------------------------------------------------------------------------------- object table
 
 def _attach(src: pd.DataFrame, cols: Dict[str, np.ndarray]) -> pd.DataFrame:
@@ -387,33 +387,47 @@ def ps1_checks(src: pd.DataFrame, b: str, point: np.ndarray, cuts: Cuts = Cuts()
     (`ps1_limit` finite: no stack in the band, or one that never reaches it, a partly exposed cell on the survey edge
     or a crowded one in the Galactic plane, gives nothing a limit could stand in for). With `cuts.ps1_sky_max`, then a
     residual sky at most that (a band without a sky value passes); with
-    `cuts.ps1_min_nframes`, then a stack of at least that many input frames (nFrames 0, i.e. no stack input, fails);
+    `cuts.ps1_min_nframes`, then a stack of at least that many input frames (nFrames 0, no stack input, and PS1's MISSING, no measurement, fail);
+    PS1's integer flags and counts are read through `ps1_stack.flag_set` / `ps1_stack.count`, so a MISSING value sets no flag;
     then, with `cuts.ps1_chisq_max`, a PSF-fit reduced
-    chi^2 at most that (a band without one passes; point sources only with `cuts.chi_point_only`); last, with
+    chi^2 at most that (a band without one passes; point sources only with `cuts.chi_point_only`); where PS1
+    detected the object in the band (S/N >= SNR_MIN), the PS1 entry the band comes from (`{b}_ps1_qualityFlag`)
+    neither BAD_STACK nor SUSPECT_STACK (PS1_ENTRY_FLAGS: at most one good stack measurement), so a band taken from an
+    entry PS1 barely measured is not a detection; a sub-threshold or missing PS1 side is not judged by it, as there the
+    flag only says the object is faint in PS1 (judging every band, on field 860 it made PS1 unusable for ~230k
+    ZTF-detected objects, the faint-in-PS1 brightenings among them); last, with
     `cuts.ps1_require_primary`, the band's PS1 entry having a stack row in its primary skycell (`{b}_ps1_n_primary_rows`, rows with
     infoFlag3 STACK_PRIMARY): PS1 notes an object can be missed in its primary skycell and appear only in a
     neighbour's overlap; standard primary-only selections drop these, and at 18-21 mag in field 860 they are mostly
-    stack artifacts (no single-epoch detections, implausible colours, nothing in ZTF)."""
+    stack artifacts (no single-epoch detections, implausible colours, nothing in ZTF). With it too, where PS1 detected
+    the object in the band, that band's own measurement carries STACK_PRIMARY (`{b}_ps1_infoFlag3`): an entry can have
+    a primary row while the band's detection comes from another stack image of the same sky (in the 24 follow-up
+    fields always the same skycell, PS1's primary image recording nothing there), and at PSF 18-21 85-91% of such
+    detections are never seen in a single exposure (0.2-0.6% of PS1's bands field-wide, 14% of the in_pstarr
+    candidates' before this check). PS1 calls the flag geometric and states nothing about reliability, so this is an
+    empirical check."""
     none = src.ps1_idx.values < 0
     _, _, snr, measured = band_photometry(src, b, 'ps1', point)
     detected = ~none & (snr >= SNR_MIN)
     sky_max, min_nframes = cuts.ps1_sky_max, cuts.ps1_min_nframes
     sky = ([(f'PS1: residual sky <= {sky_max:g}', none | ~(src[f'{b}_ps1_sky'].values > sky_max))]
            if sky_max is not None else [])
-    frames = ([(f'PS1: stack nFrames >= {min_nframes}', none | (src[f'{b}_ps1_nFrames'].values >= min_nframes))]
+    frames = ([(f'PS1: stack nFrames >= {min_nframes}', none | (ps1_stack.count(src[f'{b}_ps1_nFrames'].values) >= min_nframes))]
               if min_nframes is not None else [])
     stack = [('PS1: not in a flagged polar skycell', ~ps1_skycell_bad(src, b)),
              ('PS1: catalog covers the position', ~src.ps1_catalog_missing.values),
              ("PS1: objects within 1' in the band", (~none) | src[f'{b}_ps1_covered'].values),
              (f'PS1: stack reaches {100 * LIMIT_COMPLETENESS:g}% at the position', detected | np.isfinite(ps1_limit(src, b)))]
-    return (stack + sky + frames + [(label, none | ~_bits(src[f'{b}_ps1_{col}'].values, bit)) for label, col, bit in PS1_BAND_FLAGS]
+    return (stack + sky + frames + [(label, none | ~ps1_stack.flag_set(src[f'{b}_ps1_{col}'].values, bit)) for label, col, bit in PS1_BAND_FLAGS]
+            + [(label, ~detected | ~ps1_stack.flag_set(src[f'{b}_ps1_qualityFlag'].values, bit)) for label, bit in PS1_ENTRY_FLAGS]
             + [('PS1: measured in the band', none | src[f'{b}_ps1_meas'].values),
                (f'extended: PS1 Kron measured for a detection at S/N >= {SNR_MIN:g}', none | measured | ~(src[f'{b}_ps1_snr'].values >= SNR_MIN)),
                (f'PS1: psfQfPerfect > {PSF_QF_MIN}', none | (src[f'{b}_ps1_psfQfPerfect'].values > PSF_QF_MIN))]
             + ([(f'PS1: psfChiSq <= {cuts.ps1_chisq_max:g}' + (' (point sources)' if cuts.chi_point_only else ''),
                  none | (~point if cuts.chi_point_only else False) | ~(src[f'{b}_ps1_psfChiSq'].values > cuts.ps1_chisq_max))]
                if cuts.ps1_chisq_max is not None else [])
-            + ([('PS1: a row from the primary skycell', none | (src[f'{b}_ps1_idx'].values < 0) | (src[f'{b}_ps1_n_primary_rows'].values > 0))]
+            + ([('PS1: a row from the primary skycell', none | (src[f'{b}_ps1_idx'].values < 0) | (src[f'{b}_ps1_n_primary_rows'].values > 0)),
+                ('PS1: the detection from the primary stack', ~detected | ps1_stack.flag_set(src[f'{b}_ps1_infoFlag3'].values, ps1_stack.STACK_PRIMARY))]
                if cuts.ps1_require_primary else []))
 
 
@@ -1192,37 +1206,30 @@ def real_checks(src: pd.DataFrame, catalog: int, cuts: Cuts = Cuts()) -> List[Tu
     PS1 vouches for the object, PS1's own detection pass must have found it in at least PS1_MIN_STACK_DETECTIONS stacks
     (our S/N can call a forced measurement D where that pass found nothing: a blend or an underestimated error); an
     in_both object has a ZTF detection vouching for it, and on field 860 the check removed only real faint objects
-    there. Where the PS1 side is a measurement (in_both, in_pstarr), neither BAD_STACK nor SUSPECT_STACK (qualityFlag:
-    at most one good measurement). For in_ztf the PS1 side is a limit and these only say the object is faint there.
-    An object whose bands come from more than one PS1 entry (`ps1_entries`) is judged as a whole: its stack detections
-    are summed over its entries, and that sum stands in for the two flags."""
+    there. The count is over the PS1 entries the object's detected bands come from (`ps1_stack_detections`). PS1's
+    BAD_STACK / SUSPECT_STACK flags are judged per band, on the entry each detected band comes from (`ps1_checks`)."""
     checks = []
     isolation_arcsec = cuts.isolation_arcsec
     if catalog == 1 and cuts.in_ztf_basin_px_max is not None:              # a faint detection that owns a huge basin sits on light that is not its own
         checks.append((f'ZTF: segmentation basin <= {cuts.in_ztf_basin_px_max:g} px (extended)',
                        src.point_source.values | ~(ztf_basin_px(src) > cuts.in_ztf_basin_px_max)))
-    split, n_stack = ps1_entries(src)
-    enough = n_stack >= PS1_MIN_STACK_DETECTIONS
     if catalog == 2:                                                       # PS1's own detection pass, where nothing else vouches for the object
-        checks.append((f'PS1: nStackDetections >= {PS1_MIN_STACK_DETECTIONS}', enough))
-    if catalog in (0, 2):                                                  # PS1's own verdict on its stack, wherever its side is a measurement
-        for label, bit in (('BAD_STACK', BAD_STACK), ('SUSPECT_STACK', SUSPECT_STACK)):   # <= 1 good or suspect measurement; <= 1 good one
-            checks.append((f'PS1: not {label}', np.where(split, enough, ~_bits(src.ps1_qualityFlag.values, bit))))
+        checks.append((f'PS1: nStackDetections >= {PS1_MIN_STACK_DETECTIONS}', ps1_stack_detections(src) >= PS1_MIN_STACK_DETECTIONS))
     if isolation_arcsec is not None and catalog == 2:                      # last: the waterfall credits it only with what
         checks.append((f'no other object within {isolation_arcsec:g}"',    # the checks above let through
                        ~(src.nearest_other_arcsec.values <= isolation_arcsec)))
     return checks
 
 
-def ps1_entries(src: pd.DataFrame) -> Tuple[np.ndarray, np.ndarray]:
-    """(split, stack detections) per object. `split`: its bands come from more than one PS1 entry (`{b}_ps1_objid`
-    differ), as when PS1 lists one source as several entries with different bands in each. Stack detections: PS1's
-    nStackDetections summed over the object's distinct entries. A split-off entry has few detections by construction, so
-    its own count and its BAD/SUSPECT_STACK flags (<= 1 good measurement) describe the split, not the object."""
-    ids = np.stack([src[f'{b}_ps1_objid'].values for b in BANDS])
-    first = np.stack([(ids[k] >= 0) & ~np.any(ids[:k] == ids[k], axis=0) for k in range(len(BANDS))])   # the first band of each distinct entry
-    n = np.stack([src[f'{b}_ps1_nStackDetections'].values for b in BANDS]).astype(int)
-    return first.sum(axis=0) > 1, (n * first).sum(axis=0)
+def ps1_stack_detections(src: pd.DataFrame) -> np.ndarray:
+    """PS1's nStackDetections per object, summed over the distinct PS1 entries (`{b}_ps1_objid`) that a band with a
+    usable PS1 detection (`{b}_ps1_status` 'D') comes from. Where the bands come from one entry this is that entry's
+    count; entries that only lend forced or unusable bands add nothing, so two one-detection entries 1-2" apart, each
+    detected in a different band, do not add up to an object PS1 detected twice."""
+    ids = np.stack([np.where(src[f'{b}_ps1_status'].values == 'D', src[f'{b}_ps1_objid'].values, -1) for b in BANDS])
+    first = np.stack([(ids[k] >= 0) & ~np.any(ids[:k] == ids[k], axis=0) for k in range(len(BANDS))])   # the first detected band of each distinct entry
+    n = np.stack([ps1_stack.count(src[f'{b}_ps1_nStackDetections'].values, fill=0) for b in BANDS]).astype(int)   # a missing count adds nothing
+    return (n * first).sum(axis=0)
 
 
 def branch_band_checks(src: pd.DataFrame, catalog: int, cuts: Cuts = Cuts()) -> List[Tuple[str, Dict[str, np.ndarray]]]:

@@ -5,10 +5,10 @@
 ```mermaid
 flowchart TD
     IN["<b>Input</b><br/>one row per object: ZTF detections in g, r, i (DAOPhot + our Kron photometry, deblended as psphot does: a ZTF-only peak inside a brighter object's light is culled and compared in no band)<br/>+ the matched PS1 stack object, or a PS1-only object"]
-    Q["<b>1 · Quality</b> — per band, per survey<br/>is the data here usable?<br/><i>usable, or X</i>"]
+    Q["<b>1 · Quality</b> — per band, per survey<br/>is the data here usable?<br/>(a PS1 detection: its PS1 entry not BAD_STACK / SUSPECT_STACK)<br/><i>usable, or X</i>"]
     D["<b>2 · Detection</b> — per band, per usable side<br/>what does the survey have?<br/><i>D measured at S/N ≥ 5 · L measured below · U nothing: its limit stands in</i>"]
     S["<b>3 · Comparison and sorting</b><br/>per band: (D, D) two-sided · (D, L/U) ZTF vs PS1 limit · (L/U, D) PS1 vs ZTF limit · an X or (L/U, L/U): nothing<br/>per object: ≥ 2 two-sided bands, or one two-sided band + bands where the other side is a sub-threshold measurement → <b>in_both</b> · ≥ 2 one-sided bands of one kind → <b>in_ztf</b> / <b>in_pstarr</b> · else not comparable (with the reason)"]
-    CONF["<b>4 · Confident</b> — is it one real object?<br/>in_pstarr: PS1 nStackDetections ≥ 2<br/>in_both, in_pstarr: not BAD_STACK, not SUSPECT_STACK<br/>in_ztf extended: ZTF basin ≤ 150 px<br/>per band, in_ztf point sources: chi ≤ 2.5<br/>per band: no measurement brighter than 15 mag (the envelopes' bright edge)"]
+    CONF["<b>4 · Confident</b> — is it one real object?<br/>in_pstarr: PS1 nStackDetections ≥ 2 (over the entries its detected bands come from)<br/>in_ztf extended: ZTF basin ≤ 150 px<br/>per band, in_ztf point sources: chi ≤ 2.5<br/>per band: no measurement brighter than 15 mag (the envelopes' bright edge)"]
     POP["<b>5 · Population</b> — not Galactic<br/>no Gaia proper motion or parallax at 5σ"]
     CAL["<b>6 · Calibrate</b> on what is left<br/>each survey's 75 % point-source recovery limit per band (ZTF from the reference image's depth and noise ratio, PS1 from its injection-recovery test of the stack) · the Δmag envelope from the two-sided bands that pass step 4 (before the Gaia checks, which remove the bright point sources), one per morphology (PSF Δmag for point sources, Kron Δmag for extended objects)"]
     INT["<b>7 · Interesting</b><br/>σ from the envelope: either sign for in_both, ZTF brighter only for in_ztf, PS1 brighter only for in_pstarr<br/>|σ| > 3 in ≥ 2 bands, ≥ 2 of them the same sign"]
@@ -45,6 +45,7 @@ The quality checks (step 1), each answering "is the data at this position sound?
 | | psfQfPerfect > 0.85 |
 | | point sources: psfChiSq ≤ 36 (PSF-fit reduced χ²; the ZTF chi ≤ 6 cut squared) |
 | | a stack row from the primary skycell of the band's PS1 entry (infoFlag3 STACK_PRIMARY; not seen only in a neighbour's overlap) |
+| | a PS1 detection measured on the primary stack (the band's own infoFlag3 STACK_PRIMARY; not only on another stack image of the same sky) |
 
 Code: `Source_Analysis/filter_field.py` (`usable_sides`, `detection_status`, `COMPARISON`, `object_catalog`, `real_checks`, `completeness_limits`, `kde_envelopes`,
 `judge_bands`); every object's record of what happened to it is in `objects.parquet` (`{b}_dropped_by`, `outcome`; `python -m Source_Analysis.filter_field explain FIELD RA DEC`).
