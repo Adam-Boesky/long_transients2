@@ -75,6 +75,11 @@ Data/fields/<field>/
 
 ## `ps1`: one row per PS1 stack object in the field (`ps1_stack.clean`, `ps1_field`)
 
+PS1 writes −999 (`ps1_stack.MISSING`) wherever it has no value. In float columns (magnitudes, fluxes, positions, …)
+it is NaN here; integer columns (`{b}infoFlag*`, `{b}nFrames`, `nStackObjectRows`, and the `ps1_…` / `{b}_ps1_…`
+flags and counts carried from them below) keep −999 as PS1 wrote it. Read those only through `ps1_stack.flag_set`
+(a missing value sets no bit; raw, −999 has nearly every bit set) and `ps1_stack.count` (a missing count is NaN).
+
 | column | meaning |
 |---|---|
 | `PanSTARR_ID` | N (`objID`) |
@@ -96,7 +101,7 @@ Data/fields/<field>/
 | `{b}sky`, `{b}Epoch` | N |
 | `{b}_row` | N (`uniquePspsSTid` of the band's row) |
 | `{b}_projcell`, `{b}_skycell` | N (`projectionID`, `skyCellID` of the band's row) |
-| `{b}_detected` | not forced (`infoFlag2 & 4` clear), finite flux, error > 0 |
+| `{b}_detected` | not forced (`flag_set(infoFlag2, 4)` false), finite flux, error > 0 |
 | `{b}_covered`, `{b}_ccd`, `{b}_qid`, `{b}_nan_dist_px`, `{b}_maglim_header`, `{b}_gpctsig`, `{b}_medpunc`, `{b}_mag_5sigma` | ZTF at the PS1 position, as in `ztf` |
 | `{b}_nframes_local` | median nFrames of the 5 nearest other PS1 objects within 60″ |
 
@@ -124,7 +129,7 @@ values. An object matched in no band falls back to the PS1 rows with no g, r, i 
 | `ps1_qualityFlag` | N (`qualityFlag`) |
 | `ps1_nStackDetections` | N (`nStackDetections`) |
 | `ps1_nDetections` | N (`nDetections`): detections in single exposures, over all PS1 filters. 0 for an object found only on the stacks |
-| `ps1_n_primary_rows` | N (`n_primary_rows`: stack rows with infoFlag3 STACK_PRIMARY in any band) |
+| `ps1_n_primary_rows` | N (`n_primary_rows`: stack rows with infoFlag3 STACK_PRIMARY in any band they measured) |
 | `ps1_epoch` | Julian year of the PS1 position: mean of the g, r, i stack epochs (`{b}Epoch`), else `epochMean`; NaN without a PS1 object. The Gaia match of a PS1-only object is made at this epoch |
 | `{b}_ccd`, `{b}_qid` | image the band is judged in: the detection's, else the chosen covering one |
 | `{b}_ztf_covered` | on a valid pixel of some b image |
@@ -154,7 +159,7 @@ values. An object matched in no band falls back to the PS1 rows with no g, r, i 
 | `{b}_ps1_sky` | N |
 | `{b}_ps1_infoFlag`, `{b}_ps1_infoFlag2` | N |
 | `{b}_ps1_projcell`, `{b}_ps1_skycell` | N (the band row's skycell) |
-| `{b}_ps1_nFrames` | N (the object's own stack frames; NaN without a band row) |
+| `{b}_ps1_nFrames` | N (the object's own stack frames; NaN without a PS1 row, −999 where its row has no band b) |
 | `{b}_ps1_nframes_local` | median nFrames of the 5 nearest PS1 objects; used where the object has no frames of its own |
 | `{b}_ps1_covered` | PS1 measured something in b within 1′ |
 | `nearest_other_arcsec` | exact angle to the nearest other ZTF or PS1 entry, matched or not, before any filtering; the row's own entries skipped; NaN beyond 60″ (`nearest_other`) |

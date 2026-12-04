@@ -13,7 +13,8 @@ boundary is not merged) -- in three steps:
   2. object-level columns from the object's best row: a row from the object's primary skycell first, then the most
      detected bands, then the highest S/N in any band;
   3. each band from its best row: the row PS1 itself used for the object's stack photometry in that band first, then a
-     detection before a forced or missing measurement, then a primary-skycell row, then the highest S/N.
+     detection before a forced measurement, a forced one before none (MISSING), then a primary-skycell row, then the
+     highest S/N.
 
 "Primary" and "used for the stack photometry" come from PS1's per-band `{b}infoFlag3` bits STACK_PRIMARY (0x00010000,
 "This stack measurement is in the primary skycell") and STACK_PHOT_SRC (0x00020000, "This measurement supplied the
@@ -27,7 +28,12 @@ based on the wrong input fields." Selecting stack rows by these infoFlag3 bits i
 STACK_PHOT_SRC row in each band, and the previous primaryDetection-based choice differed from it for 0.3-0.5% of
 objects per band.
 
-PS1's -999 (no measurement) becomes NaN. Forced measurements are kept, with `{b}_detected` False. An object's
+PS1 writes MISSING (-999) wherever it has no value, in float and integer columns alike: a band a stack row did not
+measure has -999 magnitudes and fluxes, and also -999 in its flag columns (`{b}infoFlag`, `{b}infoFlag2`,
+`{b}infoFlag3`) and its `{b}nFrames`. In float columns it becomes NaN here (`_missing_to_nan`), so no magnitude is
+ever -999. Integer columns keep it, as PS1 wrote it, and are read only through `flag_set` (a missing flag sets no
+bit: -999's two's complement, 0xFFFFFC19, has nearly every bit set, STACK_PRIMARY and STACK_PHOT_SRC among them) and
+`count` (a missing count is not a number). Forced measurements are kept, with `{b}_detected` False. An object's
 position (`ra`, `dec`) is its stack position, which matches ZTF better than the mean position fainter than r ~ 20.5
 (the mean rests on a few noisy single-epoch detections there); the mean position stands in where there is no stack
 position, and both are kept as columns.
@@ -58,7 +64,7 @@ BAND_COLS = ['PSFMag', 'PSFMagErr', 'PSFFlux', 'PSFFluxErr', 'KronMag', 'KronMag
 FORCED = 4                              # infoFlag2 bit: measured at a position detected in other bands
 STACK_PRIMARY = 0x00010000              # infoFlag3 bit: this stack measurement is in the primary skycell
 STACK_PHOT_SRC = 0x00020000             # infoFlag3 bit: this measurement supplied the stack photometry
-MISSING = -999.0
+MISSING = -999                          # PSPS's no-value marker, in float and integer columns (see the module docstring)
 MERGE_ARCSEC = 0.5                      # PS1 objects this close are one source its database split in two (PS1 itself groups detections within 1"; stack seeing ~1.1"): field 860 has 2,342 such pairs, often one with the g, r, i stack photometry and one with none
 
 
@@ -170,7 +176,28 @@ def partition_files(ra: np.ndarray, dec: np.ndarray, directory: Optional[str] = 
     return sorted(have[k] for k in wanted & set(have))
 
 
+def is_missing(values) -> np.ndarray:
+    """Where PS1 has no value: MISSING, or NaN (a float column after `_missing_to_nan`, or no PS1 row at all)."""
+    v = np.asarray(values)
+    return (v == MISSING) | np.isnan(v) if v.dtype.kind == 'f' else v == MISSING
+
+
+def flag_set(values, bit: int) -> np.ndarray:
+    """Whether `bit` is set in a PS1 flag column (`infoFlag`, `infoFlag2`, `infoFlag3`, `qualityFlag`, `objInfoFlag`).
+    A missing value sets no bit. The only way any code here should test a PS1 flag."""
+    v = np.asarray(values)
+    miss = is_missing(v)
+    return ~miss & ((np.where(miss, 0, v).astype(np.int64) & bit) != 0)
+
+
+def count(values, fill: float = np.nan) -> np.ndarray:
+    """A PS1 count column (`nFrames`, `nStackDetections`, `nDetections`, `ng`, ...) as floats, `fill` where missing."""
+    v = np.asarray(values)
+    return np.where(is_missing(v), fill, v.astype(float))
+
+
 def _missing_to_nan(rows: pd.DataFrame) -> pd.DataFrame:
+    """MISSING -> NaN in the float columns (magnitudes, fluxes, positions, ...); integer columns keep it."""
     floats = [c for c in rows.columns if rows[c].dtype.kind == 'f']
     rows[floats] = rows[floats].mask(rows[floats] == MISSING)
     return rows
@@ -196,7 +223,7 @@ def clean(rows: pd.DataFrame) -> pd.DataFrame:
     """One row per object from a partition's stack measurements (see the module docstring for the rules); objIDs within
     MERGE_ARCSEC of each other are one object (`_groups`), named by the objID of its best row.
 
-    Adds `n_rows` and `n_primary_rows` (rows with STACK_PRIMARY in any band) and `n_objids` (objIDs merged into it)
+    Adds `n_rows` and `n_primary_rows` (rows with STACK_PRIMARY in any band they measured) and `n_objids` (objIDs merged into it)
     per object and, per band, `{b}_detected`,
     `{b}_row` (the uniquePspsSTid the band came from) and `{b}_projcell` / `{b}_skycell` (that row's skycell: the
     bands of an object in a skycell overlap can come from different skycells). Objects keep PS1's names, with objID as `PanSTARR_ID`, and `ra`, `dec` are the stack position
@@ -204,11 +231,10 @@ def clean(rows: pd.DataFrame) -> pd.DataFrame:
     rows = _missing_to_nan(rows.drop_duplicates('uniquePspsSTid').reset_index(drop=True))
     rows['group'] = _groups(rows)
     for b in BANDS:
-        rows[f'{b}_detected'] = ((rows[f'{b}infoFlag2'].fillna(0).astype('int64') & FORCED) == 0) \
-                                & (rows[f'{b}PSFFluxErr'] > 0) & rows[f'{b}PSFFlux'].notna()
+        rows[f'{b}_detected'] = ~flag_set(rows[f'{b}infoFlag2'], FORCED) & (rows[f'{b}PSFFluxErr'] > 0) & rows[f'{b}PSFFlux'].notna()
         rows[f'{b}_snr'] = (rows[f'{b}PSFFlux'] / rows[f'{b}PSFFluxErr']).where(rows[f'{b}_detected'])
-    flag3 = {b: rows[f'{b}infoFlag3'].fillna(0).astype('int64') for b in BANDS}
-    rows['_not_primary'] = ~np.logical_or.reduce([(flag3[b] & STACK_PRIMARY) != 0 for b in BANDS])
+    flag3 = {b: rows[f'{b}infoFlag3'].values for b in BANDS}
+    rows['_not_primary'] = ~np.logical_or.reduce([flag_set(flag3[b], STACK_PRIMARY) for b in BANDS])
     rows['_neg_n_detected'] = -rows[[f'{b}_detected' for b in BANDS]].sum(axis=1)
     rows['_neg_snr'] = -rows[[f'{b}_snr' for b in BANDS]].max(axis=1).fillna(-np.inf)
 
@@ -217,10 +243,11 @@ def clean(rows: pd.DataFrame) -> pd.DataFrame:
                                                                           n_objids=('objID', 'nunique'))
     parts = [obj, counts]
     for b in BANDS:
-        rows['_not_phot_src'] = (flag3[b] & STACK_PHOT_SRC) == 0
+        rows['_not_phot_src'] = ~flag_set(flag3[b], STACK_PHOT_SRC)
         rows['_undetected'] = ~rows[f'{b}_detected']
+        rows['_unmeasured'] = ~(rows[f'{b}PSFFlux'].notna() & (rows[f'{b}PSFFluxErr'] > 0))   # PS1 wrote MISSING: nothing to take
         rows['_neg_band_snr'] = -rows[f'{b}_snr'].fillna(-np.inf)
-        best = _best(rows, ['_not_phot_src', '_undetected', '_not_primary', '_neg_band_snr'])
+        best = _best(rows, ['_not_phot_src', '_undetected', '_unmeasured', '_not_primary', '_neg_band_snr'])
         parts.append(best[[f'{b}{c}' for c in BAND_COLS] + [f'{b}_detected']]
                      .assign(**{f'{b}_row': best.uniquePspsSTid, f'{b}_projcell': best.projectionID, f'{b}_skycell': best.skyCellID}))
     out = pd.concat(parts, axis=1).reset_index(drop=True).rename(columns={'objID': 'PanSTARR_ID'})

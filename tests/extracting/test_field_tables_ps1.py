@@ -134,6 +134,14 @@ def test_ps1_neighbourhood_reports_coverage_and_the_median_frames_of_the_nearest
     assert out.r_ps1_covered[0] and not out.r_ps1_covered[1] and not out.g_ps1_covered[0]
 
 
+def test_ps1_neighbourhood_ignores_a_neighbour_whose_frame_count_is_missing():
+    s = 1 / 3600
+    ps1 = pd.DataFrame({'ra': [10.0] * 3, 'dec': 20.0 + np.array([1, 2, 3]) * s,
+                        **{f'{b}nFrames': [10, 12, -999] for b in 'gri'},             # PS1's MISSING: that row has no band b
+                        **{f'{b}PSFFlux': [1.0] * 3 for b in 'gri'}, **{f'{b}PSFFluxErr': [0.1] * 3 for b in 'gri'}})
+    assert ft.ps1_neighbourhood(np.array([10.0]), np.array([20.0]), ps1).r_ps1_nframes_local[0] == 11
+
+
 A = 1 / 3600
 
 

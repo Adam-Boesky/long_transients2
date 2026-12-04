@@ -480,7 +480,7 @@ def ps1_neighbourhood(ra: np.ndarray, dec: np.ndarray, ps1: pd.DataFrame) -> pd.
     pos = sky_xyz(ra, dec)
     out = {}
     for b in BANDS:
-        flux, err, frames = ps1[f'{b}PSFFlux'].values, ps1[f'{b}PSFFluxErr'].values, ps1[f'{b}nFrames'].values
+        flux, err, frames = ps1[f'{b}PSFFlux'].values, ps1[f'{b}PSFFluxErr'].values, ps1_stack.count(ps1[f'{b}nFrames'].values)
         meas = np.isfinite(flux) & (err > 0)
         p = sky_xyz(ps1.ra.values, ps1.dec.values)
         out[f'{b}_ps1_covered'] = (np.isfinite(cKDTree(p[meas]).query(pos, k=1, distance_upper_bound=chord(PS1_COVERAGE_ARCMIN * 60))[0])
@@ -545,7 +545,9 @@ def merge_tables(bands: Dict[str, pd.DataFrame], obj: pd.DataFrame, ps1: pd.Data
     PS1 values of band b come from the PS1 row `match_ps1` gave that band (`{b}_ps1_idx`), and so do that row's own
     identity and quality (`{b}_ps1_objid`, `{b}_ps1_ra`, ...: PS1_ENTRY_COLS per band), so every band says which PS1
     entry it is; the object-level PS1 columns are the same from the object's PS1 row, `ps1_idx`. A PS1 row that is some
-    object's row or supplies one of its bands is not a PS1-only object. -1 / NaN / 0 where a survey has nothing. `ztf_own_peak`: the ZTF
+    object's row or supplies one of its bands is not a PS1-only object. -1 / NaN / 0 where a survey has nothing; where a PS1
+    row has no value, its integer columns (flags, counts) keep PS1's MISSING, read through `ps1_stack.flag_set` /
+    `ps1_stack.count`. `ztf_own_peak`: the ZTF
     object matches PS1 or the culling kept it (`kept`, from `kept_objects`); `ps1_epoch`: the Julian year of the PS1
     position, the mean of the g, r, i stack epochs (else of its single-epoch detections); the others are peaks on a brighter object's
     light, kept as rows so the filter can say what became of them. Columns: docs/object_columns.md."""
@@ -565,7 +567,7 @@ def merge_tables(bands: Dict[str, pd.DataFrame], obj: pd.DataFrame, ps1: pd.Data
         'objid': (ps1.PanSTARR_ID.values.astype(np.int64), -1),
         'qualityFlag': (ps1.qualityFlag.fillna(0).values.astype(np.int64), 0),
         'nStackDetections': (ps1.nStackDetections.fillna(0).values.astype(np.int16), 0),
-        'nDetections': (ps1.nDetections.fillna(0).clip(lower=0).values.astype(np.int32), 0),   # single-exposure detections, all PS1 filters
+        'nDetections': (ps1.nDetections.fillna(0).values.astype(np.int32), 0),   # single-exposure detections, all PS1 filters
         'n_primary_rows': (ps1.n_primary_rows.fillna(0).values.astype(np.int16), 0),
         'epoch': (_julian_year(ps1[[f'{b}Epoch' for b in BANDS]].mean(axis=1).fillna(ps1.epochMean).values).astype(np.float32), np.float32(np.nan)),
     }
@@ -603,7 +605,7 @@ def merge_tables(bands: Dict[str, pd.DataFrame], obj: pd.DataFrame, ps1: pd.Data
         from_ps1 = lambda values, fill, pb=pb: np.where(pb >= 0, values[np.clip(pb, 0, None)], fill)
         cols[f'{b}_ps1_idx'] = pb
         cols.update({f'{b}_ps1_{c}': from_ps1(values, fill) for c, (values, fill) in entry.items()})
-        cols[f'{b}_ps1_nDetections_band'] = from_ps1(ps1[f'n{b}'].fillna(0).clip(lower=0).values.astype(np.int32), 0)   # that entry's single-exposure detections in band b
+        cols[f'{b}_ps1_nDetections_band'] = from_ps1(ps1[f'n{b}'].fillna(0).values.astype(np.int32), 0)   # that entry's single-exposure detections in band b
         cols[f'{b}_ps1_detected'] = from_ps1(ps1[f'{b}_detected'].values.astype(bool), False)
         for kind, col in (('psf', 'PSFMag'), ('psf_err', 'PSFMagErr'), ('kron', 'KronMag'), ('kron_err', 'KronMagErr'),
                           ('flux', 'PSFFlux'), ('flux_err', 'PSFFluxErr'), ('kron_rad', 'KronRad'), ('psfQfPerfect', 'psfQfPerfect'), ('psfChiSq', 'psfChiSq'), ('sky', 'sky')):

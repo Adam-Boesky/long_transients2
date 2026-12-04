@@ -12,7 +12,8 @@ from Extracting.ps1_stack import BANDS, BAND_COLS, OBJECT_COLS, STACK_PHOT_SRC, 
 
 DETECTED = dict(PSFMag=20.0, PSFFlux=1e-5, PSFFluxErr=1e-6, infoFlag2=0)      # S/N 10
 FORCED = dict(PSFMag=23.5, PSFFlux=1e-7, PSFFluxErr=1e-7, infoFlag2=4)
-MISSING = dict(PSFMag=-999.0, PSFFlux=-999.0, PSFFluxErr=-999.0, infoFlag2=0)
+MISSING = dict(PSFMag=-999.0, PSFFlux=-999.0, PSFFluxErr=-999.0, nFrames=-999,     # what PS1 writes for a band a row did not measure:
+               infoFlag=-999, infoFlag2=-999, infoFlag3=-999)                       # -999 in its integer flag columns too
 
 
 def row(obj_id, sid, primary=1, phot_src=None, ra=10.0, dec=20.0, **bands):
@@ -118,14 +119,40 @@ def test_every_object_appears_exactly_once_and_ps1s_photometry_row_is_taken_when
     assert out.index.is_unique and set(out.index) == set(raw.objID)
     by_id = raw.drop_duplicates('uniquePspsSTid').set_index('uniquePspsSTid')
     for b in BANDS:
-        src = (by_id[f'{b}infoFlag3'] & STACK_PHOT_SRC) != 0
-        detected = (by_id[f'{b}infoFlag2'] & 4 == 0) & (by_id[f'{b}PSFFluxErr'] > 0)
+        src = pd.Series(ps1_stack.flag_set(by_id[f'{b}infoFlag3'], STACK_PHOT_SRC), index=by_id.index)
+        detected = ~ps1_stack.flag_set(by_id[f'{b}infoFlag2'], 4) & (by_id[f'{b}PSFFluxErr'] > 0)
         has_src = src.groupby(by_id.objID).any().reindex(out.index)
         chosen = by_id.loc[out[f'{b}_row']].set_index(out.index)
-        assert ((chosen[f'{b}infoFlag3'] & STACK_PHOT_SRC) != 0)[has_src].all()      # PS1's own choice wins
+        assert ps1_stack.flag_set(chosen[f'{b}infoFlag3'], STACK_PHOT_SRC)[has_src.values].all()      # PS1's own choice wins
         no_src = ~has_src
         has_detection = detected.groupby(by_id.objID).any().reindex(out.index)
         assert (out[f'{b}_detected'][no_src] == has_detection[no_src]).all()        # else a detection is never passed over
+
+
+def test_a_missing_value_sets_no_flag_and_is_no_count():
+    flags = np.array([0, STACK_PRIMARY, STACK_PRIMARY | STACK_PHOT_SRC, -999])
+    assert -999 & STACK_PRIMARY and -999 & STACK_PHOT_SRC                         # why: a raw bit test calls MISSING primary
+    assert list(ps1_stack.flag_set(flags, STACK_PRIMARY)) == [False, True, True, False]
+    assert list(ps1_stack.flag_set(np.array([4.0, np.nan, -999.0]), 4)) == [True, False, False]
+    assert list(ps1_stack.is_missing(np.array([1.0, -999.0, np.nan]))) == [False, True, True]
+    c = ps1_stack.count(np.array([12, -999, 0]))
+    assert c[0] == 12 and np.isnan(c[1]) and c[2] == 0 and list(ps1_stack.count(np.array([3, -999]), fill=0)) == [3, 0]
+
+
+def test_a_row_missing_a_band_is_neither_primary_nor_the_bands_photometry_source():
+    # PS1 writes -999 into a missing band's infoFlag3; read raw, that has STACK_PRIMARY and STACK_PHOT_SRC set
+    missing_g = row(1, 101, primary=0, phot_src=0, g=MISSING)                    # a secondary row with no g at all
+    out = clean(missing_g, row(1, 102, primary=0, phot_src=0, g=FORCED))
+    assert out.loc[1, 'n_primary_rows'] == 0                                       # no row is primary in any band it measured
+    assert out.loc[1, 'g_row'] == 102 and out.loc[1, 'gPSFMag'] == FORCED['PSFMag']   # g from the row that measured it
+    assert not out.loc[1, 'g_detected']
+
+
+def test_missing_values_are_never_read_as_a_magnitude_and_integer_columns_keep_them():
+    out = clean(row(1, 101, g=MISSING))
+    assert all(np.isnan(out.loc[1, f'g{c}']) for c in ('PSFMag', 'PSFFlux', 'PSFFluxErr'))
+    assert out.loc[1, 'gnFrames'] == -999 and out.loc[1, 'ginfoFlag3'] == -999   # as PS1 wrote them, read via flag_set / count
+    assert not out.loc[1, 'g_detected']
 
 
 def test_primary_comes_from_infoflag3_not_the_primarydetection_column():
