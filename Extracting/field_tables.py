@@ -607,6 +607,8 @@ def merge_tables(bands: Dict[str, pd.DataFrame], obj: pd.DataFrame, ps1: pd.Data
         cols.update({f'{b}_ps1_{c}': from_ps1(values, fill) for c, (values, fill) in entry.items()})
         cols[f'{b}_ps1_nDetections_band'] = from_ps1(ps1[f'n{b}'].fillna(0).values.astype(np.int32), 0)   # that entry's single-exposure detections in band b
         cols[f'{b}_ps1_detected'] = from_ps1(ps1[f'{b}_detected'].values.astype(bool), False)
+        for c in ('n_stack_det', 'n_single'):                              # that entry's detections in b, over all its rows and objIDs
+            cols[f'{b}_ps1_{c}'] = from_ps1(ps1[f'{b}_{c}'].values.astype(np.int32), 0)
         for kind, col in (('psf', 'PSFMag'), ('psf_err', 'PSFMagErr'), ('kron', 'KronMag'), ('kron_err', 'KronMagErr'),
                           ('flux', 'PSFFlux'), ('flux_err', 'PSFFluxErr'), ('kron_rad', 'KronRad'), ('psfQfPerfect', 'psfQfPerfect'), ('psfChiSq', 'psfChiSq'), ('sky', 'sky')):
             cols[f'{b}_ps1_{kind}'] = from_ps1(ps1[f'{b}{col}'].values, np.nan)

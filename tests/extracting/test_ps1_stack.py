@@ -148,6 +148,27 @@ def test_a_row_missing_a_band_is_neither_primary_nor_the_bands_photometry_source
     assert not out.loc[1, 'g_detected']
 
 
+def test_a_band_prefers_the_row_measured_on_that_bands_primary_stack():
+    # neither row is PS1's adopted measurement and both are forced in g and r: the tie-break is primary in THAT band
+    prim_g = dict(**FORCED, infoFlag3=STACK_PRIMARY)
+    prim_r = dict(**FORCED, infoFlag3=STACK_PRIMARY)
+    out = clean(row(1, 102, primary=0, phot_src=0, g=prim_g, r=FORCED),        # primary in g only
+                row(1, 101, primary=0, phot_src=0, g=FORCED, r=prim_r))        # primary in r only (lower id: wins a plain tie)
+    assert out.loc[1, 'g_row'] == 102 and out.loc[1, 'r_row'] == 101
+
+
+def test_band_detection_counts_cover_every_row_and_every_merged_objid():
+    a = 1 / 3600
+    stack = lambda sid, **kw: {**row(1, sid, **kw), 'ng': 0, 'nr': 0, 'ni': 0}                 # the member with the stack photometry ...
+    out = clean(stack(101), stack(102, primary=0, r=FORCED),                                  # ... on two stack images, r detected on one
+                {**row(2, 201, dec=20.0 + 0.1 * a, g=FORCED, r=FORCED, i=MISSING), 'ng': 12, 'nr': 9, 'ni': -999})   # its twin: the single-exposure detections
+    assert len(out) == 1 and out.n_objids.iloc[0] == 2
+    o = out.iloc[0]
+    assert (o.g_n_stack_det, o.r_n_stack_det, o.i_n_stack_det) == (2, 1, 2)
+    assert (o.g_n_single, o.r_n_single, o.i_n_single) == (12, 9, 0)                           # summed over both objIDs, MISSING as 0
+    assert o.ng == 0                                                                           # PS1's own column: the winning objID's alone
+
+
 def test_missing_values_are_never_read_as_a_magnitude_and_integer_columns_keep_them():
     out = clean(row(1, 101, g=MISSING))
     assert all(np.isnan(out.loc[1, f'g{c}']) for c in ('PSFMag', 'PSFFlux', 'PSFFluxErr'))

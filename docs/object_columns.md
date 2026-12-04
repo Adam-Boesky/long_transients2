@@ -102,6 +102,8 @@ flags and counts carried from them below) keep −999 as PS1 wrote it. Read thos
 | `{b}_row` | N (`uniquePspsSTid` of the band's row) |
 | `{b}_projcell`, `{b}_skycell` | N (`projectionID`, `skyCellID` of the band's row) |
 | `{b}_detected` | not forced (`flag_set(infoFlag2, 4)` false), finite flux, error > 0 |
+| `{b}_n_stack_det` | the object's stack rows (all objIDs merged into it) that detected it in b (`{b}_detected`) |
+| `{b}_n_single` | its single-exposure detections in b: `n{b}` summed over the objIDs merged into it (MISSING as 0); `nStackDetections`, `nDetections`, `n{b}` above are the best row's objID's alone |
 | `{b}_covered`, `{b}_ccd`, `{b}_qid`, `{b}_nan_dist_px`, `{b}_maglim_header`, `{b}_gpctsig`, `{b}_medpunc`, `{b}_mag_5sigma` | ZTF at the PS1 position, as in `ztf` |
 | `{b}_nframes_local` | median nFrames of the 5 nearest other PS1 objects within 60″ |
 
@@ -149,6 +151,7 @@ values. An object matched in no band falls back to the PS1 rows with no g, r, i 
 | `{b}_ps1_idx` | row in `ps1` the band's PS1 values come from (−1 none; can differ from `ps1_idx`) |
 | `{b}_ps1_objid`, `{b}_ps1_ra`, `{b}_ps1_dec`, `{b}_ps1_qualityFlag`, `{b}_ps1_nStackDetections`, `{b}_ps1_nDetections`, `{b}_ps1_n_primary_rows`, `{b}_ps1_epoch` | that row's own identity and quality: the `ps1_…` columns above, for the entry band b comes from (−1 / NaN / 0 none). They differ between bands where PS1 lists the source as several entries |
 | `{b}_ps1_nDetections_band` | N (`ng`, `nr`, `ni`): single-exposure detections in band b of the entry band b comes from |
+| `{b}_ps1_n_stack_det`, `{b}_ps1_n_single` | that entry's `{b}_n_stack_det` and `{b}_n_single` (0 without a PS1 row): its detections in b over all its stack rows and merged objIDs |
 | `{b}_ps1_detected` | not forced photometry |
 | `{b}_ps1_psf`, `{b}_ps1_psf_err` | N (`PSFMag`, `PSFMagErr`) |
 | `{b}_ps1_kron`, `{b}_ps1_kron_err` | N (`KronMag`, `KronMagErr`) |

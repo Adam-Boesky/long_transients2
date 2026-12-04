@@ -12,9 +12,15 @@ boundary is not merged) -- in three steps:
   1. drop repeated `uniquePspsSTid` (one stack row MAST joined to two ObjectThin records with the same objID);
   2. object-level columns from the object's best row: a row from the object's primary skycell first, then the most
      detected bands, then the highest S/N in any band;
-  3. each band from its best row: the row PS1 itself used for the object's stack photometry in that band first, then a
-     detection before a forced measurement, a forced one before none (MISSING), then a primary-skycell row, then the
-     highest S/N.
+  3. each band from its own best row. An object with several stack rows has a measurement of the band in each (all
+     published by PS1), and the first rule that tells them apart decides:
+       a. PS1's adopted measurement: in each band PS1 marks one row's measurement (STACK_PHOT_SRC) as the object's
+          stack photometry there;
+       b. a detection before a forced measurement;
+       c. a forced measurement before none (MISSING in that band);
+       d. a measurement on the primary stack (that band's STACK_PRIMARY);
+       e. the higher S/N of a detection in the band;
+       f. the lower `uniquePspsSTid`, so the choice is reproducible.
 
 "Primary" and "used for the stack photometry" come from PS1's per-band `{b}infoFlag3` bits STACK_PRIMARY (0x00010000,
 "This stack measurement is in the primary skycell") and STACK_PHOT_SRC (0x00020000, "This measurement supplied the
@@ -224,7 +230,9 @@ def clean(rows: pd.DataFrame) -> pd.DataFrame:
     MERGE_ARCSEC of each other are one object (`_groups`), named by the objID of its best row.
 
     Adds `n_rows` and `n_primary_rows` (rows with STACK_PRIMARY in any band they measured) and `n_objids` (objIDs merged into it)
-    per object and, per band, `{b}_detected`,
+    per object and, per band, `{b}_n_stack_det` (the object's stack rows that detected it in b: not forced, a finite flux,
+    an error > 0), `{b}_n_single` (its single-exposure detections in b: PS1's `n{b}` summed over the objIDs merged into it,
+    MISSING as 0; PS1's own `nStackDetections`, `nDetections` and `n{b}` are the best row's objID's alone), `{b}_detected`,
     `{b}_row` (the uniquePspsSTid the band came from) and `{b}_projcell` / `{b}_skycell` (that row's skycell: the
     bands of an object in a skycell overlap can come from different skycells). Objects keep PS1's names, with objID as `PanSTARR_ID`, and `ra`, `dec` are the stack position
     (the mean position where there is none)."""
@@ -241,13 +249,18 @@ def clean(rows: pd.DataFrame) -> pd.DataFrame:
     obj = _best(rows, ['_not_primary', '_neg_n_detected', '_neg_snr'])[OBJECT_COLS]
     counts = rows.assign(_primary=~rows._not_primary).groupby('group').agg(n_rows=('_primary', 'size'), n_primary_rows=('_primary', 'sum'),
                                                                           n_objids=('objID', 'nunique'))
+    per_objid = rows.drop_duplicates(['group', 'objID'])                  # ObjectThin values: one per objID
+    for b in BANDS:
+        counts[f'{b}_n_stack_det'] = rows.groupby('group')[f'{b}_detected'].sum()
+        counts[f'{b}_n_single'] = pd.Series(count(per_objid[f'n{b}'].values, fill=0), index=per_objid.index).groupby(per_objid.group).sum()
     parts = [obj, counts]
     for b in BANDS:
-        rows['_not_phot_src'] = ~flag_set(flag3[b], STACK_PHOT_SRC)
-        rows['_undetected'] = ~rows[f'{b}_detected']
-        rows['_unmeasured'] = ~(rows[f'{b}PSFFlux'].notna() & (rows[f'{b}PSFFluxErr'] > 0))   # PS1 wrote MISSING: nothing to take
-        rows['_neg_band_snr'] = -rows[f'{b}_snr'].fillna(-np.inf)
-        best = _best(rows, ['_not_phot_src', '_undetected', '_unmeasured', '_not_primary', '_neg_band_snr'])
+        rows['_not_phot_src'] = ~flag_set(flag3[b], STACK_PHOT_SRC)       # a. of the object's rows' measurements of b, the one PS1 adopted
+        rows['_undetected'] = ~rows[f'{b}_detected']                      # b. a detection before a forced measurement
+        rows['_unmeasured'] = ~(rows[f'{b}PSFFlux'].notna() & (rows[f'{b}PSFFluxErr'] > 0))   # c. PS1 wrote MISSING: nothing to take
+        rows['_not_primary_b'] = ~flag_set(flag3[b], STACK_PRIMARY)       # d. measured on the primary stack in this band
+        rows['_neg_band_snr'] = -rows[f'{b}_snr'].fillna(-np.inf)          # e. a detection's S/N (forced ones tie here)
+        best = _best(rows, ['_not_phot_src', '_undetected', '_unmeasured', '_not_primary_b', '_neg_band_snr'])   # f. then uniquePspsSTid
         parts.append(best[[f'{b}{c}' for c in BAND_COLS] + [f'{b}_detected']]
                      .assign(**{f'{b}_row': best.uniquePspsSTid, f'{b}_projcell': best.projectionID, f'{b}_skycell': best.skyCellID}))
     out = pd.concat(parts, axis=1).reset_index(drop=True).rename(columns={'objID': 'PanSTARR_ID'})
