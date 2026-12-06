@@ -16,6 +16,7 @@ before a column was added to COLUMNS gets only the new columns fetched and appen
 """
 import argparse
 import csv
+import glob
 import io
 import os
 import sys
@@ -88,6 +89,24 @@ def source_files() -> pd.DataFrame:
     return files
 
 
+def covering_regions(ra: np.ndarray, dec: np.ndarray, regions) -> set:
+    """The region codes, out of `regions`, whose cells contain any of the positions (sample them at SAMPLE_DEG)."""
+    regions = set(regions); hit = set()
+    for order in sorted({len(code) - 1 for code in regions}):
+        hit.update(code for code in region_codes(order, np.unique(healpix_nested(order, ra, dec))) if code in regions)
+    return hit
+
+
+def box_samples(ra0: float, ra1: float, dec0: float, dec1: float) -> tuple:
+    """Positions every SAMPLE_DEG over a sky box (ra0 < 0 for a box across RA = 0)."""
+    ra, dec = [], []
+    for d in np.clip(np.arange(dec0, dec1 + SAMPLE_DEG, SAMPLE_DEG), -90, 90):
+        step = SAMPLE_DEG / max(np.cos(np.radians(d)), 0.02)
+        row = np.append(np.arange(ra0, ra1, step), ra1)
+        ra.append(row % 360); dec.append(np.full(len(row), d))
+    return np.concatenate(ra), np.concatenate(dec)
+
+
 def needed_files(quadrants: pd.DataFrame, files: pd.DataFrame) -> pd.DataFrame:
     """The source files whose region comes within REACH_DEG of a footprint image's centre."""
     centres = quadrants.groupby(['field', 'ccdid', 'qid'])[['ra', 'dec']].mean()
@@ -95,11 +114,32 @@ def needed_files(quadrants: pd.DataFrame, files: pd.DataFrame) -> pd.DataFrame:
     dec = np.clip(centres.dec.values[:, None, None] + offsets[None, :, None], -90, 90)
     ra = centres.ra.values[:, None, None] + offsets[None, None, :] / np.maximum(np.cos(np.radians(dec)), 0.02)
     ra, dec = (ra % 360).ravel(), np.broadcast_to(dec, ra.shape).ravel()
-    regions = set(files.region); wanted = set()
-    for order in sorted({len(code) - 1 for code in regions}):
-        cells = np.unique(healpix_nested(order, ra, dec))
-        wanted.update(code for code in region_codes(order, cells) if code in regions)
-    return files[files.region.isin(wanted)].reset_index(drop=True)
+    return files[files.region.isin(covering_regions(ra, dec, files.region))].reset_index(drop=True)
+
+
+def read_box(ra0: float, ra1: float, dec0: float, dec1: float, out: Optional[str] = None) -> pd.DataFrame:
+    """Every mirrored source in a sky box (ra0 < 0 for a box across RA = 0), all COLUMNS. Raises if a region the box
+    needs is not on disk, so a partial mirror never passes for a complete one."""
+    import pyarrow.compute as pc
+    import pyarrow.dataset as ds
+    out = out or out_dir()
+    present = {os.path.basename(d).split('=', 1)[1]: d for d in glob.glob(os.path.join(out, 'dataset', 'region=*'))}
+    if not present:
+        raise FileNotFoundError(f'no Gaia DR4 mirror under {out} (python -m Downloading.gaia)')
+    # ESA's regions partition the sky: a position lies in the region whose code is a prefix of its finest-depth cell.
+    lengths = sorted({len(c) for c in present})
+    ra, dec = box_samples(ra0, ra1, dec0, dec1)
+    hit = set()
+    for cell in set(region_codes(lengths[-1] - 1, healpix_nested(lengths[-1] - 1, ra, dec))):
+        region = next((cell[:n] for n in lengths if cell[:n] in present), None)
+        if region is None:
+            raise FileNotFoundError(f'the Gaia DR4 mirror under {out} lacks part of the box '
+                                    f'{ra0:.2f}-{ra1:.2f}, {dec0:.2f}-{dec1:.2f} (cell {cell})')
+        hit.add(region)
+    files = sorted(f for code in hit for f in glob.glob(os.path.join(present[code], '*.parquet')))
+    in_ra = (pc.field('ra') >= ra0 + 360) | (pc.field('ra') <= ra1) if ra0 < 0 else (pc.field('ra') >= ra0) & (pc.field('ra') <= ra1)
+    table = ds.dataset(files, format='parquet').to_table(columns=COLUMNS, filter=in_ra & (pc.field('dec') >= dec0) & (pc.field('dec') <= dec1))
+    return table.to_pandas()
 
 
 class RemoteFile(io.RawIOBase):

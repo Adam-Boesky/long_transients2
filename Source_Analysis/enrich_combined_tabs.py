@@ -32,6 +32,7 @@ import os
 import sys
 from typing import Optional, Sequence
 
+import numpy as np
 import pandas as pd
 from astropy.table import Table, hstack
 
@@ -67,16 +68,33 @@ def selected_catalogs(catalogs: Optional[Sequence[str]] = None) -> list[str]:
     return [name for name in CATALOGS if name in catalogs]
 
 
+def key_values(table, column: str) -> list:
+    """A table column as a list, None where it is masked (a masked integer would otherwise read as its fill value);
+    all None, with a warning, if the table lacks it."""
+    if column not in table.colnames:
+        print(f'  WARNING: no {column} column (filtered before Gaia DR4 was wired in?): nothing can match on it')
+        return [None] * len(table)
+    col = table[column]
+    mask = np.asarray(getattr(col, 'mask', np.zeros(len(col), bool)), bool)
+    return [None if m else v for v, m in zip(np.asarray(col).tolist(), mask)]
+
+
 def crossmatch_columns(
     ra, dec,
     radius_arcsec: float = MATCH_RADIUS_ARCSEC,
     catalogs: Optional[Sequence[str]] = None,
+    table=None,
 ) -> pd.DataFrame:
-    """Nearest match in each catalog, one row per input position, in input order."""
+    """One row per input position, in input order, per catalog: the nearest match within the radius, or, for a catalog
+    that declares a `KEY`, the row whose ID equals that column of `table` (Gaia's DR4 tables, by source_id)."""
     frames = []
     for name in selected_catalogs(catalogs):
         radius = OWN_RADIUS.get(name, radius_arcsec)
-        frame = CATALOGS[name].cone_search_many(ra, dec, radius_arcsec=radius)
+        module = CATALOGS[name]
+        if hasattr(module, 'KEY'):
+            frame = module.match_ids(key_values(table, module.KEY) if table is not None else [None] * len(ra))
+        else:
+            frame = module.cone_search_many(ra, dec, radius_arcsec=radius)
         n = int(frame[f'{name}_matched'].sum())
         print(f'  {name:6s} {n:6,} / {len(frame):,} matched')
         frames.append(frame)
@@ -112,7 +130,7 @@ def enrich(
         table.remove_columns(stale)
 
     block = to_astropy_table(
-        crossmatch_columns(table['ra'], table['dec'], radius_arcsec, names))
+        crossmatch_columns(table['ra'], table['dec'], radius_arcsec, names, table=table))
     out = hstack([table, block])
 
     # An .hdf5 sibling shadows the .ecsv in `load_ecsv`, so leaving a stale one

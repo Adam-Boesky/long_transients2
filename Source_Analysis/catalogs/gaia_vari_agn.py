@@ -5,33 +5,43 @@ variability, environment and astrometry. About 90% pure by the authors' estimate
 spectroscopic confirmation. Absence says little for a source in a bright host: the selection's RUWE < 1.3,
 environment and proper-motion cuts remove many of those.
 
-The slim table carries positions and G from our Gaia DR4 mirror (`Downloading.gaia_vari_agn` builds it), so it
-covers the footprint only. Matching is the shared 1.5" cone; Gaia positions are good to milliarcseconds.
+Matched by identity, not position: an object is this catalogue's source when the filter's Gaia DR4 match
+(`gaia_source_id`, `filter_field.annotate_gaia`) is one of its source_ids. `Downloading.gaia_vari_agn` builds the table.
 """
 from __future__ import annotations
 
+from functools import lru_cache
 from pathlib import Path
-from typing import Optional, Sequence
+from typing import Sequence
 
+import numpy as np
 import pandas as pd
 
-from Source_Analysis.catalogs._base import LocalCatalog
-
 CATALOG_PARQUET = Path(__file__).resolve().parents[2] / 'Data' / 'catalogs' / 'gaia_vari_agn_slim.parquet'
-_CATALOG = LocalCatalog(CATALOG_PARQUET, prefix='gaia_vari_agn')
+PREFIX = 'gaia_vari_agn'
+KEY = 'gaia_source_id'          # the column of the table being enriched that this catalogue is joined on
 
 
+@lru_cache(maxsize=1)
 def load_catalog() -> pd.DataFrame:
-    """The slim table, cached. Read-only -- see `_base`."""
-    return _CATALOG.frame()
+    """The slim table, indexed by source_id. Read-only."""
+    return pd.read_parquet(CATALOG_PARQUET).set_index(f'{PREFIX}_source_id', drop=False)
 
 
-def cone_search_many(ra: Sequence[float], dec: Sequence[float], radius_arcsec: float,
-                     columns: Optional[list[str]] = None) -> pd.DataFrame:
-    """Nearest variable AGN within `radius_arcsec` of each input position."""
-    return _CATALOG.match_nearest(ra, dec, radius_arcsec, columns=columns)
-
-
-def cone_search(ra: float, dec: float, radius_arcsec: float) -> pd.DataFrame:
-    """All variable AGNs within `radius_arcsec` of one position, nearest first."""
-    return _CATALOG.within(ra, dec, radius_arcsec)
+def match_ids(source_ids: Sequence) -> pd.DataFrame:
+    """One row per input Gaia DR4 source_id, in input order: `gaia_vari_agn_matched` and the catalogue's columns
+    (null without a match; a missing id never matches). The id stays an exact integer (through a float it would round
+    to a neighbouring source's)."""
+    ids = pd.array(list(source_ids), dtype='Int64')
+    cat = load_catalog()
+    pos = cat.index.get_indexer(ids.fillna(-1).to_numpy(np.int64))
+    found = (pos >= 0) & ~np.asarray(ids.isna(), bool)
+    rows = np.where(found, pos, 0)
+    out = {f'{PREFIX}_matched': found}
+    for col in cat.columns:
+        if col == f'{PREFIX}_source_id':
+            out[col] = pd.array(np.where(found, ids.fillna(0).to_numpy(np.int64), 0), dtype='Int64')
+            out[col][~found] = pd.NA
+        else:
+            out[col] = pd.Series(cat[col].to_numpy()[rows]).where(found).to_numpy() if len(cat) else np.full(len(ids), np.nan)
+    return pd.DataFrame(out)

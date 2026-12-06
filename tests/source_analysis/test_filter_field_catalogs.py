@@ -798,18 +798,43 @@ def test_a_ps1_only_object_meets_gaia_at_the_ps1_epoch_and_a_ztf_object_at_the_z
     assert list(ff.position_epoch(src.assign(ps1_epoch=np.nan))) == [2021.0, ff.PS1_EPOCH, 2021.0, ff.PS1_EPOCH]
 
 
-def test_gaia_field_falls_back_to_the_astrometry_and_dr2_magnitude_caches(tmp_path):
-    d = tmp_path / 'gaia_cache'; d.mkdir()
-    a = 1 / 3600
-    pd.DataFrame({'ra': [10.0, 11.0], 'dec': [5.0, 5.0], 'pmra': [100.0, 1.0], 'pmdec': [0.0, 1.0], 'pm': [100.0, 1.4],
-                  'pmra_error': [0.1, 0.1], 'pmdec_error': [0.1, 0.1], 'parallax_over_error': [2.0, 1.0],
-                  'ref_epoch': [2016.0, 2016.0], 'astrometric_params_solved': [31, 31]}).to_parquet(d / '000001.parquet')
-    pd.DataFrame({'source_id': [1, 2], 'ra': [10.0 + 0.3 * a, 12.0], 'dec': [5.0, 5.0], 'phot_g_mean_mag': [9.0, 12.0]}
-                 ).to_parquet(d / '000001_bright_G16_dr2.parquet')
-    with pytest.warns(UserWarning, match='stand-in'):
-        g = ff.gaia_field(1, data_dir=str(tmp_path))
-    assert len(g) == 3                                                      # 2 astrometry rows + the unmatched DR2 star
-    assert g.phot_g_mean_mag.values[0] == 9.0 and np.isnan(g.phot_g_mean_mag.values[1])
-    assert g.phot_g_mean_mag.values[2] == 12.0 and np.isnan(g.pmra.values[2])
-    st = ff.bright_stars(1, data_dir=str(tmp_path))                         # both bright stars, the first one moved
-    assert len(st) == 2 and st.ra.values[0] != 10.0 and st.ra.values[1] == 12.0
+def test_gaia_field_reads_its_table_or_cuts_one_from_the_dr4_mirror(tmp_path):
+    from Downloading import gaia as mirror
+    with pytest.raises(FileNotFoundError, match='no Gaia DR4 table'):                    # no table, no mirror
+        ff.gaia_field(1, data_dir=str(tmp_path), box=(9.0, 11.0, 4.0, 6.0))
+    rows = pd.DataFrame({c: [0.0, 0.0] for c in mirror.COLUMNS}).assign(source_id=[4295806720, 2**62 + 7], ra=[10.0, 30.0], dec=[5.0, 5.0],
+                                                                       phot_g_mean_mag=[9.0, 12.0], ref_epoch=2017.5)
+    for code in {mirror.region_codes(2, mirror.healpix_nested(2, np.array([r]), np.array([5.0])))[0] for r in (9.0, 10.0, 11.0, 30.0)}:
+        (tmp_path / 'gaia_dr4' / 'dataset' / f'region={code}').mkdir(parents=True)
+        rows.to_parquet(tmp_path / 'gaia_dr4' / 'dataset' / f'region={code}' / 'a.parquet')
+    g = ff.gaia_field(1, data_dir=str(tmp_path), box=(9.0, 11.0, 4.0, 6.0))
+    assert g.ra.unique().tolist() == [10.0] and g.source_id.dtype == np.int64           # only the box; ids exact
+    assert (tmp_path / 'gaia_cache' / '000001_gaia_dr4.parquet').exists()
+    assert len(ff.gaia_field(1, data_dir=str(tmp_path))) == len(g)                       # read back without a box
+
+
+def test_reading_a_box_the_mirror_does_not_fully_hold_is_an_error(tmp_path):
+    from Downloading import gaia as mirror
+    code = mirror.region_codes(2, mirror.healpix_nested(2, np.array([10.0]), np.array([5.0])))[0]
+    (tmp_path / 'dataset' / f'region={code}').mkdir(parents=True)
+    pd.DataFrame({c: [0.0] for c in mirror.COLUMNS}).assign(source_id=[1]).to_parquet(tmp_path / 'dataset' / f'region={code}' / 'a.parquet')
+    with pytest.raises(FileNotFoundError, match='lacks part of the box'):
+        mirror.read_box(9.0, 40.0, 4.0, 6.0, out=str(tmp_path))                          # reaches cells with no file
+
+
+def test_annotate_gaia_carries_the_dr4_source_id_exactly_and_flags_as_nullable():
+    gaia = pd.DataFrame({'ra': [150.0], 'dec': [60.0], 'ref_epoch': [2017.5], 'pmra': [0.0], 'pmdec': [0.0], 'pm': [0.0],
+                         'pmra_error': [0.1], 'pmdec_error': [0.1], 'parallax_over_error': [1.0], 'phot_g_mean_mag': [18.0],
+                         'source_id': [2**62 + 12345], 'unreliable_astrometry': pd.array([None], dtype='boolean'), 'ruwe': [1.1]})
+    src = pd.DataFrame({'ra': [150.0, 151.0], 'dec': [60.0, 60.0], 'ztf_idx': [0, 1], 'ps1_idx': [-1, -1]})
+    out = ff.annotate_gaia(src, gaia)
+    assert out.gaia_source_id.dtype == 'Int64' and out.gaia_source_id[0] == 2**62 + 12345 and pd.isna(out.gaia_source_id[1])
+    assert out.gaia_ruwe.values[0] == pytest.approx(1.1) and np.isnan(out.gaia_ruwe.values[1])
+    assert pd.isna(out.gaia_unreliable_astrometry[0]) and np.isnan(out.gaia_bp.values[0])   # null flag stays null; absent column is missing
+    assert {o for _, o, _ in ff.GAIA_EXTRA} <= set(out.columns)
+
+
+def test_the_population_cut_warns_that_the_dr4_cuts_are_pending():
+    src = pd.DataFrame({c: [np.nan] for c in ('gaia_pmra', 'gaia_pmdec', 'gaia_pmra_err', 'gaia_pmdec_err', 'gaia_parallax_over_error', 'gaia_g')})
+    with pytest.warns(UserWarning, match='DR4-specific cuts are not implemented'):
+        ff.gaia_population_ok(src)

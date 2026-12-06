@@ -1,9 +1,10 @@
-"""Cache every field's Gaia DR3 table, the one Gaia table the filter reads (astrometry match and bright-star mask):
-`gaia_cache/<field>_gaia_dr3.parquet` (`filter_field.gaia_path`).
+"""Cut every field's Gaia DR4 table, the one Gaia table the filter reads (astrometry match and bright-star mask), from
+the DR4 mirror (`Downloading.gaia`): `gaia_cache/<field>_gaia_dr4.parquet` (`filter_field.gaia_path`). Run it where the
+mirror is (Cannon) and copy the tables to wherever the filter runs.
 
 The box is the union of the field's reference-image footprints (the r-band headers, any band where r is missing),
-padded by GAIA_PAD_DEG for the brightest stars' masks, and the query is the one the filter uses when a field has no
-table (`filter_field.fetch_gaia`). Fields with a table are skipped, so a rerun resumes.
+padded by GAIA_PAD_DEG for the brightest stars' masks, the same cut the filter makes when a field has no table
+(`filter_field.gaia_field`). Fields with a table are skipped, so a rerun resumes.
 
     python tools/prefetch_gaia.py                 # the whole footprint, in manifest order
     python tools/prefetch_gaia.py --fields 345 370
@@ -24,8 +25,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from Downloading import footprint  # noqa: E402
 from Extracting.utils import get_data_path  # noqa: E402
 from Extracting.ztf_products import product_dir  # noqa: E402
-from Source_Analysis.filter_field import BRIGHT_STAR_G_MAX, GAIA_PAD_DEG, fetch_gaia, field_box, gaia_path  # noqa: E402
-
+from Source_Analysis.filter_field import BRIGHT_STAR_G_MAX, GAIA_PAD_DEG, field_box, gaia_field, gaia_path  # noqa: E402
 
 
 def footprint_corners(field: int, ztf_dir: str) -> pd.DataFrame:
@@ -59,8 +59,7 @@ def main():
         if os.path.exists(out):
             continue
         box = field_box(footprint_corners(field, os.path.join(data_dir, 'ztf_data')), pad_deg=GAIA_PAD_DEG)
-        tab = fetch_gaia(*box)
-        tab.to_parquet(out + '.part'); os.replace(out + '.part', out)
+        tab = gaia_field(field, data_dir, box=box)
         print(f'GAIA_OK field {field}: box {tuple(round(x, 2) for x in box)} -> {len(tab):,} sources, '
               f'{int((tab.phot_g_mean_mag < BRIGHT_STAR_G_MAX).sum()):,} with G < {BRIGHT_STAR_G_MAX:g}', flush=True)
     print('GAIA_DONE', flush=True)

@@ -1,6 +1,6 @@
 #!/bin/bash
-# The Gaia DR4 variable-AGN crossmatch table (python -m Downloading.gaia_vari_agn): downloads vari_agn, takes positions
-# from the Gaia DR4 mirror, writes $LT_DATA/catalogs/gaia_vari_agn_slim.parquet. Rerun once the mirror is complete.
+# The Gaia DR4 variable-AGN table (python -m Downloading.gaia_vari_agn): downloads vari_agn, writes
+# $LT_DATA/catalogs/gaia_vari_agn_slim.parquet keyed by source_id. Needs no mirror, so it can also run on the Mac.
 #   sbatch jobs/build_gaia_vari_agn.sh
 #
 #SBATCH -J build_gaia_vari_agn

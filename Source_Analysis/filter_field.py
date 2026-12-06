@@ -833,101 +833,49 @@ def annotate_sigma(src: pd.DataFrame, envelopes: Dict[str, Dict[str, Envelope_KD
 
 # ----------------------------------------------------------------------------------------------- Gaia
 
-def _gaia_login():
-    """Log in to the Gaia archive with ~/vault credentials when available (anonymous queries have small result caps)."""
-    from astroquery.gaia import Gaia
-    try:
-        from Extracting.utils import get_credentials
-        user, password = get_credentials('gaia_login.txt')
-        if getattr(Gaia, '_TapPlus__user', None) is None:
-            Gaia.login(user=str(user), password=str(password))
-    except Exception as e:                                   # no credentials: fall back to anonymous, tiles stay small
-        print(f'Gaia login skipped ({e})')
-    return Gaia
-
-
-GAIA_COLUMNS = ('source_id, ra, dec, ref_epoch, parallax, parallax_over_error, pm, pmra, pmdec, pmra_error, pmdec_error, '
-                'astrometric_params_solved, ruwe, phot_g_mean_mag')
 GAIA_PAD_DEG = 0.4              # the field table reaches this far past the images: a G = 4 star's mask (3 R) is ~0.35 deg
+# The Gaia population cut below (`gaia_population_ok`) is still the rule tuned on DR3. DR4 is what the filter now
+# matches; its own cuts (proper-motion significance with pmra_pmdec_corr; Carnerero et al. 2026, arXiv:2612.02681)
+# are not designed yet, so every run says so.
+GAIA_CUTS_PENDING = ('Gaia DR4 is matched, but the population cut still applies the DR3-tuned rule (5-sigma proper '
+                     'motion above the Quaia limit, 5-sigma parallax); DR4-specific cuts are not implemented yet')
 
 
-def _gaia_tile(Gaia, ra0, ra1, dec0, dec1, cap: int, depth: int = 0) -> pd.DataFrame:
-    """One box of gaiadr3.gaia_source (GAIA_COLUMNS); split into four if the result hits the row cap (so a truncated
-    answer is never kept)."""
-    q = f'''SELECT TOP {cap} {GAIA_COLUMNS}
-            FROM gaiadr3.gaia_source WHERE ra >= {ra0} AND ra < {ra1} AND dec >= {dec0} AND dec < {dec1}'''
-    for attempt in range(3):
-        try:
-            tab = Gaia.launch_job_async(q).get_results().to_pandas(); break
-        except Exception as e:
-            if attempt == 2: raise
-            print(f'Gaia tile retry ({e})')
-    if len(tab) >= cap:
-        if depth > 6: raise RuntimeError('Gaia tile still at the row cap after 6 splits')
-        rm, dm = (ra0 + ra1) / 2, (dec0 + dec1) / 2
-        return pd.concat([_gaia_tile(Gaia, a0, a1, d0, d1, cap, depth + 1) for a0, a1 in ((ra0, rm), (rm, ra1)) for d0, d1 in ((dec0, dm), (dm, dec1))], ignore_index=True)
-    return tab
-
-
-def fetch_gaia(ra0: float, ra1: float, dec0: float, dec1: float, tile_deg: float = 1.0, cap: int = 500_000) -> pd.DataFrame:
-    """Every Gaia DR3 source in a sky box (GAIA_COLUMNS), in tiles of `tile_deg` (a whole-field query is truncated or
-    refused by the archive); a box across RA = 0 (ra0 < 0) is fetched in two pieces."""
-    Gaia = _gaia_login()
-    pieces = [(ra0 % 360, 360.0), (0.0, ra1)] if ra0 < 0 else [(ra0, ra1)]
-    tiles = []
-    for a0, a1 in pieces:
-        ra_edges = np.linspace(a0, a1, int(np.ceil((a1 - a0) / tile_deg)) + 1)
-        dec_edges = np.linspace(dec0, dec1, int(np.ceil((dec1 - dec0) / tile_deg)) + 1)
-        tiles += [_gaia_tile(Gaia, b0, b1, d0, d1, cap) for b0, b1 in zip(ra_edges[:-1], ra_edges[1:]) for d0, d1 in zip(dec_edges[:-1], dec_edges[1:])]
-    return pd.concat(tiles, ignore_index=True)
+# (Gaia DR4 column, output column, dtype): carried onto each matched object beside the columns the cuts read.
+GAIA_EXTRA = [('source_id', 'gaia_source_id', 'Int64'), ('parallax', 'gaia_parallax', 'float32'),
+              ('parallax_error', 'gaia_parallax_err', 'float32'), ('pmra_pmdec_corr', 'gaia_pmra_pmdec_corr', 'float32'),
+              ('ruwe', 'gaia_ruwe', 'float32'), ('astrometric_excess_noise', 'gaia_astrometric_excess_noise', 'float32'),
+              ('astrometric_params', 'gaia_astrometric_params', 'Int32'),
+              ('visibility_periods_used', 'gaia_visibility_periods_used', 'Int32'),
+              ('unreliable_astrometry', 'gaia_unreliable_astrometry', 'boolean'),
+              ('unreliable_g_photometry', 'gaia_unreliable_g_photometry', 'boolean'), ('blended', 'gaia_blended', 'Int32'),
+              ('phot_bp_mean_mag', 'gaia_bp', 'float32'), ('phot_rp_mean_mag', 'gaia_rp', 'float32'),
+              ('classprob_dsc_combmod_quasar', 'gaia_classprob_quasar', 'float32'),
+              ('classprob_dsc_combmod_galaxy', 'gaia_classprob_galaxy', 'float32'),
+              ('classprob_dsc_combmod_star', 'gaia_classprob_star', 'float32')]
 
 
 def gaia_path(field_id: int, data_dir: Optional[str] = None) -> str:
-    """The field's Gaia DR3 table: `gaia_cache/<field>_gaia_dr3.parquet`."""
-    return os.path.join(data_dir or get_data_path(), 'gaia_cache', f'{int(field_id):06d}_gaia_dr3.parquet')
+    """The field's Gaia DR4 table: `gaia_cache/<field>_gaia_dr4.parquet`."""
+    return os.path.join(data_dir or get_data_path(), 'gaia_cache', f'{int(field_id):06d}_gaia_dr4.parquet')
 
 
 def gaia_field(field_id: int, data_dir: Optional[str] = None, box: Optional[Tuple[float, float, float, float]] = None) -> pd.DataFrame:
-    """The field's Gaia DR3 table (`gaia_path`), the one Gaia table the filter reads: the astrometry match
-    (`annotate_gaia`) and the bright-star mask (`bright_stars`) both come from it. Without a cache it is fetched over
-    `box` = (ra0, ra1, dec0, dec1) and cached (`tools/prefetch_gaia.py` fills it ahead for the footprint)."""
+    """The field's Gaia DR4 table (`gaia_path`), the one Gaia table the filter reads: the astrometry match
+    (`annotate_gaia`) and the bright-star mask (`bright_stars`) both come from it. Without one it is cut from the
+    DR4 mirror (`Downloading.gaia.read_box`) over `box` = (ra0, ra1, dec0, dec1) and kept; the mirror lives on Cannon,
+    so elsewhere copy the table over (`tools/prefetch_gaia.py` cuts every field's)."""
     path = gaia_path(field_id, data_dir)
     if not os.path.exists(path):
-        standin = gaia_standin(field_id, data_dir)
-        if standin is not None:
-            warnings.warn(f'field {field_id}: no Gaia DR3 table ({path}); using the local stand-in (`gaia_standin`) '
-                          f'until tools/prefetch_gaia.py fills it')
-            return standin
-        if box is None:
-            raise FileNotFoundError(f'no Gaia table for field {field_id}: {path} (run tools/prefetch_gaia.py)')
+        from Downloading import gaia as mirror
+        mirror_dir = os.path.join(data_dir or get_data_path(), 'gaia_dr4')
+        if box is None or not os.path.isdir(mirror_dir):
+            raise FileNotFoundError(f'no Gaia DR4 table for field {field_id}: {path} (cut it where the mirror is with '
+                                    f'tools/prefetch_gaia.py, then copy it here)')
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        tab = fetch_gaia(*box)
+        tab = mirror.read_box(*box, out=mirror_dir)
         tab.to_parquet(path + '.part'); os.replace(path + '.part', path)
     return pd.read_parquet(path)
-
-
-def gaia_standin(field_id: int, data_dir: Optional[str] = None) -> Optional[pd.DataFrame]:
-    """A stand-in for the field's Gaia DR3 table from the older local caches, or None without them: the DR3
-    astrometry table (`gaia_cache/<field>.parquet` or `.ecsv`: positions, proper motions, parallax S/N, ref_epoch; no G)
-    with G from the DR2 G < 16 table (`<field>_bright_G16_dr2.parquet`) where a DR2 star lies within 1", and the DR2
-    stars with no astrometry row added (no proper motion; DR2's epoch). G is missing below G = 16, where the proper-
-    motion check then has no Quaia limit (`gaia_population_ok`: the significance alone decides) and nothing is masked."""
-    base = os.path.join(data_dir or get_data_path(), 'gaia_cache', f'{int(field_id):06d}')
-    if os.path.exists(base + '.parquet'):
-        astro = pd.read_parquet(base + '.parquet')
-    elif os.path.exists(base + '.ecsv'):
-        from astropy.table import Table
-        astro = Table.read(base + '.ecsv', format='ascii.ecsv').to_pandas()
-    else:
-        return None
-    astro = astro.reset_index(drop=True).assign(phot_g_mean_mag=np.nan)
-    if os.path.exists(base + '_bright_G16_dr2.parquet'):
-        dr2 = pd.read_parquet(base + '_bright_G16_dr2.parquet', columns=['ra', 'dec', 'phot_g_mean_mag'])
-        d, j = cKDTree(sky_xyz(astro.ra.values, astro.dec.values)).query(sky_xyz(dr2.ra.values, dr2.dec.values))
-        hit = chord_to_arcsec(d) < 1.0
-        astro.loc[j[hit], 'phot_g_mean_mag'] = dr2.phot_g_mean_mag.values[hit]
-        astro = pd.concat([astro, dr2[~hit].assign(ref_epoch=2015.5)], ignore_index=True)
-    return astro
 
 
 def gaia_positions(gaia: pd.DataFrame, epoch) -> Tuple[np.ndarray, np.ndarray]:
@@ -948,13 +896,14 @@ def position_epoch(src: pd.DataFrame) -> np.ndarray:
 
 
 def annotate_gaia(src: pd.DataFrame, gaia: pd.DataFrame, max_arcsec: float = GAIA_MATCH_ARCSEC) -> pd.DataFrame:
-    """Nearest Gaia DR3 source within `max_arcsec`, with Gaia moved to the epoch of each object's position
+    """Nearest Gaia DR4 source within `max_arcsec`, with Gaia moved to the epoch of each object's position
     (`position_epoch`): a ZTF object sits where the star was around 2021, a PS1-only object where it was around 2012,
     and a star at 200 mas/yr is 1.8" from one to the other (on field 860, 49 PS1-only stars reached the candidates
     this way while Gaia was moved to 2021 for every object). Columns `gaia_sep_arcsec`, `gaia_g` (its G magnitude),
-    `gaia_pm`, `gaia_pmra`, `gaia_pmdec`, `gaia_pmra_err`, `gaia_pmdec_err` (mas/yr) and `gaia_parallax_over_error`
-    (the Gaia cache holds the ratio, not the parallax); NaN without a match or without that quantity. The
-    significances the population cut uses are computed from these (`gaia_pm_significance`)."""
+    `gaia_pm`, `gaia_pmra`, `gaia_pmdec`, `gaia_pmra_err`, `gaia_pmdec_err` (mas/yr) and `gaia_parallax_over_error`,
+    which the population cut reads (`gaia_pm_significance`), and the rest of the match's row as GAIA_EXTRA names it:
+    `gaia_source_id` (the DR4 source_id, which the enrichment joins Gaia's DR4 tables on), parallax, pmra_pmdec_corr,
+    RUWE, BP/RP, DSC class probabilities and quality flags. Missing without a match or without that quantity."""
     xyz, epoch = sky_xyz(src.ra.values, src.dec.values), position_epoch(src)
     idx, sep = np.zeros(len(src), int), np.full(len(src), np.inf)
     ztf, ps1 = np.flatnonzero(src.ztf_idx.values >= 0), np.flatnonzero(src.ztf_idx.values < 0)
@@ -968,12 +917,22 @@ def annotate_gaia(src: pd.DataFrame, gaia: pd.DataFrame, max_arcsec: float = GAI
         best = d.argmin(axis=1)
         idx[ps1], sep[ps1] = cand[np.arange(len(ps1)), best], d[np.arange(len(ps1)), best]
     ok = sep <= max_arcsec
-    take = lambda col: np.where(ok, gaia[col].values[idx], np.nan).astype(np.float32) if len(gaia) else np.full(len(src), np.nan, np.float32)
+    def take(col: str, dtype='float32'):
+        """The matched Gaia row's `col` per object; missing without a match, or if the table lacks the column. Integers
+        and flags stay exact (nullable dtypes): a source_id through float32 would be another source's."""
+        if not len(gaia) or col not in gaia:
+            return np.full(len(src), np.nan, np.float32) if dtype == 'float32' else pd.array([pd.NA] * len(src), dtype=dtype)
+        if dtype == 'float32':
+            return np.where(ok, gaia[col].values[idx].astype(float), np.nan).astype(np.float32)
+        out = pd.array(gaia[col].values[idx], dtype=dtype)
+        out[~ok] = pd.NA
+        return out
     return _attach(src, {'gaia_sep_arcsec': np.where(ok, sep, np.nan).astype(np.float32),
-                         'gaia_g': take('phot_g_mean_mag') if 'phot_g_mean_mag' in gaia else np.full(len(src), np.nan, np.float32),
+                         'gaia_g': take('phot_g_mean_mag'),
                          'gaia_pm': take('pm'), 'gaia_pmra': take('pmra'), 'gaia_pmdec': take('pmdec'),
                          'gaia_pmra_err': take('pmra_error'), 'gaia_pmdec_err': take('pmdec_error'),
-                         'gaia_parallax_over_error': take('parallax_over_error')})
+                         'gaia_parallax_over_error': take('parallax_over_error'),
+                         **{out: take(col, dtype) for col, out, dtype in GAIA_EXTRA}})
 
 
 def gaia_pm_significance(src: pd.DataFrame) -> np.ndarray:
@@ -1000,6 +959,7 @@ def gaia_population_ok(src: pd.DataFrame) -> Tuple[np.ndarray, np.ndarray]:
     errors are ~0.1-0.3 mas/yr at G 18-19 (e.g. AT2017dm, 1.3 mas/yr at 5.3 sigma), while real stars at these
     magnitudes move by several mas/yr or more. Without a Gaia G the significance alone decides. A parallax counts at
     GAIA_NSIGMA."""
+    warnings.warn(GAIA_CUTS_PENDING)
     pm = np.hypot(src.gaia_pmra.values.astype(float), src.gaia_pmdec.values.astype(float))
     g = src['gaia_g'].values.astype(float) if 'gaia_g' in src else np.full(len(src), np.nan)
     lim = quaia_pm_limit(g)
@@ -1021,7 +981,7 @@ def bright_star_radius(g: np.ndarray) -> np.ndarray:
 def bright_stars(field_id: int, data_dir: Optional[str] = None, box: Optional[Tuple[float, float, float, float]] = None,
                  gaia: Optional[pd.DataFrame] = None) -> pd.DataFrame:
     """Gaia stars with G < BRIGHT_STAR_G_MAX over the field (`ra`, `dec`, `phot_g_mean_mag`), from the field's Gaia
-    DR3 table (`gaia_field`, or `gaia` if given), moved to GAIA_OBS_EPOCH by their proper motions (`gaia_positions`), where
+    DR4 table (`gaia_field`, or `gaia` if given), moved to GAIA_OBS_EPOCH by their proper motions (`gaia_positions`), where
     the ZTF images saw them: a fast star's spike strips (SPIKE_WIDTH_ARCSEC wide) would
     otherwise miss its bleed column (field 860: a G 7.3 star at 419 mas/yr is 2" off)."""
     gaia = gaia_field(field_id, data_dir, box) if gaia is None else gaia

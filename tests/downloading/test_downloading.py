@@ -38,13 +38,37 @@ def test_the_footprint_on_disk_has_g_and_r_for_every_field():
     assert all({'g', 'r'} <= b for b in bands) and len(quadrants) == len(quadrants.drop_duplicates(['field', 'ccdid', 'qid', 'band']))
 
 
-def test_vari_agn_build_takes_positions_and_g_from_the_mirror_and_prefixes_the_rest(tmp_path):
+def test_vari_agn_build_keeps_every_source_keyed_by_id_and_prefixed(tmp_path):
     from Downloading import gaia_vari_agn
-    (tmp_path / 'vari' / 'region=1').mkdir(parents=True); (tmp_path / 'mirror' / 'dataset' / 'region=1').mkdir(parents=True)
-    pd.DataFrame({'source_id': [1, 2, 3], **{c: [0.1, 0.2, 0.3] for c in gaia_vari_agn.VARIABILITY}}).to_parquet(tmp_path / 'vari' / 'region=1' / 'a.parquet')
-    pd.DataFrame({'source_id': [2, 3, 4], 'ra': [10.0, 11.0, 12.0], 'dec': [5.0, 6.0, 7.0], 'phot_g_mean_mag': [19.0, 20.0, 21.0],
-                  'pm': 0.0}).to_parquet(tmp_path / 'mirror' / 'dataset' / 'region=1' / 'b.parquet')
-    slim = gaia_vari_agn.build(str(tmp_path / 'vari'), str(tmp_path / 'mirror'), str(tmp_path / 'slim.parquet'))
-    assert slim.gaia_vari_agn_source_id.tolist() == [2, 3]                    # 1 is outside the mirror, 4 is no variable AGN
-    assert slim.ra.tolist() == [10.0, 11.0] and slim.gaia_vari_agn_g.tolist() == [19.0, 20.0]
-    assert set(slim.columns) == {'ra', 'dec', 'gaia_vari_agn_source_id', 'gaia_vari_agn_g', *(f'gaia_vari_agn_{c}' for c in gaia_vari_agn.VARIABILITY)}
+    (tmp_path / 'vari' / 'region=1').mkdir(parents=True)
+    pd.DataFrame({'source_id': [1, 2**62 + 3], **{c: [0.1, 0.2] for c in gaia_vari_agn.VARIABILITY}}).to_parquet(tmp_path / 'vari' / 'region=1' / 'a.parquet')
+    slim = gaia_vari_agn.build(str(tmp_path / 'vari'), str(tmp_path / 'slim.parquet'))
+    assert slim.gaia_vari_agn_source_id.tolist() == [1, 2**62 + 3]
+    assert set(slim.columns) == {'gaia_vari_agn_source_id', *(f'gaia_vari_agn_{c}' for c in gaia_vari_agn.VARIABILITY)}
+
+
+def test_vari_agn_matches_by_gaia_source_id_in_input_order(tmp_path, monkeypatch):
+    from Source_Analysis.catalogs import gaia_vari_agn as cat
+    path = tmp_path / 'slim.parquet'
+    pd.DataFrame({'gaia_vari_agn_source_id': [5, 2**62 + 3], 'gaia_vari_agn_qso_variability': [0.5, 0.9]}).to_parquet(path)
+    monkeypatch.setattr(cat, 'CATALOG_PARQUET', path); cat.load_catalog.cache_clear()
+    out = cat.match_ids([2**62 + 3, None, 7, 5])
+    cat.load_catalog.cache_clear()
+    assert out.gaia_vari_agn_matched.tolist() == [True, False, False, True]
+    assert out.gaia_vari_agn_source_id[0] == 2**62 + 3 and out.gaia_vari_agn_qso_variability.tolist()[3] == 0.5
+    assert out.gaia_vari_agn_source_id.isna().tolist() == [False, True, True, False]
+
+
+def test_enrichment_joins_a_keyed_catalog_on_the_table_column_and_warns_without_it(tmp_path, monkeypatch, capsys):
+    from astropy.table import MaskedColumn, Table
+    from Source_Analysis import enrich_combined_tabs as enrich
+    from Source_Analysis.catalogs import gaia_vari_agn as cat
+    path = tmp_path / 'slim.parquet'
+    pd.DataFrame({'gaia_vari_agn_source_id': [11], 'gaia_vari_agn_qso_variability': [0.5]}).to_parquet(path)
+    monkeypatch.setattr(cat, 'CATALOG_PARQUET', path); cat.load_catalog.cache_clear()
+    t = Table({'ra': [1.0, 2.0], 'dec': [1.0, 2.0], 'gaia_source_id': MaskedColumn([11, 11], mask=[False, True], dtype=np.int64)})
+    out = enrich.crossmatch_columns(t['ra'], t['dec'], catalogs=['gaia_vari_agn'], table=t)
+    assert out.gaia_vari_agn_matched.tolist() == [True, False]                          # a masked id never matches
+    out = enrich.crossmatch_columns(t['ra'], t['dec'], catalogs=['gaia_vari_agn'], table=Table({'ra': [1.0], 'dec': [1.0]}))
+    cat.load_catalog.cache_clear()
+    assert out.gaia_vari_agn_matched.tolist() == [False] and 'WARNING: no gaia_source_id' in capsys.readouterr().out

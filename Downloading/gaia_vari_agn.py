@@ -1,12 +1,12 @@
-"""The Gaia DR4 catalogue of variable AGNs (Carnerero et al. 2026, arXiv:2612.02681) as a slim crossmatch table.
+"""The Gaia DR4 catalogue of variable AGNs (Carnerero et al. 2026, arXiv:2612.02681) as a slim table keyed by source_id.
 
-ESA publishes `vari_agn` without positions: one row per Gaia source with its variability parameters. Positions and
-G come from our Gaia DR4 mirror (`Downloading.gaia`), so the table covers the footprint, as far as the mirror does.
+ESA publishes `vari_agn` without positions: one row per Gaia source with its variability parameters. None are needed:
+the filter records each object's Gaia DR4 match (`gaia_source_id`), and the enrichment joins this table on it.
 
-    python -m Downloading.gaia_vari_agn      # download vari_agn, attach positions, write the slim table
+    python -m Downloading.gaia_vari_agn      # download vari_agn (187 MB), write the slim table (whole sky)
 
-Run it where the mirror is (Cannon). It writes <data>/catalogs/gaia_vari_agn_slim.parquet, which the enrichment reads
-from Data/catalogs/ on the machine that builds the site.
+It writes <data>/catalogs/gaia_vari_agn_slim.parquet, which the enrichment reads from Data/catalogs/ on the machine
+that builds the site; it needs no mirror, so it can run there.
 """
 import glob
 import io
@@ -14,10 +14,9 @@ import os
 import time
 
 import pandas as pd
-import pyarrow.parquet as pq
 import requests
 
-from Downloading.gaia import RETRY_WAITS_S, out_dir as mirror_dir
+from Downloading.gaia import RETRY_WAITS_S
 from Extracting.utils import get_data_path
 
 BULK = 'https://gaia-dr4.eu-1.cdn77-storage.com/Gaia/gdr4/Variability/VariAgn/'
@@ -26,7 +25,7 @@ PREFIX = 'gaia_vari_agn'
 
 
 def raw_dir() -> str:
-    return os.path.join(mirror_dir(), 'vari_agn')
+    return os.path.join(get_data_path(), 'gaia_dr4', 'vari_agn')
 
 
 def slim_path() -> str:
@@ -60,28 +59,22 @@ def download(out: str) -> None:
     print(f'vari_agn: {len(sizes)} files in {out}', flush=True)
 
 
-def build(vari_agn: str, mirror: str, out_path: str) -> pd.DataFrame:
-    """The slim table: every vari_agn source the mirror holds, with its position, G and VARIABILITY; columns prefixed
-    with PREFIX except ra, dec (the matcher's contract)."""
-    agn = pd.concat([pd.read_parquet(f, columns=['source_id', *VARIABILITY])
-                     for f in sorted(glob.glob(os.path.join(vari_agn, '*', '*.parquet')))], ignore_index=True)
-    wanted = set(agn.source_id)
-    located = []
-    for f in sorted(glob.glob(os.path.join(mirror, 'dataset', '*', '*.parquet'))):
-        rows = pd.read_parquet(f, columns=['source_id', 'ra', 'dec', 'phot_g_mean_mag'])
-        located.append(rows[rows.source_id.isin(wanted)])
-    slim = agn.merge(pd.concat(located, ignore_index=True), on='source_id')
-    slim = slim.rename(columns={'phot_g_mean_mag': 'g'})
-    slim = slim.rename(columns={c: f'{PREFIX}_{c}' for c in slim.columns if c not in ('ra', 'dec')})
+def build(vari_agn: str, out_path: str) -> pd.DataFrame:
+    """The slim table: every vari_agn source with VARIABILITY, columns prefixed with PREFIX (source_id included)."""
+    slim = pd.concat([pd.read_parquet(f, columns=['source_id', *VARIABILITY])
+                      for f in sorted(glob.glob(os.path.join(vari_agn, '*', '*.parquet')))], ignore_index=True)
+    if slim.source_id.duplicated().any():
+        raise ValueError('vari_agn lists a source_id twice')
+    slim = slim.rename(columns={c: f'{PREFIX}_{c}' for c in slim.columns})
     os.makedirs(os.path.dirname(out_path), exist_ok=True)
     slim.to_parquet(out_path + '.part', compression='zstd', index=False); os.replace(out_path + '.part', out_path)
-    print(f'{len(agn):,} variable AGNs in vari_agn; {len(slim):,} located in the mirror -> {out_path}', flush=True)
+    print(f'{len(slim):,} variable AGNs -> {out_path}', flush=True)
     return slim
 
 
 def main():
     download(raw_dir())
-    build(raw_dir(), mirror_dir(), slim_path())
+    build(raw_dir(), slim_path())
 
 
 if __name__ == '__main__':
