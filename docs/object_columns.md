@@ -153,8 +153,8 @@ values. An object matched in no band falls back to the PS1 rows with no g, r, i 
 | `{b}_ps1_nDetections_band` | N (`ng`, `nr`, `ni`): single-exposure detections in band b of the entry band b comes from |
 | `{b}_ps1_n_stack_det`, `{b}_ps1_n_single` | that entry's `{b}_n_stack_det` and `{b}_n_single` (0 without a PS1 row): its detections in b over all its stack rows and merged objIDs |
 | `{b}_ps1_detected` | not forced photometry |
-| `{b}_ps1_psf`, `{b}_ps1_psf_err` | N (`PSFMag`, `PSFMagErr`) |
-| `{b}_ps1_kron`, `{b}_ps1_kron_err` | N (`KronMag`, `KronMagErr`) |
+| `{b}_ps1_psf`, `{b}_ps1_psf_err` | N (`PSFMag`); the magnitude error 2.5/ln10 × `PSFMagErr` (`ps1_stack.mag_err`: PS1 writes 1/(S/N) there) |
+| `{b}_ps1_kron`, `{b}_ps1_kron_err` | N (`KronMag`); the magnitude error 2.5/ln10 × `KronMagErr` (as for PSF) |
 | `{b}_ps1_flux`, `{b}_ps1_flux_err` | N (`PSFFlux`, `PSFFluxErr`) |
 | `{b}_ps1_kron_rad` | N (`KronRad`) |
 | `{b}_ps1_psfQfPerfect` | N |

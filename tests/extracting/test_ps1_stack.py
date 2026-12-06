@@ -148,6 +148,12 @@ def test_a_row_missing_a_band_is_neither_primary_nor_the_bands_photometry_source
     assert not out.loc[1, 'g_detected']
 
 
+def test_ps1s_magnitude_error_is_one_over_snr_and_becomes_a_magnitude_error():
+    flux, flux_err = 1e-5, 1e-6                                                    # S/N 10: PS1 writes PSFMagErr = 0.1
+    e = ps1_stack.mag_err(np.array([flux_err / flux, -999.0, np.nan]))
+    assert np.isclose(e[0], 2.5 / np.log(10) / 10) and np.isnan(e[1]) and np.isnan(e[2])   # 0.1086 mag, as ZTF's would be
+
+
 def test_a_band_prefers_the_row_measured_on_that_bands_primary_stack():
     # neither row is PS1's adopted measurement and both are forced in g and r: the tie-break is primary in THAT band
     prim_g = dict(**FORCED, infoFlag3=STACK_PRIMARY)

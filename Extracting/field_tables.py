@@ -609,7 +609,9 @@ def merge_tables(bands: Dict[str, pd.DataFrame], obj: pd.DataFrame, ps1: pd.Data
         cols[f'{b}_ps1_detected'] = from_ps1(ps1[f'{b}_detected'].values.astype(bool), False)
         for c in ('n_stack_det', 'n_single'):                              # that entry's detections in b, over all its rows and objIDs
             cols[f'{b}_ps1_{c}'] = from_ps1(ps1[f'{b}_{c}'].values.astype(np.int32), 0)
-        for kind, col in (('psf', 'PSFMag'), ('psf_err', 'PSFMagErr'), ('kron', 'KronMag'), ('kron_err', 'KronMagErr'),
+        for kind, col in (('psf_err', 'PSFMagErr'), ('kron_err', 'KronMagErr')):     # PS1 writes 1/(S/N): as magnitude errors, like ZTF's
+            cols[f'{b}_ps1_{kind}'] = from_ps1(ps1_stack.mag_err(ps1[f'{b}{col}'].values), np.nan)
+        for kind, col in (('psf', 'PSFMag'), ('kron', 'KronMag'),
                           ('flux', 'PSFFlux'), ('flux_err', 'PSFFluxErr'), ('kron_rad', 'KronRad'), ('psfQfPerfect', 'psfQfPerfect'), ('psfChiSq', 'psfChiSq'), ('sky', 'sky')):
             cols[f'{b}_ps1_{kind}'] = from_ps1(ps1[f'{b}{col}'].values, np.nan)
         for col in ('infoFlag', 'infoFlag2', 'infoFlag3'):                        # infoFlag3: STACK_PRIMARY, STACK_PHOT_SRC of the band's row

@@ -71,6 +71,7 @@ FORCED = 4                              # infoFlag2 bit: measured at a position 
 STACK_PRIMARY = 0x00010000              # infoFlag3 bit: this stack measurement is in the primary skycell
 STACK_PHOT_SRC = 0x00020000             # infoFlag3 bit: this measurement supplied the stack photometry
 MISSING = -999                          # PSPS's no-value marker, in float and integer columns (see the module docstring)
+MAG_PER_INV_SNR = 2.5 / np.log(10)      # dm = 2.5/ln(10) sigma_F/F: a magnitude error per unit 1/(S/N) (`mag_err`)
 MERGE_ARCSEC = 0.5                      # PS1 objects this close are one source its database split in two (PS1 itself groups detections within 1"; stack seeing ~1.1"): field 860 has 2,342 such pairs, often one with the g, r, i stack photometry and one with none
 
 
@@ -200,6 +201,15 @@ def count(values, fill: float = np.nan) -> np.ndarray:
     """A PS1 count column (`nFrames`, `nStackDetections`, `nDetections`, `ng`, ...) as floats, `fill` where missing."""
     v = np.asarray(values)
     return np.where(is_missing(v), fill, v.astype(float))
+
+
+def mag_err(values) -> np.ndarray:
+    """PS1's `PSFMagErr` / `KronMagErr` as a magnitude error. psphot writes 1/(S/N) = sigma_F/F there (IPP
+    psModules/src/objects/pmSourcePhotometry.c: `psfMagErr = 1.0 / SN`, and `psfFluxErr = psfFlux * psfMagErr`), not
+    the magnitude error dm = 2.5/ln(10) sigma_F/F = MAG_PER_INV_SNR sigma_F/F that ZTF's catalogue and our own Kron
+    photometry report. MISSING and NaN stay NaN."""
+    v = np.asarray(values, float)
+    return np.where(is_missing(v), np.nan, MAG_PER_INV_SNR * v)
 
 
 def _missing_to_nan(rows: pd.DataFrame) -> pd.DataFrame:
