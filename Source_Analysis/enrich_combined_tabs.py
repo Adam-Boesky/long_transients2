@@ -95,6 +95,7 @@ def crossmatch_columns(
             frame = module.match_ids(key_values(table, module.KEY) if table is not None else [None] * len(ra))
         else:
             frame = module.cone_search_many(ra, dec, radius_arcsec=radius)
+        frame = frame.rename(columns=lambda c: c if c.startswith(f'{name}_') else f'{name}_{c}')   # every catalogue column carries its name, so none can clobber the table's own
         n = int(frame[f'{name}_matched'].sum())
         print(f'  {name:6s} {n:6,} / {len(frame):,} matched')
         frames.append(frame)

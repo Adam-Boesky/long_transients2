@@ -72,3 +72,17 @@ def test_enrichment_joins_a_keyed_catalog_on_the_table_column_and_warns_without_
     out = enrich.crossmatch_columns(t['ra'], t['dec'], catalogs=['gaia_vari_agn'], table=Table({'ra': [1.0], 'dec': [1.0]}))
     cat.load_catalog.cache_clear()
     assert out.gaia_vari_agn_matched.tolist() == [False] and 'WARNING: no gaia_source_id' in capsys.readouterr().out
+
+
+def test_a_catalogues_unprefixed_columns_get_its_prefix_and_never_clobber_the_table(tmp_path, monkeypatch):
+    from astropy.table import Table
+    from Source_Analysis import enrich_combined_tabs as enrich
+    from Source_Analysis.catalogs import gaia_vari_agn as cat
+    path = tmp_path / 'slim.parquet'
+    pd.DataFrame({'gaia_vari_agn_source_id': [11], 'ra': [99.0], 'dec': [-9.0]}).to_parquet(path)   # an older table with bare positions
+    monkeypatch.setattr(cat, 'CATALOG_PARQUET', path); cat.load_catalog.cache_clear()
+    t = Table({'ra': [1.0], 'dec': [2.0], 'gaia_source_id': np.array([11])})
+    out = enrich.crossmatch_columns(t['ra'], t['dec'], catalogs=['gaia_vari_agn'], table=t)
+    cat.load_catalog.cache_clear()
+    assert 'ra' not in out.columns and 'dec' not in out.columns
+    assert out.gaia_vari_agn_ra.tolist() == [99.0] and out.gaia_vari_agn_dec.tolist() == [-9.0]
