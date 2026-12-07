@@ -140,17 +140,18 @@ def test_an_in_both_object_drops_its_d_u_bands_and_keeps_d_l_bands_beside_a_sing
     assert z != src.loc['6', 'g_ztf_rec75_limit'] or np.isnan(z)
 
 
-def test_an_in_pstarr_object_needs_two_ps1_stack_detections_and_in_both_does_not():
-    rows = {'in_pstarr, 1 detection': object_row('---', 'DDD', 1), 'in_pstarr, 2 detections': object_row('---', 'DDD', 2),
+def test_an_in_pstarr_object_needs_two_ps1_stack_detections_four_without_a_ztf_match_and_in_both_none():
+    rows = {'in_pstarr, ZTF match, 1 detection': object_row('LLL', 'DDD', 1), 'in_pstarr, ZTF match, 2 detections': object_row('LLL', 'DDD', 2),
+            'in_pstarr, no ZTF, 3 detections': object_row('---', 'DDD', 3), 'in_pstarr, no ZTF, 4 detections': object_row('---', 'DDD', 4),
             'in_both, 1 detection': object_row('DDD', 'DDD', 1), 'in_both, 2 detections': object_row('DDD', 'DDD', 2),
             'in_ztf, 1 detection': object_row('DDD', 'LLL', 1)}
     s = ff.assign_catalogs(pd.DataFrame(list(rows.values()), index=list(rows)), OFF)
     def survivors(catalog):
         wf = ff.run_branch(s, catalog, OFF)[1]
         return sum(wf.mask(LAST_CONFIDENT(wf))[b] for b in BANDS) > 0
-    assert list(survivors(2)) == [False, True, False, False, False]
-    assert list(survivors(0)) == [False, False, True, True, False]                  # in_both: ZTF vouches for it, no stack-detection test
-    assert list(survivors(1)) == [False, False, False, False, True]                  # in_ztf: the PS1 side is a limit, no stack test
+    assert list(survivors(2)) == [False, True, False, True, False, False, False]    # PS1 alone vouches without a ZTF match: 4 stacks
+    assert list(survivors(0)) == [False, False, False, False, True, True, False]    # in_both: ZTF vouches for it, no stack-detection test
+    assert list(survivors(1)) == [False, False, False, False, False, False, True]   # in_ztf: the PS1 side is a limit, no stack test
 
 
 def test_a_bright_star_mask_makes_the_ztf_side_unusable_only_when_the_mask_is_on():
@@ -298,7 +299,7 @@ def test_isolation_cut_removes_in_pstarr_objects_with_any_other_object_within_3_
     rows = {'in_ztf, other at 2"': {**object_row('DDD', '---'), 'nearest_other_arcsec': 2.0},
             'in_ztf, other at 0.5"': {**object_row('DDD', '---'), 'nearest_other_arcsec': 0.5},
             'in_ztf, other at 5"': {**object_row('DDD', '---'), 'nearest_other_arcsec': 5.0},
-            'in_pstarr, other at 2"': {**object_row('---', 'DDD'), 'nearest_other_arcsec': 2.0},
+            'in_pstarr, other at 2"': {**object_row('---', 'DDD', 4), 'nearest_other_arcsec': 2.0},     # 4 stacks: passes the no-ZTF-match test
             'in_both, other at 2"': {**object_row('DDD', 'DDD'), 'nearest_other_arcsec': 2.0}}
     s = ff.assign_catalogs(pd.DataFrame(list(rows.values()), index=list(rows)), OFF)
     alive = lambda catalog, iso: list(sum(ff.cut_bands(s, catalog, OFF.replace(isolation_arcsec=iso))[0].mask(-1)[b] for b in BANDS) > 0)
@@ -838,3 +839,16 @@ def test_the_population_cut_warns_that_the_dr4_cuts_are_pending():
     src = pd.DataFrame({c: [np.nan] for c in ('gaia_pmra', 'gaia_pmdec', 'gaia_pmra_err', 'gaia_pmdec_err', 'gaia_parallax_over_error', 'gaia_g')})
     with pytest.warns(UserWarning, match='DR4-specific cuts are not implemented'):
         ff.gaia_population_ok(src)
+
+def test_a_seeded_ztf_kron_is_a_ztf_measurement_of_an_extended_object_only():
+    def seeded(row, on=True):
+        for b in ('g', 'r'):                                       # no DAOPhot detection in g, r: the builder's Kron at the position
+            row.update({f'{b}_ztf_kron': 19.0, f'{b}_ztf_kron_err': 0.1, f'{b}_ztf_kron_seeded': on})
+        row['i_ztf_kron_seeded'] = False
+        return row
+    rows = {'extended, seeded': seeded(_extended(object_row('UUD', 'DDD'))),
+            'extended, not seeded': seeded(_extended(object_row('UUD', 'DDD')), on=False),
+            'point, seeded': seeded(object_row('UUD', 'DDD'))}
+    s = ff.assign_catalogs(pd.DataFrame(list(rows.values()), index=list(rows)), OFF)
+    assert list(s.g_ztf_status) == ['D', 'U', 'U'] and list(s.r_ztf_status) == ['D', 'U', 'U']   # a point source is judged on PSF
+    assert list(s.catalog) == [0, -1, -1]          # measured in ZTF: in_both; else one two-sided band beside U/D bands: not comparable

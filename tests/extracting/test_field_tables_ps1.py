@@ -235,3 +235,24 @@ def test_merge_bands_gives_the_kept_detection_the_band_slot_and_still_attaches_a
     assert (lone.g_idx, lone.i_idx) == (-1, -1) and len(o) == 3
     plain = ft.merge_bands({'g': g, 'r': r, 'i': i})                         # without `kept`: the nearer r row
     assert plain[plain.g_idx == 0].r_idx.iloc[0] == 0
+
+
+def test_kron_pass_seeds_a_ps1_matched_object_in_the_bands_ztf_did_not_detect_it_in(monkeypatch):
+    # object 0: detected in g only, matched to PS1; 1: detected in g only, unmatched; 2: detected in every band, matched
+    obj = pd.DataFrame({'ra': [1.0, 2.0, 3.0], 'dec': 0.0, 'g_idx': [0, 1, 2], 'r_idx': [-1, -1, 0], 'i_idx': [-1, -1, 0],
+                        **{f'{b}_{c}': 1 for b in 'gri' for c in ('ccd', 'qid')}})
+    bands = {b: pd.DataFrame({'ra': obj.ra.values[obj[f'{b}_idx'] >= 0], 'ccd': 1, 'qid': 1}) for b in 'gri'}
+    images = [(b, 1, 1) for b in 'gri']
+    monkeypatch.setattr(ft, '_image_rows', lambda field, bands_, data_dir: (images, {im: np.arange(len(bands[im[0]])) for im in images}))
+    seen = {}
+    def fake_job(args):                                            # every catalog row Kron 20, every extra position 21
+        field, ccd, qid, b, data_dir, seeds, xra, xdec, stars, overwrite = args
+        seen[b] = list(xra)
+        row = lambda m, n: pd.DataFrame({**{c: np.full(n, m) for c in [*ft.KRON_COLS.values(), *ft.KRON_EXTRA]}, 'zkron_culled': np.zeros(n, bool)})
+        return row(20.0, len(seeds)), row(21.0, len(xra))
+    monkeypatch.setattr(ft, '_kron_job', fake_job)
+    out, seeded = ft.kron_pass(860, bands, obj, pd.DataFrame({'ztf_obj': [0, 2]}), stars=None,
+                               kept={b: np.ones(len(bands[b]), bool) for b in 'gri'}, kept_images=[np.ones(len(bands[b]), bool) for b, _, _ in images])
+    assert seen == {'g': [], 'r': [1.0], 'i': [1.0]}               # only the matched object, only where it has no detection
+    assert list(seeded['r'].index) == [0] and seeded['r'].zkron.tolist() == [21.0] and len(seeded['g']) == 0
+    assert out['r'].zkron.tolist() == [20.0]                       # the detections keep their own Kron

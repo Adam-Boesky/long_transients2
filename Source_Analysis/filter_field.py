@@ -47,8 +47,8 @@ unmatched PS1 object), and every band of it is judged in the same order, each st
      where no stack exists in the band or its recovery never reaches LIMIT_COMPLETENESS (survey edge, crowding), and
      such a band is uncovered by PS1 (`ps1_checks`): without a PS1 detection in it nothing is compared;
   4. confident (`real_checks`, object-wide): for in_pstarr, PS1's own detection
-     pass found the object in >= PS1_MIN_STACK_DETECTIONS stacks, counted over the PS1 entries its detected bands come
-     from (`ps1_stack_detections`; nothing else vouches for it); for an extended in_ztf object, optionally a ZTF segmentation basin of at most `in_ztf_basin_px_max` pixels
+     pass found the object in >= PS1_MIN_STACK_DETECTIONS stacks, >= PS1_MIN_STACK_DETECTIONS_NO_ZTF where the object
+     has no ZTF match, counted over the PS1 entries its detected bands come from (`ps1_stack_detections`); for an extended in_ztf object, optionally a ZTF segmentation basin of at most `in_ztf_basin_px_max` pixels
      in every band (`ztf_basin_px`: a faint detection owning more is on light that is not its own, a streak, a trail
      or scattered light); last, for in_pstarr, optionally no other object of either survey within `isolation_arcsec`
      (`nearest_other_arcsec`, from the builder): a PS1-only object that close to another is most often a piece of
@@ -133,6 +133,7 @@ DEFECT, PEAK_ON_SPIKE, SATSTAR = 2048, 1 << 29, 128        # infoFlag
 ON_SPIKE, ON_STARCORE, ON_BURNTOOL, SATSTAR_PROFILE = 8, 16, 32, 4096   # infoFlag2
 PSF_QF_MIN = 0.85               # PS1 psfQfPerfect: PSF-weighted unmasked fraction (Magnier et al. 2020 'generous' threshold)
 PS1_MIN_STACK_DETECTIONS = 2    # where PS1's side is a measurement (in_both, in_pstarr): PS1 detected the object in at least this many stacks
+PS1_MIN_STACK_DETECTIONS_NO_ZTF = 4   # ... for an in_pstarr object with no ZTF match: PS1 alone vouches for it (real sources: >= 4, one per band)
 BRIGHT_STAR_G_MAX = 13.5        # Gaia stars brighter than this get a mask circle and spike strips (ZTF saturates at ~12.5-13.2 mag per exposure, ZSDS section 11)
 SELF_ARCSEC = 1.0               # a mask star this close to an object is the object itself
 SPIKE_PA = (0.0, 30.0, 90.0, 150.0, 180.0, 210.0, 270.0, 330.0)   # ZTF diffraction spikes: angles (deg, through E) of the eight arms from the detector columns (`ztf_columns`)
@@ -331,9 +332,16 @@ def band_photometry(src: pd.DataFrame, b: str, side: str, point: Optional[np.nda
 
 # ----------------------------------------------------------------------------------------------- trust, detection, catalogs
 
-def ztf_detected(src: pd.DataFrame, b: str) -> np.ndarray:
-    """ZTF's DAOPhot catalog has the object in band b: it has a ZTF magnitude there."""
-    return np.isfinite(src[f'{b}_ztf_psf'].values)
+def ztf_detected(src: pd.DataFrame, b: str, point: Optional[np.ndarray] = None) -> np.ndarray:
+    """ZTF measured the object in band b: its DAOPhot catalog has it (a ZTF magnitude there), or, for an extended
+    object (`point`, else the `point_source` column), the builder measured a Kron at its position (`{b}_ztf_kron_seeded`:
+    a PS1-matched object ZTF detected in another band). A point source is judged on PSF, which a seeded Kron is not."""
+    det = np.isfinite(src[f'{b}_ztf_psf'].values)
+    if f'{b}_ztf_kron_seeded' not in src:
+        return det
+    if point is None:
+        point = src.point_source.values if 'point_source' in src else np.ones(len(src), bool)
+    return det | (src[f'{b}_ztf_kron_seeded'].values.astype(bool) & ~np.asarray(point, bool))
 
 
 def bright_star_masked(src: pd.DataFrame) -> np.ndarray:
@@ -356,7 +364,7 @@ def ztf_checks(src: pd.DataFrame, b: str, point: np.ndarray, cuts: Cuts = Cuts()
     magnitude (`band_photometry`), the magnitude it is judged by (a fainter one without a Kron is a sub-threshold
     source and its limit stands in), and, with `cuts.kron_masked_max`, a Kron aperture at most that fraction masked
     (other objects' basins, bad pixels): beyond it the Kron flux is mostly a guess."""
-    det = ztf_detected(src, b)
+    det = ztf_detected(src, b, point)
     clear = src[f'{b}_ztf_nan_dist'].values > NAN_RADIUS_PX                           # the detection's image, or the limit's
     chi_any = ~point if cuts.chi_point_only else np.zeros(len(src), bool)               # objects exempt from the chi check
     mask = [('ZTF: outside bright-star masks', ~bright_star_masked(src))] if cuts.bright_star_mask else []
@@ -448,7 +456,7 @@ def detection_status(src: pd.DataFrame, b: str, point: Optional[np.ndarray] = No
     ZTF detection under SNR_MIN, a PS1 measurement, forced fluxes included), 'U' nothing measured (no ZTF detection,
     or no PS1 object): the survey's limit stands in."""
     z_snr, p_snr = band_photometry(src, b, 'ztf', point)[2], band_photometry(src, b, 'ps1', point)[2]
-    z = np.where(~ztf_detected(src, b), 'U', np.where(z_snr >= SNR_MIN, 'D', 'L'))
+    z = np.where(~ztf_detected(src, b, point), 'U', np.where(z_snr >= SNR_MIN, 'D', 'L'))
     p = np.where(src.ps1_idx.values < 0, 'U', np.where(p_snr >= SNR_MIN, 'D', 'L'))
     return z, p
 
@@ -575,7 +583,7 @@ def assign_catalogs(src: pd.DataFrame, cuts: Cuts = Cuts()) -> pd.DataFrame:
     point = point_source(src)
     status = {b: band_status(src, b, point, cuts) for b in BANDS}
     raw = {b: comparison(z, p) for b, (z, p) in status.items()}
-    n_measured = sum((ztf_detected(src, b) | src[f'{b}_ps1_meas'].values).astype(int) for b in BANDS)
+    n_measured = sum((ztf_detected(src, b, point) | src[f'{b}_ps1_meas'].values).astype(int) for b in BANDS)
     catalog, reason = object_catalog(raw, n_measured, status)
     n_two = sum((raw[b] == 0).astype(int) for b in BANDS)
     cols = {'catalog': catalog, 'catalog_reason': reason, 'point_source': point}
@@ -1162,9 +1170,11 @@ def ztf_sharpness(src: pd.DataFrame) -> np.ndarray:
 
 
 def real_checks(src: pd.DataFrame, catalog: int, cuts: Cuts = Cuts()) -> List[Tuple[str, np.ndarray]]:
-    """Object-wide tests that a `catalog` object is real, (label, passes) in order. For in_pstarr, where nothing but
-    PS1 vouches for the object, PS1's own detection pass must have found it in at least PS1_MIN_STACK_DETECTIONS stacks
-    (our S/N can call a forced measurement D where that pass found nothing: a blend or an underestimated error); an
+    """Object-wide tests that a `catalog` object is real, (label, passes) in order. For in_pstarr, PS1's own detection
+    pass must have found it in at least PS1_MIN_STACK_DETECTIONS stacks (our S/N can call a forced measurement D where
+    that pass found nothing: a blend or an underestimated error), and in at least PS1_MIN_STACK_DETECTIONS_NO_ZTF where
+    it has no ZTF match, so that PS1 alone vouches for it: those with fewer are PS1 shreds of a neighbour, entries on
+    empty sky and artefacts, while a steady source is found in nearly every band's stack (one detection per band); an
     in_both object has a ZTF detection vouching for it, and on field 860 the check removed only real faint objects
     there. The count is over the PS1 entries the object's detected bands come from (`ps1_stack_detections`). PS1's
     BAD_STACK / SUSPECT_STACK flags are judged per band, on the entry each detected band comes from (`ps1_checks`)."""
@@ -1175,6 +1185,8 @@ def real_checks(src: pd.DataFrame, catalog: int, cuts: Cuts = Cuts()) -> List[Tu
                        src.point_source.values | ~(ztf_basin_px(src) > cuts.in_ztf_basin_px_max)))
     if catalog == 2:                                                       # PS1's own detection pass, where nothing else vouches for the object
         checks.append((f'PS1: nStackDetections >= {PS1_MIN_STACK_DETECTIONS}', ps1_stack_detections(src) >= PS1_MIN_STACK_DETECTIONS))
+        checks.append((f'PS1: nStackDetections >= {PS1_MIN_STACK_DETECTIONS_NO_ZTF} without a ZTF match',
+                       (src.ztf_idx.values >= 0) | (ps1_stack_detections(src) >= PS1_MIN_STACK_DETECTIONS_NO_ZTF)))
     if isolation_arcsec is not None and catalog == 2:                      # last: the waterfall credits it only with what
         checks.append((f'no other object within {isolation_arcsec:g}"',    # the checks above let through
                        ~(src.nearest_other_arcsec.values <= isolation_arcsec)))
@@ -1229,7 +1241,7 @@ def quality_steps(src: pd.DataFrame, point: np.ndarray, cuts: Cuts = Cuts()) -> 
     def per_band(group, checks_of):             # band -> [(label, passes)], the same labels in every band
         checks = {b: checks_of(b) for b in BANDS}
         return [(group, label, {b: checks[b][i][1] for b in BANDS}) for i, (label, _) in enumerate(checks[BANDS[0]])]
-    start = per_band('structure', lambda b: [('measured by ZTF or PS1', ztf_detected(src, b) | src[f'{b}_ps1_meas'].values)])
+    start = per_band('structure', lambda b: [('measured by ZTF or PS1', ztf_detected(src, b, point) | src[f'{b}_ps1_meas'].values)])
     quality = per_band('quality', lambda b: ztf_checks(src, b, point, cuts) + ps1_checks(src, b, point, cuts))
     comparable = per_band('comparison', lambda b: [(COMPARABLE, src[f'{b}_cat'].values >= 0)])
     return start + quality + comparable

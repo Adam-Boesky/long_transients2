@@ -144,10 +144,11 @@ values. An object matched in no band falls back to the PS1 rows with no g, r, i 
 | `{b}_ztf_sky` | residual sky at the detection, Jy/arcsec² (`ztf_{b}` `sky`) |
 | `{b}_ztf_chi` | N (DAOPhot `chi`: PSF-fit residual RMS over the RMS expected from the noise model, inside the fitting radius) |
 | `{b}_ztf_flags` | N (DAOPhot `flags`) |
-| `{b}_ztf_kron`, `{b}_ztf_kron_err` | our Kron magnitude and error |
+| `{b}_ztf_kron`, `{b}_ztf_kron_err` | our Kron magnitude and error: of the detection, else of the object's own seeded basin (`{b}_ztf_kron_seeded`) |
 | `{b}_ztf_kron_masked` | masked fraction of the Kron aperture |
 | `{b}_ztf_kron_rap` | Kron aperture radius, arcsec |
 | `{b}_ztf_basin_px` | area of the segmentation basin the detection owns, pixels (`kron.segment`) |
+| `{b}_ztf_kron_seeded` | no detection in b, but the object matches PS1, so `kron_pass` seeded its position in b's image and the Kron columns are that measurement; the filter counts it as a ZTF measurement of an extended object (`ztf_detected`) |
 | `{b}_ps1_idx` | row in `ps1` the band's PS1 values come from (−1 none; can differ from `ps1_idx`) |
 | `{b}_ps1_objid`, `{b}_ps1_ra`, `{b}_ps1_dec`, `{b}_ps1_qualityFlag`, `{b}_ps1_nStackDetections`, `{b}_ps1_nDetections`, `{b}_ps1_n_primary_rows`, `{b}_ps1_epoch` | that row's own identity and quality: the `ps1_…` columns above, for the entry band b comes from (−1 / NaN / 0 none). They differ between bands where PS1 lists the source as several entries |
 | `{b}_ps1_nDetections_band` | N (`ng`, `nr`, `ni`): single-exposure detections in band b of the entry band b comes from |
