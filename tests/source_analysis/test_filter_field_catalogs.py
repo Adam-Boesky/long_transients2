@@ -385,7 +385,7 @@ def test_the_ps1_stack_is_the_band_rows_skycell_else_the_one_holding_the_positio
 
 
 def test_an_extended_object_is_detected_and_compared_on_its_kron_photometry_only():
-    def extended(ztf_kron_err, ps1_kron_err, ztf_kron=19.5, ps1_kron=19.5):
+    def extended(ztf_kron_err, ps1_kron_err, ztf_kron=18.5, ps1_kron=18.5):
         r = object_row('DDD', 'DDD')                                                           # PSF S/N 10 on both sides
         r.update({f'{b}_ztf_kron': ztf_kron for b in BANDS}); r.update({f'{b}_ztf_kron_err': ztf_kron_err for b in BANDS})
         r.update({f'{b}_ps1_kron': ps1_kron for b in BANDS}); r.update({f'{b}_ps1_kron_err': ps1_kron_err for b in BANDS})
@@ -393,16 +393,16 @@ def test_an_extended_object_is_detected_and_compared_on_its_kron_photometry_only
     rows = {'kron S/N 10 both': extended(0.1, 0.1), 'ztf kron S/N 3': extended(0.36, 0.1),
             'ztf kron missing': extended(0.1, 0.1, ztf_kron=np.nan), 'ps1 kron missing': extended(0.1, 0.1, ps1_kron=np.nan)}
     s = pd.DataFrame(list(rows.values()), index=list(rows))
-    assert not ff.point_source(s).any()                                                       # PSF - Kron = 0.5 in every band
+    assert not ff.point_source(s).any()                                                       # PSF - Kron = 1.5 in every band
     out = ff.assign_catalogs(s, OFF)
     assert list(out.g_ztf_status) == ['D', 'L', 'X', 'D'] and list(out.g_ps1_status) == ['D', 'D', 'D', 'X']
     assert list(out.g_cat) == [0, 2, -1, -1]                                                  # Kron S/N 3: PS1 against the ZTF limit
     z, z_err, p, p_err = ff.compared_magnitudes(out.loc[['kron S/N 10 both']], 'g')
-    assert (z[0], z_err[0], p[0], p_err[0]) == (19.5, 0.1, 19.5, 0.1)                            # Kron, never PSF
+    assert (z[0], z_err[0], p[0], p_err[0]) == (18.5, 0.1, 18.5, 0.1)                            # Kron, never PSF
     mag, err, snr, measured = ff.band_photometry(s, 'g', 'ztf', np.zeros(len(s), bool))
     assert snr[0] == pytest.approx(ff.MAG_SNR / 0.1) and snr[1] == pytest.approx(ff.MAG_SNR / 0.36) and np.isnan(snr[2]) and not measured[2]
     assert 'extended: ZTF Kron measured for a detection at S/N >= 5' in [l for l, _ in ff.ztf_checks(s, 'g', np.zeros(len(s), bool), OFF)]
-    faint = {**object_row('LLL', 'DDD'), **{f'{b}_ps1_kron': 19.5 for b in BANDS}, **{f'{b}_ps1_kron_err': 0.1 for b in BANDS}}   # ZTF PSF S/N 4, no ZTF Kron: extended by PS1
+    faint = {**object_row('LLL', 'DDD'), **{f'{b}_ps1_kron': 18.5 for b in BANDS}, **{f'{b}_ps1_kron_err': 0.1 for b in BANDS}}   # ZTF PSF S/N 4, no ZTF Kron: extended by PS1
     f = ff.assign_catalogs(pd.DataFrame([faint], index=['faint, no kron']), OFF).iloc[0]
     assert not f.point_source and f.g_ztf_status == 'L' and f.g_cat == 2 and f.catalog == 2 and not f.g_ztf_use_meas   # sub-threshold: the ZTF limit stands in
     psf = ff.band_photometry(s, 'g', 'ztf', np.ones(len(s), bool))                              # as point sources: the PSF numbers
@@ -852,3 +852,16 @@ def test_a_seeded_ztf_kron_is_a_ztf_measurement_of_an_extended_object_only():
     s = ff.assign_catalogs(pd.DataFrame(list(rows.values()), index=list(rows)), OFF)
     assert list(s.g_ztf_status) == ['D', 'U', 'U'] and list(s.r_ztf_status) == ['D', 'U', 'U']   # a point source is judged on PSF
     assert list(s.catalog) == [0, -1, -1]          # measured in ZTF: in_both; else one two-sided band beside U/D bands: not comparable
+
+
+def test_extended_needs_5_sigma_combined_and_each_measuring_survey_to_agree():
+    def row(ps1_kron, ztf_kron):                                       # PSF 20.0 +- 0.1 on both sides, Kron errors 0.1
+        r = object_row('DDD', 'DDD')
+        r.update({f'{b}_{side}_{c}': v for b in BANDS for side, k in (('ps1', ps1_kron), ('ztf', ztf_kron)) for c, v in (('kron', k), ('kron_err', 0.1))})
+        return r
+    rows = {'both 1.5 mag': row(18.5, 18.5),
+            'both 0.5 mag (4.5 sigma combined)': row(19.5, 19.5),                # each survey 3.2 sigma: not 5 combined
+            'PS1 1.5 mag, ZTF point': row(18.5, 20.0),                            # 8.5 sigma combined, but ZTF finds none
+            'PS1 1.5 mag, no ZTF Kron': row(18.5, np.nan)}                         # ZTF measures no band: PS1 decides
+    s = pd.DataFrame(list(rows.values()), index=list(rows))
+    assert list(ff.point_source(s)) == [False, True, True, False]

@@ -78,8 +78,10 @@ what happened to it is `{b}_dropped_by` and `outcome` (`annotate_outcomes`; `exp
 
 Morphology is one decision per object: per band, the excess of PSF - Kron over PSF_KRON_CUT in units of each catalog's
 error, combined by inverse variance over the two catalogs; extended when that exceeds PSF_KRON_NSIGMA in >= 2 measured
-bands. dmag = ZTF - PS1 uses PSF magnitudes for point sources and Kron magnitudes for extended ones. Why not PSF for
-galaxies: a PSF fit recovers only the part of a galaxy that looks like the PSF, C_psf/C_tot = 1 / (1 + (alpha_g /
+bands and, on its own, each survey that measures both magnitudes in some band also finds the object extended (above
+PSF_KRON_VOTE_NSIGMA in >= 2 of its measured bands): one survey's excess cannot outvote the other's point source.
+dmag = ZTF - PS1 uses PSF magnitudes for point sources and Kron magnitudes for extended ones. Why not PSF for galaxies:
+a PSF fit recovers only the part of a galaxy that looks like the PSF, C_psf/C_tot = 1 / (1 + (alpha_g /
 alpha_psf)^2 / 2) for Gaussian galaxy and PSF widths (Slater, Ivezic & Lupton 2020, AJ, arXiv:1912.08210, sec. III.3
 eq. 35), so the same galaxy is brighter in ZTF's ~2" PSF than in PS1's ~1.1" one; Kron apertures scale with the object,
 not the seeing.
@@ -114,7 +116,9 @@ REASONS = ('fewer than two measured bands', 'no comparable band', 'one comparabl
 SNR_MIN = 5.0                   # sorts each side into detected (D) or not (L): sets catalogs and comparisons
 SIGMA_BOUNDARY = 3.0
 PSF_KRON_CUT = 0.05             # literature point/extended cut on PSF - Kron (Chambers et al. 2016)
-PSF_KRON_NSIGMA = 3.0           # extended if the combined excess over the cut exceeds this many sigma
+PSF_KRON_NSIGMA = 5.0           # extended if the combined excess over the cut exceeds this many sigma (PS1's Kron errors
+                                # leave out correlated noise, ~2-3x too small in faint stacks)
+PSF_KRON_VOTE_NSIGMA = 3.0      # ... and each survey measuring both magnitudes finds its own excess above this
                                 # error-scaled precedents: PS1 IPP wiki StarGalaxySeparation (Schlafly & Magnier), (Kron - PSF - offset) / sigma;
                                 # Koposov et al. 2015, ApJ 805, 130 (DES), |spread_model| < 0.003 + spreaderr_model
 MORPHOLOGIES = ('point', 'extended')   # the populations with their own dmag envelopes (`morphology`)
@@ -264,14 +268,26 @@ def ztf_recovery_mag(m5: np.ndarray, gpctsig: np.ndarray, medpunc: np.ndarray, c
 
 # ----------------------------------------------------------------------------------------------- morphology
 
+def _psf_kron_excess(src: pd.DataFrame, b: str, side: str) -> Tuple[np.ndarray, np.ndarray]:
+    """(PSF - Kron - cut, its variance) of band b on one side; NaN excess where the side lacks either magnitude."""
+    excess = src[f'{b}_{side}_psf'].values - src[f'{b}_{side}_kron'].values - PSF_KRON_CUT
+    var = src[f'{b}_{side}_psf_err'].values ** 2 + src[f'{b}_{side}_kron_err'].values ** 2
+    return np.where(var > 0, excess, np.nan), var
+
+
+def survey_extendedness(src: pd.DataFrame, b: str, side: str) -> np.ndarray:
+    """(PSF - Kron - cut) / sigma of band b on one side alone; -inf where the side lacks either magnitude."""
+    excess, var = _psf_kron_excess(src, b, side)
+    return np.where(np.isfinite(excess), excess / np.sqrt(np.where(var > 0, var, 1.0)), -np.inf)
+
+
 def extendedness(src: pd.DataFrame, b: str) -> np.ndarray:
     """Inverse-variance combination over the two catalogs of (PSF - Kron - cut) / sigma; a side without a Kron drops out.
     -inf where neither side has one."""
     num = np.zeros(len(src)); den = np.zeros(len(src))
     for side in ('ps1', 'ztf'):
-        excess = src[f'{b}_{side}_psf'].values - src[f'{b}_{side}_kron'].values - PSF_KRON_CUT
-        var = src[f'{b}_{side}_psf_err'].values ** 2 + src[f'{b}_{side}_kron_err'].values ** 2
-        ok = np.isfinite(excess) & (var > 0)
+        excess, var = _psf_kron_excess(src, b, side)
+        ok = np.isfinite(excess)
         num[ok] += excess[ok] / var[ok]; den[ok] += 1.0 / var[ok]
     return np.where(den > 0, num / np.sqrt(np.where(den > 0, den, 1.0)), -np.inf)
 
@@ -305,8 +321,14 @@ def ztf_basin_px(src: pd.DataFrame) -> np.ndarray:
 
 def point_source(src: pd.DataFrame) -> np.ndarray:
     """One morphology per object: extended when `extendedness` exceeds PSF_KRON_NSIGMA in >= 2 of the measured bands
-    (in the one band if only one is measured), else a point source."""
-    return ~_over_in_two_bands(np.array([extendedness(src, b) for b in BANDS]), PSF_KRON_NSIGMA)
+    (in the one band if only one is measured) and each survey agrees on its own: `survey_extendedness` above
+    PSF_KRON_VOTE_NSIGMA in >= 2 of the bands where it measures both magnitudes (in the one band if it measures one). A
+    survey that measures neither in any band has no say. Else a point source."""
+    extended = _over_in_two_bands(np.array([extendedness(src, b) for b in BANDS]), PSF_KRON_NSIGMA)
+    for side in ('ps1', 'ztf'):
+        S = np.array([survey_extendedness(src, b, side) for b in BANDS])
+        extended &= ~np.isfinite(S).any(axis=0) | _over_in_two_bands(S, PSF_KRON_VOTE_NSIGMA)
+    return ~extended
 
 
 def band_photometry(src: pd.DataFrame, b: str, side: str, point: Optional[np.ndarray] = None) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:

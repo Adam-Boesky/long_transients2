@@ -191,7 +191,7 @@ Every `merged` column (errors and S/N with a 0.01 mag floor, `floor_err`), plus:
 | `catalog` | 0 in_both, 1 in_ztf, 2 in_pstarr, −1 not comparable |
 | `catalog_reason` | why −1 |
 | `{b}_extendedness` | (PSF − Kron − 0.05)/σ, inverse-variance over both surveys |
-| `point_source` | not extended in ≥ 2 measured bands; from here on every step reads PSF photometry for a point source and Kron for an extended object (`band_photometry`), never the other |
+| `point_source` | not extended: extended needs `{b}_extendedness` > 5σ in ≥ 2 measured bands and each survey that measures both magnitudes > 3σ on its own in ≥ 2 of its bands (`point_source`); from here on every step reads PSF photometry for a point source and Kron for an extended object (`band_photometry`), never the other |
 | `{b}_ztf_use_meas` | ZTF's limit side uses its own sub-threshold measurement |
 | `{b}_ps1_use_forced` | PS1's limit side uses its own forced / sub-threshold measurement |
 | `{b}_dmag` | ZTF − PS1 of the compared magnitudes (`annotate_sigma`) |
