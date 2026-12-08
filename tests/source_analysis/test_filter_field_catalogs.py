@@ -865,3 +865,17 @@ def test_extended_needs_5_sigma_combined_and_each_measuring_survey_to_agree():
             'PS1 1.5 mag, no ZTF Kron': row(18.5, np.nan)}                         # ZTF measures no band: PS1 decides
     s = pd.DataFrame(list(rows.values()), index=list(rows))
     assert list(ff.point_source(s)) == [False, True, True, False]
+
+
+def test_a_band_fainter_than_psf_21_votes_point():
+    def row(psf):                                                      # PSF - Kron 1.5 mag at 0.1 errors in every band and survey
+        r = object_row('DDD', 'DDD')
+        r.update({f'{b}_{side}_{c}': v for b, m in zip(BANDS, psf) for side in ('ps1', 'ztf')
+                  for c, v in (('psf', m), ('psf_err', 0.1), ('kron', m - 1.5), ('kron_err', 0.1))})
+        return r
+    rows = {'all bright': row((20.0, 20.0, 20.0)),
+            'all faint': row((21.5, 21.5, 21.5)),
+            'g bright only': row((20.0, 21.5, 21.5)),                  # one extended band of three measured
+            'r faint only': row((20.0, 21.5, 20.0))}                   # two of three
+    s = pd.DataFrame(list(rows.values()), index=list(rows))
+    assert list(ff.point_source(s)) == [False, True, True, False]

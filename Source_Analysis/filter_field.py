@@ -79,7 +79,8 @@ what happened to it is `{b}_dropped_by` and `outcome` (`annotate_outcomes`; `exp
 Morphology is one decision per object: per band, the excess of PSF - Kron over PSF_KRON_CUT in units of each catalog's
 error, combined by inverse variance over the two catalogs; extended when that exceeds PSF_KRON_NSIGMA in >= 2 measured
 bands and, on its own, each survey that measures both magnitudes in some band also finds the object extended (above
-PSF_KRON_VOTE_NSIGMA in >= 2 of its measured bands): one survey's excess cannot outvote the other's point source.
+PSF_KRON_VOTE_NSIGMA in >= 2 of its measured bands): one survey's excess cannot outvote the other's point source. A
+catalog's band fainter than PSF_KRON_MAG_MAX in PSF counts as a point-source measurement (excess capped at 0).
 dmag = ZTF - PS1 uses PSF magnitudes for point sources and Kron magnitudes for extended ones. Why not PSF for galaxies:
 a PSF fit recovers only the part of a galaxy that looks like the PSF, C_psf/C_tot = 1 / (1 + (alpha_g /
 alpha_psf)^2 / 2) for Gaussian galaxy and PSF widths (Slater, Ivezic & Lupton 2020, AJ, arXiv:1912.08210, sec. III.3
@@ -121,6 +122,8 @@ PSF_KRON_NSIGMA = 5.0           # extended if the combined excess over the cut e
 PSF_KRON_VOTE_NSIGMA = 3.0      # ... and each survey measuring both magnitudes finds its own excess above this
                                 # error-scaled precedents: PS1 IPP wiki StarGalaxySeparation (Schlafly & Magnier), (Kron - PSF - offset) / sigma;
                                 # Koposov et al. 2015, ApJ 805, 130 (DES), |spread_model| < 0.003 + spreaderr_model
+PSF_KRON_MAG_MAX = 21.0         # fainter in a catalog's band PSF, that band can only look point-like: the PSF - Kron cut
+                                # is unreliable faintward of i ~ 21 (Chambers et al. 2016 sec. 6.3; Tachibana & Miller 2018)
 MORPHOLOGIES = ('point', 'extended')   # the populations with their own dmag envelopes (`morphology`)
 BRIGHT_MAG_MIN = 15.0           # the envelopes' bright edge: a band with a measurement brighter than this is not compared (`in_envelope_range`). ZTF saturates at 12.5-13.2 mag per exposure, PS1's stacks near 13-14
 NAN_RADIUS_PX = 5               # a ZTF measurement or limit this close to a masked ZTF pixel is untrustworthy
@@ -269,8 +272,11 @@ def ztf_recovery_mag(m5: np.ndarray, gpctsig: np.ndarray, medpunc: np.ndarray, c
 # ----------------------------------------------------------------------------------------------- morphology
 
 def _psf_kron_excess(src: pd.DataFrame, b: str, side: str) -> Tuple[np.ndarray, np.ndarray]:
-    """(PSF - Kron - cut, its variance) of band b on one side; NaN excess where the side lacks either magnitude."""
-    excess = src[f'{b}_{side}_psf'].values - src[f'{b}_{side}_kron'].values - PSF_KRON_CUT
+    """(PSF - Kron - cut, its variance) of band b on one side; NaN excess where the side lacks either magnitude, at most
+    0 (a point-source measurement) where its PSF magnitude is fainter than PSF_KRON_MAG_MAX."""
+    psf = src[f'{b}_{side}_psf'].values
+    excess = psf - src[f'{b}_{side}_kron'].values - PSF_KRON_CUT
+    excess = np.where(psf > PSF_KRON_MAG_MAX, np.minimum(excess, 0.0), excess)
     var = src[f'{b}_{side}_psf_err'].values ** 2 + src[f'{b}_{side}_kron_err'].values ** 2
     return np.where(var > 0, excess, np.nan), var
 
