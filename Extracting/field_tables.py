@@ -17,9 +17,10 @@ Order, per field:
      still matches);
   4b. our Kron photometry (`kron_pass`), per quadrant and band, with psphot-style deblending: every bright Gaia star
      seeds a basin, and so does an object, in every band where ZTF detected it, if it matches PS1 or the culling of
-     step 2 keeps it (`kept_objects`: its peak kept in at least MIN_KEPT_BANDS bands, or in its one band); the other
-     detections get no Kron (`zkron_culled`). An object matched to PS1 also seeds a basin, and gets a Kron at its
-     position, in each band image that covers it but holds no detection of it (`{b}_ztf_kron_seeded` on merged);
+     step 2 keeps it (`kept_objects`: its peak kept in at least MIN_KEPT_BANDS bands, or in its one band), and only a
+     detection at PSF S/N >= SEED_SNR_MIN; the other detections get no Kron (`zkron_culled`). An object matched to PS1
+     with a detection at S/N >= SEED_SNR_MIN also seeds a basin, and gets a Kron at its position, in each band image
+     that covers it but holds no detection of it (`{b}_ztf_kron_seeded` on merged);
   5. the merged table (`merge_tables`): every ZTF object with its match, then every unmatched PS1 object.
 Every step works on one homogeneous table; nothing downstream needs to know about quadrants. A table holds only its
 own data and the row indices of the tables it was made from, never anything about tables made from it.
@@ -45,6 +46,7 @@ from .ztf_products import product_dir, refimg_path
 
 MATCH_ARCSEC = 1.5                 # band-to-band and ZTF-PS1 match radius. At 1" a source whose centroid differs by 1-1.5" between bands (elongated galaxies) or between the surveys stayed two objects: 30 of field 860's 56 isolation-free in_ztf candidates
 DEDUPE_ARCSEC = 1.0                # two rows of one band this close, in overlapping images, are one detection
+SEED_SNR_MIN = 5.0                 # a DAOPhot detection below this PSF S/N gets no Kron basin, and seeds none elsewhere (psphot's last detection pass: S/N >= 5)
 MIN_KEPT_BANDS = 2                 # an object is kept by the culling if its peak survives in this many bands (psphotStack forces only sources detected in >= 2 filters); on field 860 a peak surviving in one of several bands is mostly a streak, spike or galaxy fragment
 REF_SIZE_PX = 3200                 # reference-image side (Explanatory Supplement section 7.2)
 CLEAN_PX = 5                       # a position this far from a masked pixel counts as clean when choosing among covering images
@@ -764,11 +766,13 @@ def _cull_job(args):
 def _kron_job(args):
     """One quadrant and band: the segmentation seeded at `seeds`, at the extra positions (`extra_ra`, `extra_dec`: objects
     with no detection in this image) and at the stars (`kron.segment`), then Kron photometry of every detection it does
-    not absorb into another's basin and of every extra position, and each one's basin area. Returns (the catalog's
-    rows, the extra positions' rows). Cached, keyed by its inputs."""
+    not absorb into another's basin and of every extra position, and each one's basin area. A detection below
+    SEED_SNR_MIN is left out altogether, as psphot would never have made it a source: no basin, no Kron (`zkron_culled`),
+    its light left to whatever basin it lies in. Returns (the catalog's rows, the extra positions' rows). Cached, keyed
+    by its inputs."""
     field, ccd, qid, band, data_dir, seeds, extra_ra, extra_dec, stars, overwrite = args
     path = _kron_cache(field, ccd, qid, band, data_dir, 'kron')
-    key = _digest(seeds, stars[['ra', 'dec', 'radius_arcsec']].values, extra_ra, extra_dec)
+    key = _digest(seeds, stars[['ra', 'dec', 'radius_arcsec']].values, extra_ra, extra_dec, np.array([SEED_SNR_MIN]))
     if os.path.exists(path) and not overwrite:
         old = pd.read_parquet(path)
         if 'key' in old and old.key.iloc[0] == key and set(KRON_EXTRA) <= set(old.columns):
@@ -777,16 +781,23 @@ def _kron_job(args):
             return old.iloc[:n].reset_index(drop=True), old.iloc[n:].reset_index(drop=True)
     cat = band_catalog(field, ccd, qid, band, data_dir)
     im = load_refimg(refimg_path(os.path.join(data_dir or get_data_path(), 'ztf_data'), field, ccd, qid, band))
-    n = len(cat)
-    fr = kron.prepare(im, np.r_[cat.ra.values, extra_ra], np.r_[cat.dec.values, extra_dec], seeds=np.r_[seeds, np.ones(len(extra_ra), bool)], stars=stars)
-    kron.moment_floor(fr, np.r_[np.nan_to_num(cat.snr.values, nan=0.0), np.zeros(len(extra_ra))], blended=fr.culled)   # the floor from the detections only
+    n, n_x = len(cat), len(extra_ra)
+    snr = np.nan_to_num(cat.snr.values, nan=0.0)
+    use = snr >= SEED_SNR_MIN                                                # the detections that are sources at all
+    fr = kron.prepare(im, np.r_[cat.ra.values[use], extra_ra], np.r_[cat.dec.values[use], extra_dec],
+                      seeds=np.r_[np.asarray(seeds, bool)[use], np.ones(n_x, bool)], stars=stars)
+    kron.moment_floor(fr, np.r_[snr[use], np.zeros(n_x)], blended=fr.culled)   # the floor from the detections only
     res = kron.kron_photometry(fr)
-    out = pd.DataFrame({col: res[src].values for src, col in KRON_COLS.items()})
-    out['zkron_culled'] = out['zkron_culled'].astype(bool)
+    got = pd.DataFrame({col: res[src].values for src, col in KRON_COLS.items()})
+    xi, yi = np.round(fr.x).astype(int), np.round(fr.y).astype(int); own = fr.inside & ~got.zkron_culled.values.astype(bool)
+    area = np.bincount(fr.segmap.ravel()); got['zkron_basin_px'] = np.nan         # the basin at the detection's position
+    got.loc[own, 'zkron_basin_px'] = area[fr.segmap[yi[own], xi[own]]]
+    out = pd.DataFrame(np.nan, index=np.arange(n + n_x), columns=got.columns)  # every catalog row, then every extra position
+    at = np.r_[np.flatnonzero(use), n + np.arange(n_x)]
+    for c in got.columns:
+        out.loc[at, c] = got[c].values.astype(float)
+    out['zkron_culled'] = True; out.loc[at, 'zkron_culled'] = got.zkron_culled.values.astype(bool)
     out['zkron_floor_arcsec'] = fr.r_min * im.pixel_scale
-    xi, yi = np.round(fr.x).astype(int), np.round(fr.y).astype(int); own = fr.inside & ~out.zkron_culled.values
-    area = np.bincount(fr.segmap.ravel()); out['zkron_basin_px'] = np.nan         # the basin at the detection's position
-    out.loc[own, 'zkron_basin_px'] = area[fr.segmap[yi[own], xi[own]]]
     out.assign(key=key, n_cat=n).to_parquet(path + '.part'); os.replace(path + '.part', path)
     return out.iloc[:n].reset_index(drop=True), out.iloc[n:].reset_index(drop=True)
 
@@ -831,10 +842,11 @@ def kron_pass(field: int, bands: Dict[str, pd.DataFrame], obj: pd.DataFrame, mat
     (`kron.segment`) seeded at every detection of an object that matches PS1 or that the culling keeps (`kept_objects`
     of `kept`, from `cull_detections`), and at the stars' cores; every other detection is culled (absorbed into the
     basin it lies in: `zkron_culled`, no Kron). Each image's own catalog seeds it, duplicates in the overlap strips
-    included (`kept_images` for a row with no object); the band tables take the row they kept. An object matched to
-    PS1 (`matches`) also seeds a basin at its position in each band image that covers it (`{b}_ccd`, `{b}_qid`) but
-    holds no detection of it: PS1 says a source is there and ZTF detected it in another band, so its light in this
-    band is measured rather than left inside a neighbour's basin. Returns (the band tables with the Kron columns, per
+    included (`kept_images` for a row with no object); the band tables take the row they kept. A detection below
+    SEED_SNR_MIN gets no basin (`_kron_job`). An object matched to PS1 (`matches`) with a detection at S/N >=
+    SEED_SNR_MIN also seeds a basin at its position in each band image that covers it (`{b}_ccd`, `{b}_qid`) but
+    holds no detection of it: PS1 says a source is there and ZTF confidently detected it in another band, so its light
+    in this band is measured rather than left inside a neighbour's basin. Returns (the band tables with the Kron columns, per
     band the seeded objects' Kron rows indexed by object row)."""
     seed_obj = kept_objects(obj, kept); seed_obj[matches.ztf_obj.values] = True
     images, rows = _image_rows(field, bands, data_dir)
@@ -845,6 +857,11 @@ def kron_pass(field: int, bands: Dict[str, pd.DataFrame], obj: pd.DataFrame, mat
     objs = [np.where(rows[im] >= 0, row_obj[im[0]][np.clip(rows[im], 0, None)], -1) for im in images]   # per image, each catalog row's object
     seeds = [np.where(o >= 0, seed_obj[np.clip(o, 0, None)], k) for o, k in zip(objs, kept_images)]
     matched = np.zeros(len(obj), bool); matched[matches.ztf_obj.values] = True
+    confident = np.zeros(len(obj), bool)                                    # a detection at S/N >= SEED_SNR_MIN in some band
+    for b in BANDS:
+        i = obj[f'{b}_idx'].values; has = i >= 0
+        confident[has] |= np.nan_to_num(bands[b].snr.values[i[has]], nan=0.0) >= SEED_SNR_MIN
+    matched &= confident
     extra = [np.flatnonzero(matched & (obj[f'{b}_idx'].values < 0) & (obj[f'{b}_ccd'].values == ccd) & (obj[f'{b}_qid'].values == qid))
              for b, ccd, qid in images]                                     # per image, the matched objects it covers but did not detect
     res = _pool_map(n_jobs)(_kron_job, [(field, ccd, qid, b, data_dir, s, obj.ra.values[e], obj.dec.values[e], stars, overwrite)
