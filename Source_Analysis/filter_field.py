@@ -1618,7 +1618,7 @@ def filter_prepared(base: pd.DataFrame, cuts: Cuts = Cuts(), verbose: bool = Tru
 
 # ----------------------------------------------------------------------------------------------- forced ZTF photometry
 
-PSF_STAR_SNR = (50.0, 500.0)      # well measured, far from SATURATE
+PSF_STAR_SNR = (30.0, 500.0)      # catalog S/N plateaus near 45 brighter than ~18.5 mag (DAOPhot error ~ chi), so 30 keeps every bright star
 PSF_STAR_CHI, PSF_STAR_SHARP = 1.2, 0.1
 PSF_STAR_ISOLATION = 8.0          # arcsec; in_both has no isolation cut of its own
 PSF_STAR_NAN_DIST = 13.0          # px from a masked pixel: a clean 25 px stamp
