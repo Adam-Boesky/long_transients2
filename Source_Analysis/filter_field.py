@@ -50,13 +50,15 @@ unmatched PS1 object), and every band of it is judged in the same order, each st
      pass found the object in >= PS1_MIN_STACK_DETECTIONS stacks, >= PS1_MIN_STACK_DETECTIONS_NO_ZTF where the object
      has no ZTF match, counted over the PS1 entries its detected bands come from (`ps1_stack_detections`); for an extended in_ztf object, optionally a ZTF segmentation basin of at most `in_ztf_basin_px_max` pixels
      in every band (`ztf_basin_px`: a faint detection owning more is on light that is not its own, a streak, a trail
-     or scattered light); last, for in_pstarr, optionally no other object of either survey within `isolation_arcsec`
-     (`nearest_other_arcsec`, from the builder): a PS1-only object that close to another is most often a piece of
-     the same light or a failed cross-match (for in_ztf the two-round band merge and PS1 match took over that job);
+     or scattered light);
      then per band (`branch_band_checks`): for an in_ztf point source, where ZTF alone vouches for the object, a
      DAOPhot chi within `in_ztf_chi_max` (ZTF's point-source locus; a ZTF-only object outside it is a DAOPhot shred of
-     a galaxy's light, which ALLSTAR subtracts only as a PSF at the galaxy's centre), and for every catalog the band
-     inside the envelopes' range (`in_envelope_range`);
+     a galaxy's light, which ALLSTAR subtracts only as a PSF at the galaxy's centre), for every catalog the band
+     inside the envelopes' range (`in_envelope_range`), and last, for in_pstarr with `ztf_resolved`, ZTF able to
+     show the object as its own peak (`annotate_blends`): no object matched in both surveys and at least as bright
+     close enough that, at the image's FWHM (the larger of the header's and its ePSF's width along the pair), the
+     pair's summed profile has no dip (`resolvable_dmag`; a PS1-only object there is a piece of the neighbour's
+     light or merged into it);
   5. population: no Gaia proper motion or parallax at 5 sigma;
   6. calibrate, once, from what survives 4 in every catalog (the Gaia checks of 5 do not apply to the envelope sample:
      they remove nearly every bright point source, which the envelopes need): the limits above and, per band, one KDE envelope
@@ -156,6 +158,9 @@ ENVELOPE_MONOTONE_FROM = 20.0   # fainter than this, no envelope edge comes in f
 ENVELOPE_MIN_PER_ROW = 50       # an envelope row with fewer objects is not measured: it takes the nearest measured row
 ERR_FLOOR_MAG = 0.01            # calibration floor per survey (PS1 ubercal, zubercal: ~1%), added in quadrature
 MAG_SNR = 2.5 / np.log(10)      # S/N of a magnitude with error e is MAG_SNR / e (Kron magnitudes carry no flux S/N of their own)
+FWHM_PER_SIGMA = 2.0 * np.sqrt(2.0 * np.log(2.0))   # of a Gaussian
+RESOLVE_SEARCH_FWHM = 2.5       # ZTF neighbours are searched this many FWHM around an object ZTF did not detect: farther out the pair shows a
+                                # dip (`resolvable_dmag`) unless the neighbour is > 13.9 mag brighter (Notebooks/resolvability_cut)
 
 
 @dataclass(frozen=True)
@@ -173,7 +178,7 @@ class Cuts:
     ps1_sky_max: Optional[float] = 1e-7       # a PS1 band with residual sky above this (Jy/arcsec^2) is untrustworthy
     ps1_min_nframes: Optional[int] = 4        # a PS1 band from a stack of fewer input frames is untrustworthy
     in_ztf_basin_px_max: Optional[float] = 150   # drop extended in_ztf objects whose ZTF segmentation basin is larger than this (pixels) in some band: field 860's 99th percentile is 150-190 px, its ZTF-only streaks and scattered-light peaks own 145-2,000
-    isolation_arcsec: Optional[float] = None  # drop in_pstarr objects with any other object this close (3.0 until 2026-11-30; off while its replacement is designed: every row keeps `nearest_other_arcsec`)
+    ztf_resolved: bool = True                 # an in_pstarr band ZTF could not have shown as its own peak beside a brighter object matched in both surveys is dropped (`annotate_blends`; replaced the flat `isolation_arcsec` on 2026-12-10)
     snr_keep: Optional[float] = None          # optional last step: a candidate's band needs this S/N on every side it measures (off: the site filters on S/N)
     envelope_clip_mad: Optional[float] = 5.0  # envelope sample clipped at this many MAD-sigma of its rolling median (the envelope's own windows)
     ztf_forced: bool = True                   # `filter_field`: forced ZTF PSF photometry of the in_pstarr candidates, then re-sorted and re-judged (`rejudge_forced`)
@@ -182,7 +187,7 @@ class Cuts:
         return replace(self, **changes)
 
 
-NO_CUTS = Cuts(bright_star_mask=False, ztf_chi_max=None, ps1_chisq_max=None, kron_masked_max=None, ps1_require_primary=False, sharp_max=None, sharp_point_only=False, in_ztf_chi_max=None, ps1_sky_max=None, ps1_min_nframes=None, isolation_arcsec=None,
+NO_CUTS = Cuts(bright_star_mask=False, ztf_chi_max=None, ps1_chisq_max=None, kron_masked_max=None, ps1_require_primary=False, sharp_max=None, sharp_point_only=False, in_ztf_chi_max=None, ps1_sky_max=None, ps1_min_nframes=None, ztf_resolved=False,
                in_ztf_basin_px_max=None, snr_keep=None, envelope_clip_mad=None, ztf_forced=False)
 
 
@@ -1093,6 +1098,97 @@ def ztf_columns(field_id: int, ra: np.ndarray, dec: np.ndarray, data_dir: Option
     return (out + 180) % 360 - 180, bleed[which]
 
 
+def resolvable_dmag(sep_arcsec: np.ndarray, fwhm_arcsec: np.ndarray) -> np.ndarray:
+    """The largest magnitude difference at which two point sources this far apart still show two peaks under a Gaussian
+    PSF of this FWHM: -2.5 log10 of the critical light ratio x^2 exp((x^-2 - x^2) / 2), x = (rho + sqrt(rho^2 - 4)) / 2,
+    rho the separation in PSF sigma (Penoyre 2025, RASTI 5, eq. 28; arXiv:2512.05047). 0 for rho <= 2, where no pair
+    does. No dip is no separate DAOPhot detection (`find` takes peaks and ALLSTAR adds none); a dip does not promise
+    one, so this is a lower bound on what ZTF merges."""
+    rho = np.atleast_1d(np.asarray(sep_arcsec, float) * FWHM_PER_SIGMA / np.asarray(fwhm_arcsec, float))
+    out = np.zeros_like(rho); ok = rho > 2
+    x = (rho[ok] + np.sqrt(rho[ok] ** 2 - 4)) / 2
+    out[ok] = -2.5 * np.log10(x ** 2 * np.exp((x ** -2 - x ** 2) / 2))
+    return np.where(np.isfinite(rho), out, np.nan)
+
+
+def ztf_fwhm(field_id: int, data_dir: Optional[str] = None) -> Dict[str, np.ndarray]:
+    """Per band, the FWHM (arcsec) of the field's reference images as a [ccd, quadrant] table (NaN where there is none):
+    the header's MEDFWHM (pixels; `Extracting.images.load_refimg` reads the same) times the image's pixel scale. Empty
+    tables, with a warning, when the field has no reference images."""
+    import glob
+    from astropy.io import fits
+    from astropy.wcs import WCS
+    from astropy.wcs.utils import proj_plane_pixel_scales
+    out = {b: np.full((17, 5), np.nan) for b in BANDS}
+    paths = sorted(glob.glob(os.path.join(data_dir or get_data_path(), 'ztf_data', f'field{int(field_id):06d}', '*_refimg.fits')))
+    if not paths:
+        warnings.warn(f'field {field_id}: no ZTF reference images, no FWHM for the resolvability check (`annotate_blends`)')
+    for path in paths:
+        band, ccd, qid = os.path.basename(path).split('_')[2:5]             # ztf_<field>_z<b>_c<cc>_q<q>_refimg.fits
+        h = fits.getheader(path)
+        px = float(h['MEDFWHM']) if 'MEDFWHM' in h else float(h['SEEING'])
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore')
+            scale = float(np.mean(proj_plane_pixel_scales(WCS(h)))) * 3600.0
+        if band[1] in out:
+            out[band[1]][int(ccd[1:]), int(qid[1:])] = px * scale
+    return out
+
+
+def annotate_blends(src: pd.DataFrame, fwhm: Dict[str, np.ndarray],
+                    epsf: Optional[Dict[str, Tuple[np.ndarray, np.ndarray]]] = None) -> pd.DataFrame:
+    """Per band, for every PS1 object ZTF's catalog does not have in it: `{b}_ztf_fwhm` (arcsec; of the band's reference
+    image at the object, `ztf_fwhm`) and, where ZTF could not have shown it as its own peak, the nearest neighbour that
+    hides it: `{b}_ztf_blend_arcsec` (their separation), `{b}_ztf_blend_dmag` (how much brighter the neighbour is) and
+    `{b}_ztf_blend_fwhm` (the FWHM the pair was judged with); all NaN where nothing hides it. A neighbour is an object
+    matched in both surveys with a ZTF detection in the band, at its ZTF position and ZTF PSF magnitude (what ZTF
+    recorded: a merged detection sits towards the hidden object and holds its flux). It hides the object, at its PS1
+    position and PS1 PSF magnitude, if it is at least as bright and brighter by more than `resolvable_dmag` at their
+    separation. A fainter neighbour hides nothing: the merged peak would be on the object, which would then be matched.
+
+    The FWHM of a pair is the header's, or with `epsf` (`Extracting.psf.field_epsf_widths`) the larger of that and the
+    image's ePSF half-maximum width along the line joining the pair (its sky direction turned into the pixel frame with
+    the image's matrix, the width interpolated between the measured angles); a pair on an image with no saved ePSF
+    raises. Neighbours are searched RESOLVE_SEARCH_FWHM times the widest FWHM out."""
+    from Extracting.psf import EPSF_ANGLES
+    n = len(src); cols = {}
+    matched = (src.ztf_idx.values >= 0) & (src.ps1_idx.values >= 0)
+    for b in BANDS:
+        zmag, pmag = src[f'{b}_ztf_psf'].values, src[f'{b}_ps1_psf'].values
+        ccd, qid = (np.nan_to_num(src[f'{b}_{c}'].values.astype(float), nan=-1).astype(int) for c in ('ccd', 'qid'))
+        on = (ccd >= 1) & (ccd <= 16) & (qid >= 1) & (qid <= 4)
+        fw = np.where(on, fwhm[b][np.where(on, ccd, 0), np.where(on, qid, 0)], np.nan)
+        tgt = np.flatnonzero((src.ps1_idx.values >= 0) & np.isfinite(pmag) & ~np.isfinite(zmag) & np.isfinite(fw))
+        nbr = np.flatnonzero(matched & np.isfinite(zmag))
+        sep_out, dm_out, fw_out = (np.full(n, np.nan, np.float32) for _ in range(3))
+        if len(tgt) and len(nbr):
+            widest = fw[tgt].max() if epsf is None else max(fw[tgt].max(), np.nanmax(epsf[b][0], initial=0.0))
+            pairs = cKDTree(sky_xyz(src.ps1_ra.values[tgt], src.ps1_dec.values[tgt])).sparse_distance_matrix(
+                cKDTree(sky_xyz(src.ra.values[nbr], src.dec.values[nbr])), chord(RESOLVE_SEARCH_FWHM * widest), output_type='coo_matrix')
+            i, j, sep = tgt[pairs.row], nbr[pairs.col], chord_to_arcsec(pairs.data)
+            dm = pmag[i] - zmag[j]
+            fw_pair = fw[i]
+            if epsf is not None and len(i):
+                widths, cd = epsf[b][0][ccd[i], qid[i]], epsf[b][1][ccd[i], qid[i]]
+                if not np.isfinite(widths).all():
+                    bad = sorted(set(zip(ccd[i][~np.isfinite(widths).all(1)], qid[i][~np.isfinite(widths).all(1)])))
+                    raise RuntimeError(f'{b}: no saved ePSF for the images (ccd, quadrant) {bad}')
+                dx = (src.ra.values[j] - src.ps1_ra.values[i] + 180) % 360 - 180               # the pair's sky offset (deg) ...
+                east, north = dx * np.cos(np.radians(src.ps1_dec.values[i])), src.dec.values[j] - src.ps1_dec.values[i]
+                det = cd[:, 0, 0] * cd[:, 1, 1] - cd[:, 0, 1] * cd[:, 1, 0]                     # ... and its direction in pixels (cd^-1)
+                angle = np.degrees(np.arctan2((cd[:, 0, 0] * north - cd[:, 1, 0] * east) / det, (cd[:, 1, 1] * east - cd[:, 0, 1] * north) / det)) % 180
+                step = EPSF_ANGLES[1] - EPSF_ANGLES[0]; k = np.floor(angle / step).astype(int) % len(EPSF_ANGLES); t = angle / step - np.floor(angle / step)
+                rows = np.arange(len(i))
+                along = (1 - t) * widths[rows, k] + t * widths[rows, (k + 1) % len(EPSF_ANGLES)]   # period 180 deg
+                fw_pair = np.maximum(fw_pair, along)
+            hides = np.flatnonzero((dm >= 0) & (dm > resolvable_dmag(sep, fw_pair)))
+            hides = hides[np.argsort(-sep[hides])]                         # the nearest written last: it is the one recorded
+            sep_out[i[hides]], dm_out[i[hides]], fw_out[i[hides]] = sep[hides], dm[hides], fw_pair[hides]
+        cols[f'{b}_ztf_fwhm'] = np.where(np.isfinite(zmag), np.nan, fw).astype(np.float32)
+        cols[f'{b}_ztf_blend_arcsec'], cols[f'{b}_ztf_blend_dmag'], cols[f'{b}_ztf_blend_fwhm'] = sep_out, dm_out, fw_out
+    return _attach(src, cols)
+
+
 def annotate_bright_stars(src: pd.DataFrame, stars: pd.DataFrame, out_to: float = 3.0) -> pd.DataFrame:
     """`bright_star_d_over_R`: distance to the nearest bright star in units of that star's mask radius
     (`bright_star_radius`); inf beyond `out_to` radii of every star. `in_star_spike`: inside one of a star's eight
@@ -1207,7 +1303,6 @@ def real_checks(src: pd.DataFrame, catalog: int, cuts: Cuts = Cuts()) -> List[Tu
     there. The count is over the PS1 entries the object's detected bands come from (`ps1_stack_detections`). PS1's
     BAD_STACK / SUSPECT_STACK flags are judged per band, on the entry each detected band comes from (`ps1_checks`)."""
     checks = []
-    isolation_arcsec = cuts.isolation_arcsec
     if catalog == 1 and cuts.in_ztf_basin_px_max is not None:              # a faint detection that owns a huge basin sits on light that is not its own
         checks.append((f'ZTF: segmentation basin <= {cuts.in_ztf_basin_px_max:g} px (extended)',
                        src.point_source.values | ~(ztf_basin_px(src) > cuts.in_ztf_basin_px_max)))
@@ -1215,9 +1310,6 @@ def real_checks(src: pd.DataFrame, catalog: int, cuts: Cuts = Cuts()) -> List[Tu
         checks.append((f'PS1: nStackDetections >= {PS1_MIN_STACK_DETECTIONS}', ps1_stack_detections(src) >= PS1_MIN_STACK_DETECTIONS))
         checks.append((f'PS1: nStackDetections >= {PS1_MIN_STACK_DETECTIONS_NO_ZTF} without a ZTF match',
                        (src.ztf_idx.values >= 0) | (ps1_stack_detections(src) >= PS1_MIN_STACK_DETECTIONS_NO_ZTF)))
-    if isolation_arcsec is not None and catalog == 2:                      # last: the waterfall credits it only with what
-        checks.append((f'no other object within {isolation_arcsec:g}"',    # the checks above let through
-                       ~(src.nearest_other_arcsec.values <= isolation_arcsec)))
     return checks
 
 
@@ -1238,13 +1330,18 @@ def branch_band_checks(src: pd.DataFrame, catalog: int, cuts: Cuts = Cuts()) -> 
     `cuts.in_ztf_chi_max`: nearly every ZTF-only detection above it is a DAOPhot shred of a galaxy (ALLSTAR subtracts
     a neighbour only as a PSF at its centre, so the remaining light is fit as more objects, with large residuals);
     on field 860's in_both point sources the 99th percentile of chi is 2.2-2.7 at S/N 5-20. For every catalog, the
-    band inside the envelopes' range (`in_envelope_range`)."""
+    band inside the envelopes' range (`in_envelope_range`). Last, for in_pstarr with `cuts.ztf_resolved`, no brighter
+    neighbour ZTF would have merged the object into (`annotate_blends`); a table without its columns passes."""
     checks = []
     if catalog == 1 and cuts.in_ztf_chi_max is not None:
         point = src.point_source.values
         checks.append((f'ZTF: DAOPhot chi <= {cuts.in_ztf_chi_max:g} (in_ztf point sources)',
                        {b: ~point | ~(src[f'{b}_ztf_chi'].values > cuts.in_ztf_chi_max) for b in BANDS}))
-    return checks + [(RANGE_STEP, {b: in_envelope_range(src, b) for b in BANDS})]
+    checks.append((RANGE_STEP, {b: in_envelope_range(src, b) for b in BANDS}))
+    if catalog == 2 and cuts.ztf_resolved:                                 # last: the waterfall credits it only with what the checks above let through
+        checks.append((RESOLVED_STEP, {b: ~np.isfinite(src[f'{b}_ztf_blend_arcsec'].values) if f'{b}_ztf_blend_arcsec' in src
+                                       else np.ones(len(src), bool) for b in BANDS}))
+    return checks
 
 
 def measured_sides_snr_ok(src: pd.DataFrame, b: str, snr_min: Optional[float] = None) -> np.ndarray:
@@ -1324,6 +1421,7 @@ def population_checks(src: pd.DataFrame) -> List[Tuple[str, np.ndarray]]:
 
 
 RANGE_STEP = f'measured no brighter than {BRIGHT_MAG_MIN:g} mag (the envelopes\' bright edge)'
+RESOLVED_STEP = 'ZTF: resolvable from every brighter matched neighbour'
 SIGMA_STEP = f'|σ| > {SIGMA_BOUNDARY:.0f} in >= 2 bands'
 SIGN_STEP = '... >= 2 of them the same sign'
 
@@ -1524,18 +1622,25 @@ def field_box(src: pd.DataFrame, pad_deg: float = 0.4) -> Tuple[float, float, fl
     return float(ra.min() - pad_deg), float(ra.max() + pad_deg), float(dec.min() - pad_deg), float(dec.max() + pad_deg)
 
 
-def prepare_field(field_id: int, data_dir: Optional[str] = None) -> pd.DataFrame:
+def prepare_field(field_id: int, data_dir: Optional[str] = None, n_jobs: Optional[int] = None) -> pd.DataFrame:
     """The parts that do not depend on the photometry choices: the merged table (`load_merged`) with its Gaia match,
     whether DR2's catalog is missing at its position, its distance to the nearest bright star and whether it is in one
-    of that star's spike strips (oriented along the detector columns, `ztf_columns`). `nearest_other_arcsec` comes
-    with the merged table."""
+    of that star's spike strips (oriented along the detector columns, `ztf_columns`), and the brighter neighbour ZTF
+    would have merged it into, if any (`annotate_blends`). `nearest_other_arcsec` comes with the merged table.
+
+    The blends need each reference image's ePSF, so this also builds and saves them (`Extracting.psf.build_epsfs`, in
+    `n_jobs` processes; cached) from the PSF stars the default cuts select (`psf_stars`, on the in_both chain up to its
+    confident checks). The forced photometry (`rejudge_forced`) reads the same files."""
+    from Extracting.psf import build_epsfs, field_epsf_widths
     data_dir = data_dir or get_data_path()
     base = load_merged(field_id, data_dir)
     gaia = gaia_field(field_id, data_dir, box=field_box(base, pad_deg=GAIA_PAD_DEG))
     stars = bright_stars(field_id, data_dir, gaia=gaia)
     stars['column_pa'], stars['bleed_arm'] = ztf_columns(field_id, stars.ra.values, stars.dec.values, data_dir)
-    base = annotate_gaia(base, gaia)
-    return annotate_bright_stars(annotate_skycells(base), stars)
+    base = annotate_bright_stars(annotate_skycells(annotate_gaia(base, gaia)), stars)
+    sorted_ = assign_catalogs(base)
+    build_epsfs(field_id, sorted_, psf_stars(sorted_, cut_bands(sorted_, 0)[0]), data_dir, n_jobs)
+    return annotate_blends(base, ztf_fwhm(field_id, data_dir), field_epsf_widths(field_id, data_dir))
 
 
 KEPT = 'kept'
@@ -1625,7 +1730,7 @@ PSF_STAR_NAN_DIST = 13.0          # px from a masked pixel: a clean 25 px stamp
 
 
 def psf_stars(src: pd.DataFrame, wf_in_both: 'Waterfall') -> Dict[str, np.ndarray]:
-    """Per band, the PSF stars `Extracting.psf.forced_ztf` builds each image's ePSF from: in_both point sources whose
+    """Per band, the PSF stars each image's ePSF is built from (`Extracting.psf.build_epsfs`): in_both point sources whose
     band is still two-sided after the confident checks (so ZTF flags 0, chi <= ztf_chi_max, clear of masked pixels and
     bright-star masks, clean PS1 band flags and stack; taken before the Gaia steps, which remove stars), and in that
     band well measured, inside the tight point-source locus, isolated, and clear of masked pixels by a stamp."""
@@ -1675,7 +1780,7 @@ def rejudge_forced(field_id: int, src: pd.DataFrame, candidates: Dict[str, pd.Da
     from Extracting.psf import forced_ztf
     rows = np.zeros(len(src), bool); rows[src.index.get_indexer(candidates['in_pstarr'].index)] = True
     targets = forced_targets(src, rows)
-    phot = forced_ztf(field_id, src, targets, psf_stars(src, waterfalls['in_both']), data_dir, n_jobs)
+    phot = forced_ztf(field_id, src, targets, data_dir, n_jobs)
     cols = {}
     for b in BANDS:
         p = phot[phot.band == b].reindex(src.index)
@@ -1717,7 +1822,7 @@ def filter_field(field_id: int, data_dir: Optional[str] = None, cuts: Cuts = Cut
     """Everything above for one field. Returns (src, envelopes, candidates, waterfalls), the last two keyed by catalog
     name; with `save`, writes them under `<data>/fields/<field>/filter/`."""
     data_dir = data_dir or get_data_path()
-    src, envelopes, candidates, waterfalls = filter_prepared(prepare_field(field_id, data_dir), cuts, verbose=verbose)
+    src, envelopes, candidates, waterfalls = filter_prepared(prepare_field(field_id, data_dir, n_jobs), cuts, verbose=verbose)
     if cuts.ztf_forced and len(candidates['in_pstarr']):
         if verbose: print(f"Forced ZTF photometry of {len(candidates['in_pstarr'])} in_pstarr candidates")
         n_before = {k: len(v) for k, v in candidates.items()}

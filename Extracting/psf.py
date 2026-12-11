@@ -1,7 +1,9 @@
 """Forced PSF photometry on ZTF deep reference images, fit the way ZTF's AllStar fits its own PSF catalogs (refpsfcat).
 
 IRSA ships no PSF model with the reference images, so each (band, quadrant) image gets an empirical PSF (Anderson &
-King 2000, photutils `EPSFBuilder`) from clean, isolated, well-measured stars the caller selects. A target is then fit
+King 2000, photutils `EPSFBuilder`) from clean, isolated, well-measured stars the caller selects (`build_epsfs`), saved
+under the field's `quadrants/` with its half-maximum width along EPSF_ANGLES (`epsf_widths`; the resolvability check,
+`filter_field.annotate_blends`, reads those). An image with fewer than MIN_PSF_STARS stars raises. A target is then fit
 at a fixed position jointly with every ZTF detection within NEIGHBOUR_ARCSEC (positions fixed, amplitudes free: one
 linear least-squares problem), so a neighbour's wing is not counted in the target's flux and the target's light is not
 taken by the neighbour. The fit follows AllStar (Stetson 1987, PASP 99, 191; allstar.f) with ZTF's parameters from the
@@ -14,16 +16,17 @@ The magnitudes are uncalibrated: on field 860 (r, c07 q1) forced - refpsfcat is 
 or without a neighbour 2.5-4.5" away (Notebooks/forced_psf_in_pstarr.ipynb, section 6).
 """
 import os
-from typing import Dict, Optional
+from typing import Dict, Optional, Tuple
 
 import numpy as np
 import pandas as pd
 from astropy.nddata import NDData
 from astropy.table import Table
-from photutils.psf import EPSFBuilder, extract_stars
+from photutils.psf import EPSFBuilder, ImagePSF, extract_stars
+from scipy.ndimage import map_coordinates
 from scipy.spatial import cKDTree
 
-from .field_tables import refimg_path
+from .field_tables import _digest, field_dir, quadrant_name, refimg_path
 from .images import Image, load_refimg
 from .kron import background
 from .utils import chord, get_data_path, sky_xyz
@@ -32,7 +35,8 @@ BANDS = ('g', 'r', 'i')
 EPSF_OVERSAMPLING = 4        # photutils default; the coadd's ~1.8 px FWHM is undersampled
 EPSF_STAMP_PX = 19           # star cutouts for the ePSF, radius 9 px: ZTF's own reference PSF radius (refimlog PSF RADIUS)
 EPSF_MAX_ITERS = 10
-MIN_PSF_STARS = 30           # below this an image gets no ePSF and its targets are not measured
+MIN_PSF_STARS = 30           # an image with fewer has no ePSF: `build_epsfs` raises
+EPSF_ANGLES = np.arange(0.0, 180.0, 5.0)   # deg, from +x towards +y in image pixels: the directions the ePSF's width is measured along
 FIT_RADIUS_PX = 1.6          # AllStar FITTING RADIUS as ZTF ran it on the references (refimlog fi_als); fixed, not scaled by FWHM
 PERCENT_ERR = 0.0075         # AllStar PE (refimlog)
 PROFILE_ERR = 0.05           # AllStar PR (refimlog)
@@ -40,7 +44,7 @@ N_ITER = 5                   # re-weightings with the model variance
 NEIGHBOUR_ARCSEC = 20.0      # every ZTF detection this close to a target is fit with it
 BOX_HALF_PX = 32             # fit box half-size; holds a neighbour at NEIGHBOUR_ARCSEC with its PSF
 DEGENERATE_CORR = 0.5        # |corr(target, nearest neighbour)| above this: the blend cannot be split
-FLAG_NO_EPSF, FLAG_DEGENERATE, FLAG_NO_PIXELS = 1, 2, 4
+FLAG_NO_EPSF, FLAG_DEGENERATE, FLAG_NO_PIXELS = 1, 2, 4   # FLAG_NO_EPSF is no longer set (older tables have it)
 
 
 class Quadrant:
@@ -77,6 +81,98 @@ def build_epsf(quad: Quadrant, x: np.ndarray, y: np.ndarray):
     return epsf
 
 
+def epsf_widths(epsf) -> np.ndarray:
+    """The ePSF's half-maximum width (image px) through its centre along each of EPSF_ANGLES: the two half-widths of the
+    cut, each where it first falls to half the central value."""
+    d = np.asarray(epsf.data, float)
+    oy, ox = np.broadcast_to(np.atleast_1d(epsf.oversampling), 2).astype(float)
+    x0, y0 = np.asarray(epsf.origin, float)
+    half = float(map_coordinates(d, [[y0], [x0]], order=3)[0]) / 2
+    r = np.arange(0.0, EPSF_STAMP_PX / 2, 0.01)
+
+    def half_width(deg):
+        t = np.radians(deg)
+        cut = map_coordinates(d, [y0 + r * oy * np.sin(t), x0 + r * ox * np.cos(t)], order=3)
+        j = int(np.argmax(cut < half))
+        if j == 0:
+            raise RuntimeError(f'ePSF never falls to half its peak along {deg:g} deg')
+        return np.interp(half, [cut[j], cut[j - 1]], [r[j], r[j - 1]])
+    return np.array([half_width(a) + half_width(a + 180) for a in EPSF_ANGLES])
+
+
+def epsf_path(field: int, ccd: int, qid: int, band: str, data_dir: Optional[str] = None) -> str:
+    return os.path.join(field_dir(field, data_dir), 'quadrants', f'epsf_{quadrant_name(ccd, qid)}_{band}.npz')
+
+
+def load_epsf(path: str):
+    """(the saved ePSF as a model, its file's arrays): `key`, `n_stars`, `widths` (arcsec, at `angles`), `cd` (the image's
+    pixel-to-sky matrix, deg per px) and `fwhm_header` (arcsec)."""
+    with np.load(path) as z:
+        f = {k: z[k] for k in z.files}
+    return ImagePSF(f['data'], oversampling=f['oversampling'], origin=f['origin']), f
+
+
+def _epsf_job(args) -> int:
+    """One image's ePSF from its stars (ra, dec), saved with its widths; cached, keyed by the stars and the build's
+    parameters. Returns the star count."""
+    field, b, ccd, qid, data_dir, ra, dec, overwrite = args
+    path = epsf_path(field, ccd, qid, b, data_dir)
+    key = _digest(np.asarray(ra, float), np.asarray(dec, float), np.array([EPSF_OVERSAMPLING, EPSF_STAMP_PX, EPSF_MAX_ITERS], float), EPSF_ANGLES)
+    if os.path.exists(path) and not overwrite:
+        with np.load(path) as z:
+            if str(z['key']) == key:
+                return int(z['n_stars'])
+    image = load_refimg(refimg_path(os.path.join(data_dir or get_data_path(), 'ztf_data'), field, ccd, qid, b), b)
+    quad = Quadrant(image)
+    epsf = build_epsf(quad, *quad.to_pixel(ra, dec))
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path + '.part', 'wb') as fh:
+        np.savez(fh, data=np.asarray(epsf.data, float), oversampling=np.asarray(epsf.oversampling), origin=np.asarray(epsf.origin, float), key=key,
+                 n_stars=len(ra), widths=epsf_widths(epsf) * image.pixel_scale, angles=EPSF_ANGLES, cd=image.wcs.pixel_scale_matrix,
+                 fwhm_header=image.fwhm_px * image.pixel_scale)
+    os.replace(path + '.part', path)
+    return len(ra)
+
+
+def build_epsfs(field: int, src: pd.DataFrame, stars: Dict[str, np.ndarray], data_dir: Optional[str] = None, n_jobs: Optional[int] = None,
+                overwrite: bool = False) -> None:
+    """Build and save the ePSF of every reference image (band b, `{b}_ccd`, `{b}_qid`) the table's rows lie on, each from
+    its `stars[b]` rows. Images run in `n_jobs` processes (default: `SLURM_CPUS_PER_TASK`, else 1). Raises, naming
+    every such image, if any has fewer than MIN_PSF_STARS stars."""
+    n_jobs = n_jobs or int(os.environ.get('SLURM_CPUS_PER_TASK', 1))
+    tasks = []
+    for b in BANDS:
+        ccd, qid = (np.nan_to_num(src[f'{b}_{c}'].values.astype(float), nan=-1).astype(int) for c in ('ccd', 'qid'))
+        for c, q in sorted(set(zip(ccd[ccd >= 1], qid[ccd >= 1]))):
+            st = (ccd == c) & (qid == q) & stars[b]
+            tasks.append((field, b, int(c), int(q), data_dir, src.ra.values[st], src.dec.values[st], overwrite))
+    short = [f'{t[1]} {quadrant_name(t[2], t[3])}: {len(t[5])}' for t in tasks if len(t[5]) < MIN_PSF_STARS]
+    if short:
+        raise RuntimeError(f'field {field}: {len(short)} of {len(tasks)} images have fewer than MIN_PSF_STARS = {MIN_PSF_STARS} PSF stars, '
+                           f'so no ePSF ({"; ".join(short)})')
+    if n_jobs > 1 and len(tasks) > 1:
+        from concurrent.futures import ProcessPoolExecutor
+        with ProcessPoolExecutor(min(n_jobs, len(tasks))) as pool:
+            list(pool.map(_epsf_job, tasks))
+    else:
+        for t in tasks:
+            _epsf_job(t)
+
+
+def field_epsf_widths(field: int, data_dir: Optional[str] = None) -> Dict[str, Tuple[np.ndarray, np.ndarray]]:
+    """Per band, the saved ePSFs' (widths, cd) as [ccd, quadrant] tables: the half-maximum width (arcsec) along each of
+    EPSF_ANGLES, and the image's pixel-to-sky matrix (deg per px). NaN where an image has no saved ePSF."""
+    out = {b: (np.full((17, 5, len(EPSF_ANGLES)), np.nan), np.full((17, 5, 2, 2), np.nan)) for b in BANDS}
+    for b in BANDS:
+        for c in range(1, 17):
+            for q in range(1, 5):
+                path = epsf_path(field, c, q, b, data_dir)
+                if os.path.exists(path):
+                    with np.load(path) as z:
+                        out[b][0][c, q], out[b][1][c, q] = z['widths'], z['cd']
+    return out
+
+
 def taper(xx: np.ndarray, yy: np.ndarray, xs: np.ndarray, ys: np.ndarray) -> np.ndarray:
     """AllStar's radial weight to the nearest source: 5 / (5 + u / (1 - u)), u = (r / FIT_RADIUS_PX)^2; 0 beyond it."""
     u = np.min([(xx - a) ** 2 + (yy - c) ** 2 for a, c in zip(xs, ys)], 0) / FIT_RADIUS_PX ** 2
@@ -103,21 +199,20 @@ def fit_psf(quad: Quadrant, epsf, xs: np.ndarray, ys: np.ndarray):
     return f, np.linalg.pinv(Aw.T @ Aw)
 
 
-def _measure_image(ztf_dir: str, field: int, b: str, ccd: int, qid: int, stars: pd.DataFrame, detections: pd.DataFrame,
-                   targets: pd.DataFrame) -> list:
-    """One image's part of `forced_ztf`: its ePSF from `stars` (ra, dec), then every `targets` row (ps1_ra, ps1_dec) fit
-    with the `detections` (ra, dec, mag) within NEIGHBOUR_ARCSEC. Runs in a worker process: it gets only its own rows."""
-    quad = Quadrant(load_refimg(refimg_path(ztf_dir, field, ccd, qid, b), b))
-    epsf = build_epsf(quad, *quad.to_pixel(stars.ra.values, stars.dec.values)) if len(stars) >= MIN_PSF_STARS else None
+def _measure_image(data_dir: Optional[str], field: int, b: str, ccd: int, qid: int, detections: pd.DataFrame, targets: pd.DataFrame) -> list:
+    """One image's part of `forced_ztf`: with its saved ePSF (`build_epsfs`; a missing one raises), every `targets` row
+    (ps1_ra, ps1_dec) fit with the `detections` (ra, dec, mag) within NEIGHBOUR_ARCSEC. Runs in a worker process: it
+    gets only its own rows."""
+    quad = Quadrant(load_refimg(refimg_path(os.path.join(data_dir or get_data_path(), 'ztf_data'), field, ccd, qid, b), b))
+    epsf, saved = load_epsf(epsf_path(field, ccd, qid, b, data_dir))
+    n_stars = int(saved['n_stars'])
     nx, ny = quad.to_pixel(detections.ra.values, detections.dec.values)
     tree = cKDTree(sky_xyz(detections.ra.values, detections.dec.values)); nb_mag = detections.mag.values
     tx, ty = quad.to_pixel(targets.ps1_ra.values, targets.ps1_dec.values)
     rows = []
     for k, (i, ra, dec) in enumerate(zip(targets.index, targets.ps1_ra.values, targets.ps1_dec.values)):
-        r = dict(index=i, band=b, ccd=ccd, qid=qid, zp=quad.image.zero_point, n_stars=len(stars), flux=np.nan, flux_err=np.nan, n_neighbours=0,
+        r = dict(index=i, band=b, ccd=ccd, qid=qid, zp=quad.image.zero_point, n_stars=n_stars, flux=np.nan, flux_err=np.nan, n_neighbours=0,
                  nearest_arcsec=np.nan, nearest_mag=np.nan, corr=np.nan, flag=0)
-        if epsf is None:
-            rows.append({**r, 'flag': FLAG_NO_EPSF}); continue
         n = np.array(tree.query_ball_point(sky_xyz([ra], [dec])[0], chord(NEIGHBOUR_ARCSEC)), int)
         f, cov = fit_psf(quad, epsf, np.r_[tx[k], nx[n]], np.r_[ty[k], ny[n]])
         if f is None:
@@ -133,15 +228,14 @@ def _measure_image(ztf_dir: str, field: int, b: str, ccd: int, qid: int, stars: 
     return rows
 
 
-def forced_ztf(field: int, src: pd.DataFrame, targets: Dict[str, np.ndarray], stars: Dict[str, np.ndarray],
-               data_dir: Optional[str] = None, n_jobs: Optional[int] = None) -> pd.DataFrame:
+def forced_ztf(field: int, src: pd.DataFrame, targets: Dict[str, np.ndarray], data_dir: Optional[str] = None,
+               n_jobs: Optional[int] = None) -> pd.DataFrame:
     """Forced ZTF PSF photometry of the `targets[b]` rows of a filter table at their PS1 positions, in every band b and
     reference image (`{b}_ccd`, `{b}_qid`) that holds them, each fit with the image's ZTF detections within
-    NEIGHBOUR_ARCSEC; the image's ePSF from its `stars[b]` rows. Images run in `n_jobs` processes (default: the Slurm
+    NEIGHBOUR_ARCSEC, with the image's saved ePSF (`build_epsfs`). Images run in `n_jobs` processes (default: the Slurm
     allocation, `SLURM_CPUS_PER_TASK`, else 1). One row per (target, band), indexed by the target's `src` index: flux,
     flux_err (DN), mag, mag_err, snr, the nearest neighbour's distance (arcsec), magnitude and correlation with the
     target, the neighbour count, the image's PSF-star count, and `flag` (FLAG_*)."""
-    ztf_dir = os.path.join(data_dir or get_data_path(), 'ztf_data')
     n_jobs = n_jobs or int(os.environ.get('SLURM_CPUS_PER_TASK', 1))
     tasks = []
     for b in BANDS:
@@ -152,7 +246,7 @@ def forced_ztf(field: int, src: pd.DataFrame, targets: Dict[str, np.ndarray], st
                 continue
             here = (ccd == c) & (qid == q)
             det = src.loc[here & detected, ['ra', 'dec', f'{b}_ztf_psf']].rename(columns={f'{b}_ztf_psf': 'mag'})
-            tasks.append((ztf_dir, field, b, int(c), int(q), src.loc[here & stars[b], ['ra', 'dec']], det,
+            tasks.append((data_dir, field, b, int(c), int(q), det,
                           src.loc[here & targets[b], [f'{b}_ps1_ra', f'{b}_ps1_dec']].set_axis(['ps1_ra', 'ps1_dec'], axis=1)))   # the band's own PS1 entry
     if n_jobs > 1 and len(tasks) > 1:
         from concurrent.futures import ProcessPoolExecutor

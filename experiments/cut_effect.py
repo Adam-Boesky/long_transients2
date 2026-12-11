@@ -9,7 +9,7 @@ removed_<catalog>.csv (every removed object with its key columns) and stamps_<ca
 
   python experiments/cut_effect.py 860 in_ztf_chi_max
   python experiments/cut_effect.py 860 ztf_chi_max --m90 --ps1-deteff Data/fields/000860/review/experiments/ps1_stack_deteff_860.parquet
-  python experiments/cut_effect.py 860 isolation_arcsec --value 2.0 --catalogs in_ztf
+  python experiments/cut_effect.py 860 ztf_resolved --catalogs in_pstarr
 """
 import argparse
 import ast

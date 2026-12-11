@@ -295,17 +295,67 @@ def test_the_nframes_cut_is_off_by_default_and_marks_a_few_frame_ps1_band_untrus
     assert 'PS1: stack nFrames >= 4' in wf.steps
 
 
-def test_isolation_cut_removes_in_pstarr_objects_with_any_other_object_within_3_arcsec():
-    rows = {'in_ztf, other at 2"': {**object_row('DDD', '---'), 'nearest_other_arcsec': 2.0},
-            'in_ztf, other at 0.5"': {**object_row('DDD', '---'), 'nearest_other_arcsec': 0.5},
-            'in_ztf, other at 5"': {**object_row('DDD', '---'), 'nearest_other_arcsec': 5.0},
-            'in_pstarr, other at 2"': {**object_row('---', 'DDD', 4), 'nearest_other_arcsec': 2.0},     # 4 stacks: passes the no-ZTF-match test
-            'in_both, other at 2"': {**object_row('DDD', 'DDD'), 'nearest_other_arcsec': 2.0}}
-    s = ff.assign_catalogs(pd.DataFrame(list(rows.values()), index=list(rows)), OFF)
-    alive = lambda catalog, iso: list(sum(ff.cut_bands(s, catalog, OFF.replace(isolation_arcsec=iso))[0].mask(-1)[b] for b in BANDS) > 0)
-    assert alive(1, 3.0) == alive(1, None) == [True, True, True, False, False]   # in_ztf is not cut
-    assert alive(2, 3.0) == [False] * 5 and alive(2, None) == [False, False, False, True, False]
-    assert alive(0, 3.0) == [False, False, False, False, True]                # in_both is never cut
+def test_two_gaussians_show_a_dip_only_beyond_two_sigma_and_farther_out_the_fainter_one_is():
+    fwhm = 2.0
+    assert list(ff.resolvable_dmag([0.5, 0.849 * fwhm], fwhm)) == [0.0, 0.0]                  # 2 sigma = 0.849 FWHM: no dip at any ratio
+    assert np.allclose(ff.resolvable_dmag(np.array([1.17, 1.35, 1.50, 1.62]) * fwhm, fwhm), [1, 2, 3, 4], atol=0.05)
+    assert ff.resolvable_dmag(ff.RESOLVE_SEARCH_FWHM * fwhm, fwhm)[0] > 13                    # the search radius never decides
+
+
+def _pair(sep_arcsec, nbr_ztf_mag, nbr='DDD', nbr_ps1='DDD'):
+    """An in_pstarr object (PS1 PSF 20 in every band) and a neighbour `sep_arcsec` north of it, in a 2" FWHM image."""
+    tgt = {**object_row('---', 'DDD', 4), 'ps1_ra': 10.0, 'ps1_dec': 20.0}
+    other = {**object_row(nbr, nbr_ps1), 'dec': 20.0 + sep_arcsec / 3600, 'ps1_ra': 10.0, 'ps1_dec': 20.0 + sep_arcsec / 3600,
+             **{f'{b}_ztf_psf': nbr_ztf_mag for b in BANDS}}
+    fwhm = {b: np.full((17, 5), 2.0) for b in BANDS}
+    return ff.annotate_blends(pd.DataFrame([tgt, other], index=['target', 'neighbour']), fwhm)
+
+
+def test_a_ps1_only_object_is_hidden_by_a_brighter_matched_neighbour_inside_the_dip_separation():
+    hidden = lambda *a, **k: bool(np.isfinite(_pair(*a, **k).loc['target', 'r_ztf_blend_arcsec']))
+    assert hidden(2.0, 19.0)                                    # 1 FWHM away, 1 mag brighter: needs 1.17 FWHM
+    assert not hidden(2.0, 19.9)                                # 0.1 mag brighter: resolved at 1 FWHM
+    assert hidden(1.5, 19.9) and not hidden(1.5, 20.5)          # inside 2 sigma any neighbour as bright hides it; a fainter one never does
+    assert not hidden(3.2, 19.0) and hidden(3.2, 15.0)          # 1.6 FWHM: only a neighbour ~4 mag brighter
+    assert not hidden(2.0, 19.0, nbr_ps1='---')                 # a ZTF detection with no PS1 match is not a neighbour
+    s = _pair(2.0, 19.0)
+    assert np.isclose(s.loc['target', 'r_ztf_blend_arcsec'], 2.0, atol=1e-3) and np.isclose(s.loc['target', 'r_ztf_blend_dmag'], 1.0)
+    assert s.loc['target', 'r_ztf_fwhm'] == 2.0 and np.isnan(s.loc['neighbour', 'r_ztf_blend_arcsec'])   # a ZTF-detected band is never a target
+
+
+def test_the_epsf_width_along_the_pair_replaces_a_narrower_header_fwhm():
+    """A neighbour 2" north, 0.2 mag brighter: resolved at the header's 2" FWHM, hidden if the ePSF is 2.6" wide along
+    the pair. North is +y in the image (angle 90 deg), so only the width there counts."""
+    from Extracting.psf import EPSF_ANGLES
+    tgt = {**object_row('---', 'DDD', 4), 'ps1_ra': 10.0, 'ps1_dec': 20.0}
+    other = {**object_row('DDD', 'DDD'), 'dec': 20.0 + 2.0 / 3600, 'ps1_ra': 10.0, 'ps1_dec': 20.0 + 2.0 / 3600, **{f'{b}_ztf_psf': 19.8 for b in BANDS}}
+    src = pd.DataFrame([tgt, other], index=['target', 'neighbour'])
+    fwhm = {b: np.full((17, 5), 2.0) for b in BANDS}
+    cd = np.broadcast_to(np.array([[-1.0, 0.0], [0.0, 1.0]]) / 3600, (17, 5, 2, 2))
+
+    def hidden(width_at_90, elsewhere):
+        w = np.full((17, 5, len(EPSF_ANGLES)), elsewhere); w[..., EPSF_ANGLES == 90] = width_at_90
+        return ff.annotate_blends(src, fwhm, {b: (w, cd) for b in BANDS}).loc['target']
+    assert np.isnan(ff.annotate_blends(src, fwhm).loc['target', 'r_ztf_blend_arcsec'])
+    s = hidden(2.6, 1.0)
+    assert np.isfinite(s.r_ztf_blend_arcsec) and np.isclose(s.r_ztf_blend_fwhm, 2.6)
+    assert np.isnan(hidden(1.0, 2.6).r_ztf_blend_arcsec)                         # wide only across the pair: the header's 2" stands
+    assert np.isnan(hidden(1.5, 1.5).r_ztf_blend_arcsec)                         # an ePSF narrower than the header never loosens it
+    with pytest.raises(RuntimeError, match='no saved ePSF'):
+        hidden(np.nan, np.nan)
+
+
+def test_the_resolvability_check_drops_hidden_in_pstarr_bands_and_no_other_catalogs():
+    s = _pair(2.0, 19.0)
+    s.loc['target', ['g_ztf_blend_arcsec', 'g_ztf_blend_dmag']] = np.nan    # g resolved, r and i hidden: one band left, fewer than two
+    one_left = ff.assign_catalogs(s, OFF)
+    alive = lambda t, catalog, on: list(sum(ff.cut_bands(t, catalog, OFF.replace(ztf_resolved=on))[0].mask(-1)[b] for b in BANDS) > 0)
+    assert alive(one_left, 2, False) == [True, False] and alive(one_left, 2, True) == [False, False]
+    assert alive(one_left, 0, True) == [False, True]            # in_both is never cut
+    s.loc['target', ['r_ztf_blend_arcsec', 'r_ztf_blend_dmag']] = np.nan
+    assert alive(ff.assign_catalogs(s, OFF), 2, True) == [True, False]          # two resolved bands: kept
+    wf = ff.cut_bands(one_left, 2, OFF.replace(ztf_resolved=True))[0]
+    assert wf.steps[-3] == ff.RESOLVED_STEP                     # the last confident step, before the two Gaia checks
 
 
 def test_an_extended_in_ztf_object_with_a_huge_basin_is_dropped():
