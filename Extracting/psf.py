@@ -22,7 +22,7 @@ import numpy as np
 import pandas as pd
 from astropy.nddata import NDData
 from astropy.table import Table
-from photutils.psf import EPSFBuilder, ImagePSF, extract_stars
+from photutils.psf import EPSFBuilder, EPSFFitter, ImagePSF, extract_stars
 from scipy.ndimage import map_coordinates
 from scipy.spatial import cKDTree
 
@@ -77,7 +77,9 @@ def build_epsf(quad: Quadrant, x: np.ndarray, y: np.ndarray):
     inside = (x >= quad.pad + h) & (x < quad.pad + nx - h) & (y >= quad.pad + h) & (y < quad.pad + ny - h)
     x, y = x[inside], y[inside]
     stars = extract_stars(NDData(np.nan_to_num(quad.sub)), Table({'x': x, 'y': y}), size=EPSF_STAMP_PX)
-    epsf, _ = EPSFBuilder(oversampling=EPSF_OVERSAMPLING, maxiters=EPSF_MAX_ITERS, progress_bar=False)(stars)
+    fitter = EPSFFitter()
+    fitter.fit_boxsize = tuple(int(n) for n in fitter.fit_boxsize)     # as an array, astropy's overlap check crashes on a star that drifts off its stamp
+    epsf, _ = EPSFBuilder(oversampling=EPSF_OVERSAMPLING, maxiters=EPSF_MAX_ITERS, progress_bar=False, fitter=fitter)(stars)
     return epsf
 
 
