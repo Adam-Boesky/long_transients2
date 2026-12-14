@@ -755,24 +755,32 @@ def test_a_sub_threshold_measurement_is_used_only_when_brighter_than_the_limit(s
 
 
 def test_a_forced_ztf_measurement_resorts_a_ps1_only_object():
-    rows = {'measured': object_row('---', 'DDD'), 'faint': object_row('---', 'DDD'), 'degenerate': object_row('---', 'DDD')}
+    rows = {'measured': object_row('---', 'DDD'), 'faint': object_row('---', 'DDD'), 'no flux': object_row('---', 'DDD')}
     s = ff.assign_catalogs(pd.DataFrame(list(rows.values()), index=list(rows)), OFF)
     assert list(s.catalog) == [2, 2, 2]
     targets = ff.forced_targets(s, np.ones(len(s), bool))
     assert all(targets[b].all() for b in BANDS)
-    phot = pd.DataFrame([dict(index=i, band=b, flag=flag, mag=mag, mag_err=1.0857 / snr, snr=snr)
-                         for i, mag, snr, flag in (('measured', 20.0, 20.0, 0), ('faint', 21.5, 2.0, 0), ('degenerate', 20.0, 20.0, ff_psf_degenerate()))
+    phot = pd.DataFrame([dict(index=i, band=b, mag=mag, mag_err=1.0857 / abs(snr), snr=snr)
+                         for i, mag, snr in (('measured', 20.0, 20.0), ('faint', 21.5, 2.0), ('no flux', np.nan, -1.0))
                          for b in BANDS]).set_index('index')
     s2 = ff.assign_catalogs(ff.apply_forced(s, phot), OFF)
-    assert list(s2.catalog) == [0, 2, 2]                                      # D/D -> in_both; L beside D stays in_pstarr; a degenerate blend keeps the limit
+    assert list(s2.catalog) == [0, 2, 2]                                      # D/D -> in_both; L beside D stays in_pstarr; a flux <= 0 keeps the limit
     assert list(s2.r_ztf_status) == ['D', 'L', 'U'] and list(s2.r_ztf_forced) == [True, True, False]
     assert s2.loc['faint', 'r_ztf_rec75_limit'] < 21.5 and not s2.loc['faint', 'r_ztf_use_meas']   # fainter than the limit: the limit stands
     assert ff.forced_targets(s2, np.ones(len(s2), bool))['r'].tolist() == [False, False, True]
 
 
-def ff_psf_degenerate():
-    from Extracting.psf import FLAG_DEGENERATE
-    return FLAG_DEGENERATE
+def test_a_forced_ztf_detection_drops_an_extended_ps1_only_objects_bands():
+    ext = {**object_row('---', 'DDD'), **{f'{b}_ps1_kron': 18.5 for b in BANDS}, **{f'{b}_ps1_kron_err': 0.1 for b in BANDS}}   # extended by PS1
+    s = ff.assign_catalogs(pd.DataFrame([ext] * 2, index=['detected', 'faint']), OFF)
+    assert not s.point_source.any() and list(s.catalog) == [2, 2]
+    assert all(ff.forced_targets(s, np.ones(len(s), bool))[b].all() for b in BANDS)
+    phot = pd.DataFrame([dict(index=i, band=b, mag=mag, mag_err=1.0857 / snr, snr=snr)
+                         for i, mag, snr in (('detected', 20.0, 20.0), ('faint', 21.5, 2.0)) for b in BANDS]).set_index('index')
+    s2 = ff.assign_catalogs(ff.apply_forced(s, phot), OFF)
+    assert not s2.point_source.any()                                          # a PSF magnitude without a Kron has no say in the morphology
+    assert list(s2.r_ztf_status) == ['X', 'L'] and list(s2.r_cat) == [-1, 2]  # a source ZTF has but cannot judge; below S/N 5 the limit stands
+    assert list(s2.catalog) == [-1, 2] and not s2.loc['faint', 'r_ztf_use_meas']
 
 
 def test_a_proper_motion_must_be_significant_and_above_the_quaia_limit():

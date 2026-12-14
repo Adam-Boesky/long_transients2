@@ -1744,20 +1744,22 @@ def psf_stars(src: pd.DataFrame, wf_in_both: 'Waterfall') -> Dict[str, np.ndarra
 
 
 def forced_targets(src: pd.DataFrame, rows: np.ndarray) -> Dict[str, np.ndarray]:
-    """Per band, the `rows` (boolean) where forced ZTF photometry can replace the limit: a point source compared PS1
-    against the ZTF limit with nothing in ZTF's catalog (an extended object is judged in Kron, which a PSF fit is not)."""
-    return {b: rows & src.point_source.values & (src[f'{b}_cat'].values == 2) & ~ztf_detected(src, b) for b in BANDS}
+    """Per band, the `rows` (boolean) where forced ZTF photometry can test the limit: PS1 compared against the ZTF
+    limit with nothing measured by ZTF. A point source is then judged on the forced magnitude. An extended object is
+    judged in Kron, which a PSF fit is not: its forced detection at S/N >= SNR_MIN only shows ZTF has a source there,
+    so the band's limit does not apply and the band is dropped (`ztf_checks`: a detection without a Kron)."""
+    return {b: rows & (src[f'{b}_cat'].values == 2) & ~ztf_detected(src, b) for b in BANDS}
 
 
 def apply_forced(src: pd.DataFrame, phot: pd.DataFrame) -> pd.DataFrame:
     """Fill the ZTF side of each (row, band) `Extracting.psf.forced_ztf` measured with its forced flux, as a ZTF
     measurement the rest of the pipeline reads like any other (`ztf_detected`: a finite `{b}_ztf_psf`; D at S/N >=
     SNR_MIN, else L): `{b}_ztf_psf`, `_psf_err`, `_snr`, flags 0, chi and sharp NaN (no DAOPhot fit), `{b}_ztf_forced`
-    True. A flagged fit (no ePSF, a degenerate blend) or a flux <= 0 leaves the band as it was: the limit stands."""
+    True. A flux <= 0 (no magnitude) leaves the band as it was: the limit stands."""
     src = src.copy()
     for b in BANDS:
         src[f'{b}_ztf_forced'] = False
-        p = phot[(phot.band == b) & (phot.flag == 0) & np.isfinite(phot.mag)]
+        p = phot[(phot.band == b) & np.isfinite(phot.mag)]
         i = src.index.get_indexer(p.index)
         for col, v in ((f'{b}_ztf_psf', p.mag.values), (f'{b}_ztf_psf_err', p.mag_err.values), (f'{b}_ztf_snr', p.snr.values),
                        (f'{b}_ztf_flags', 0), (f'{b}_ztf_chi', np.nan), (f'{b}_ztf_sharp', np.nan), (f'{b}_ztf_forced', True)):
@@ -1765,7 +1767,7 @@ def apply_forced(src: pd.DataFrame, phot: pd.DataFrame) -> pd.DataFrame:
     return src
 
 
-FORCED_COLS = ['ztf_forced_flux', 'ztf_forced_flux_err', 'ztf_forced_snr', 'ztf_forced_flag', 'ztf_forced_nearest_arcsec', 'ztf_forced_corr']
+FORCED_COLS = ('flux', 'flux_err', 'snr', 'nearest_arcsec', 'corr')     # of `forced_ztf`, stored as `{b}_ztf_forced_<name>`; the magnitude goes in `{b}_ztf_psf` (`apply_forced`)
 
 
 def rejudge_forced(field_id: int, src: pd.DataFrame, candidates: Dict[str, pd.DataFrame], waterfalls: Dict[str, 'Waterfall'],
@@ -1774,9 +1776,12 @@ def rejudge_forced(field_id: int, src: pd.DataFrame, candidates: Dict[str, pd.Da
     every ZTF detection within 20"), then each re-sorted (`assign_catalogs`) and re-judged (`cut_bands`, `judge_bands`)
     with the field's envelopes as they are; the forced bands never enter an envelope. ZTF's catalog misses a companion
     a few arcsec from a brighter object (DAOPhot folds it into the neighbour), so PS1's detection was being compared
-    with a ZTF limit that did not apply. Returns (src, candidates, phot): `src` with `{b}_ztf_forced*` columns and,
-    for the re-judged rows, their new `catalog`, statuses and `outcome` (prefixed 'forced ZTF: '); the candidate
-    tables with the in_pstarr rows replaced by whatever survives, in the catalog it now sorts into."""
+    with a ZTF limit that did not apply. A point source's forced magnitude is compared like a catalog one; an extended
+    object's only tells whether ZTF has a source there (`forced_targets`). Returns (src, candidates, phot): `src` with
+    every fit's result (`{b}_ztf_forced_<FORCED_COLS>`, NaN where not fit), `{b}_ztf_forced` (the fit fills the ZTF
+    side) and, for the re-judged rows, their new `catalog`, statuses and `outcome` (prefixed 'forced ZTF: '); the
+    candidate tables, which carry the same columns, with the in_pstarr rows replaced by whatever survives, in the
+    catalog it now sorts into."""
     from Extracting.psf import forced_ztf
     rows = np.zeros(len(src), bool); rows[src.index.get_indexer(candidates['in_pstarr'].index)] = True
     targets = forced_targets(src, rows)
@@ -1784,7 +1789,7 @@ def rejudge_forced(field_id: int, src: pd.DataFrame, candidates: Dict[str, pd.Da
     cols = {}
     for b in BANDS:
         p = phot[phot.band == b].reindex(src.index)
-        for c in ('flux', 'flux_err', 'snr', 'flag', 'nearest_arcsec', 'corr'):
+        for c in FORCED_COLS:
             cols[f'{b}_ztf_forced_{c}'] = p[c].values
     src = _attach(src, cols)
     sub = apply_forced(src[rows], phot)

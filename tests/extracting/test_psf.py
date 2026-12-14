@@ -89,6 +89,9 @@ def test_the_field_epsfs_are_built_once_saved_and_read_by_the_forced_photometry(
     psf.build_epsfs(860, src, stars, str(tmp_path))                              # the same stars: read from the cache
     targets = {'g': none, 'i': none, 'r': np.arange(n) == n - 1}
     phot = psf.forced_ztf(860, src, targets, str(tmp_path))
-    assert len(phot) == 1 and phot.flag.iloc[0] in (0, psf.FLAG_DEGENERATE) and phot.flux.iloc[0] == pytest.approx(ff_, rel=0.1)
+    assert len(phot) == 1 and phot.flux.iloc[0] == pytest.approx(ff_, rel=0.1)
     with pytest.raises(RuntimeError, match='fewer than MIN_PSF_STARS'):
         psf.build_epsfs(860, src, {**stars, 'r': np.arange(n) < 5}, str(tmp_path))
+    monkeypatch.setattr(psf, 'fit_psf', lambda *a: (None, None))                 # a target without usable pixels is an error
+    with pytest.raises(RuntimeError, match='1 of 1 forced targets have no usable pixels'):
+        psf.forced_ztf(860, src, targets, str(tmp_path))

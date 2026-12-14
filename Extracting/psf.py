@@ -43,8 +43,6 @@ PROFILE_ERR = 0.05           # AllStar PR (refimlog)
 N_ITER = 5                   # re-weightings with the model variance
 NEIGHBOUR_ARCSEC = 20.0      # every ZTF detection this close to a target is fit with it
 BOX_HALF_PX = 32             # fit box half-size; holds a neighbour at NEIGHBOUR_ARCSEC with its PSF
-DEGENERATE_CORR = 0.5        # |corr(target, nearest neighbour)| above this: the blend cannot be split
-FLAG_NO_EPSF, FLAG_DEGENERATE, FLAG_NO_PIXELS = 1, 2, 4   # FLAG_NO_EPSF is no longer set (older tables have it)
 
 
 class Quadrant:
@@ -204,29 +202,30 @@ def fit_psf(quad: Quadrant, epsf, xs: np.ndarray, ys: np.ndarray):
 def _measure_image(data_dir: Optional[str], field: int, b: str, ccd: int, qid: int, detections: pd.DataFrame, targets: pd.DataFrame) -> list:
     """One image's part of `forced_ztf`: with its saved ePSF (`build_epsfs`; a missing one raises), every `targets` row
     (ps1_ra, ps1_dec) fit with the `detections` (ra, dec, mag) within NEIGHBOUR_ARCSEC. Runs in a worker process: it
-    gets only its own rows."""
+    gets only its own rows. Raises if any target has no usable pixels: the filter sends only covered, unmasked positions."""
     quad = Quadrant(load_refimg(refimg_path(os.path.join(data_dir or get_data_path(), 'ztf_data'), field, ccd, qid, b), b))
     epsf, saved = load_epsf(epsf_path(field, ccd, qid, b, data_dir))
     n_stars = int(saved['n_stars'])
     nx, ny = quad.to_pixel(detections.ra.values, detections.dec.values)
     tree = cKDTree(sky_xyz(detections.ra.values, detections.dec.values)); nb_mag = detections.mag.values
     tx, ty = quad.to_pixel(targets.ps1_ra.values, targets.ps1_dec.values)
-    rows = []
+    rows, no_pixels = [], []
     for k, (i, ra, dec) in enumerate(zip(targets.index, targets.ps1_ra.values, targets.ps1_dec.values)):
         r = dict(index=i, band=b, ccd=ccd, qid=qid, zp=quad.image.zero_point, n_stars=n_stars, flux=np.nan, flux_err=np.nan, n_neighbours=0,
-                 nearest_arcsec=np.nan, nearest_mag=np.nan, corr=np.nan, flag=0)
+                 nearest_arcsec=np.nan, nearest_mag=np.nan, corr=np.nan)
         n = np.array(tree.query_ball_point(sky_xyz([ra], [dec])[0], chord(NEIGHBOUR_ARCSEC)), int)
         f, cov = fit_psf(quad, epsf, np.r_[tx[k], nx[n]], np.r_[ty[k], ny[n]])
         if f is None:
-            rows.append({**r, 'flag': FLAG_NO_PIXELS}); continue
+            no_pixels.append(f'({ra:.5f}, {dec:.5f})'); continue
         r.update(flux=f[0], flux_err=np.sqrt(cov[0, 0]), n_neighbours=len(n))
         if len(n):
             j = int(np.argmin(np.hypot(nx[n] - tx[k], ny[n] - ty[k])))
             r.update(nearest_arcsec=np.hypot(nx[n][j] - tx[k], ny[n][j] - ty[k]) * quad.image.pixel_scale, nearest_mag=nb_mag[n][j],
-                     corr=cov[0, 1 + j] / np.sqrt(cov[0, 0] * cov[1 + j, 1 + j]))
-            if abs(r['corr']) > DEGENERATE_CORR:
-                r['flag'] = FLAG_DEGENERATE
+                     corr=cov[0, 1 + j] / np.sqrt(cov[0, 0] * cov[1 + j, 1 + j]))   # a blend's cost is already in flux_err: 1 / sqrt(1 - corr^2)
         rows.append(r)
+    if no_pixels:
+        raise RuntimeError(f'field {field} {b} {quadrant_name(ccd, qid)}: {len(no_pixels)} of {len(targets)} forced targets have no usable pixels '
+                           f'({"; ".join(no_pixels)})')
     return rows
 
 
@@ -237,7 +236,7 @@ def forced_ztf(field: int, src: pd.DataFrame, targets: Dict[str, np.ndarray], da
     NEIGHBOUR_ARCSEC, with the image's saved ePSF (`build_epsfs`). Images run in `n_jobs` processes (default: the Slurm
     allocation, `SLURM_CPUS_PER_TASK`, else 1). One row per (target, band), indexed by the target's `src` index: flux,
     flux_err (DN), mag, mag_err, snr, the nearest neighbour's distance (arcsec), magnitude and correlation with the
-    target, the neighbour count, the image's PSF-star count, and `flag` (FLAG_*)."""
+    target, the neighbour count and the image's PSF-star count."""
     n_jobs = n_jobs or int(os.environ.get('SLURM_CPUS_PER_TASK', 1))
     tasks = []
     for b in BANDS:
@@ -258,7 +257,7 @@ def forced_ztf(field: int, src: pd.DataFrame, targets: Dict[str, np.ndarray], da
         parts = [_measure_image(*t) for t in tasks]
     rows = [r for part in parts for r in part]
     out = pd.DataFrame(rows, columns=['index', 'band', 'ccd', 'qid', 'zp', 'n_stars', 'flux', 'flux_err', 'n_neighbours', 'nearest_arcsec',
-                                      'nearest_mag', 'corr', 'flag']).set_index('index')
+                                      'nearest_mag', 'corr']).set_index('index')
     pos = out.flux.values > 0                                                   # a flux <= 0 has no magnitude
     out['mag'] = np.where(pos, out.zp.values - 2.5 * np.log10(np.where(pos, out.flux.values, 1.0)), np.nan)
     out['mag_err'] = np.where(pos, 2.5 / np.log(10) * out.flux_err.values / np.where(pos, out.flux.values, 1.0), np.nan)
