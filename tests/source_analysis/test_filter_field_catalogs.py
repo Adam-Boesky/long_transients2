@@ -140,16 +140,16 @@ def test_an_in_both_object_drops_its_d_u_bands_and_keeps_d_l_bands_beside_a_sing
     assert z != src.loc['6', 'g_ztf_rec75_limit'] or np.isnan(z)
 
 
-def test_an_in_pstarr_object_needs_two_ps1_stack_detections_four_without_a_ztf_match_and_in_both_none():
+def test_an_in_pstarr_object_needs_two_ps1_stack_detections_with_or_without_a_ztf_match_and_in_both_none():
     rows = {'in_pstarr, ZTF match, 1 detection': object_row('LLL', 'DDD', 1), 'in_pstarr, ZTF match, 2 detections': object_row('LLL', 'DDD', 2),
-            'in_pstarr, no ZTF, 3 detections': object_row('---', 'DDD', 3), 'in_pstarr, no ZTF, 4 detections': object_row('---', 'DDD', 4),
+            'in_pstarr, no ZTF, 1 detection': object_row('---', 'DDD', 1), 'in_pstarr, no ZTF, 2 detections': object_row('---', 'DDD', 2),
             'in_both, 1 detection': object_row('DDD', 'DDD', 1), 'in_both, 2 detections': object_row('DDD', 'DDD', 2),
             'in_ztf, 1 detection': object_row('DDD', 'LLL', 1)}
     s = ff.assign_catalogs(pd.DataFrame(list(rows.values()), index=list(rows)), OFF)
     def survivors(catalog):
         wf = ff.run_branch(s, catalog, OFF)[1]
         return sum(wf.mask(LAST_CONFIDENT(wf))[b] for b in BANDS) > 0
-    assert list(survivors(2)) == [False, True, False, True, False, False, False]    # PS1 alone vouches without a ZTF match: 4 stacks
+    assert list(survivors(2)) == [False, True, False, True, False, False, False]    # the same bar without a ZTF match (PS1_MIN_STACK_DETECTIONS_NO_ZTF)
     assert list(survivors(0)) == [False, False, False, False, True, True, False]    # in_both: ZTF vouches for it, no stack-detection test
     assert list(survivors(1)) == [False, False, False, False, False, False, True]   # in_ztf: the PS1 side is a limit, no stack test
 

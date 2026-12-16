@@ -142,7 +142,8 @@ DEFECT, PEAK_ON_SPIKE, SATSTAR = 2048, 1 << 29, 128        # infoFlag
 ON_SPIKE, ON_STARCORE, ON_BURNTOOL, SATSTAR_PROFILE = 8, 16, 32, 4096   # infoFlag2
 PSF_QF_MIN = 0.85               # PS1 psfQfPerfect: PSF-weighted unmasked fraction (Magnier et al. 2020 'generous' threshold)
 PS1_MIN_STACK_DETECTIONS = 2    # where PS1's side is a measurement (in_both, in_pstarr): PS1 detected the object in at least this many stacks
-PS1_MIN_STACK_DETECTIONS_NO_ZTF = 4   # ... for an in_pstarr object with no ZTF match: PS1 alone vouches for it (real sources: >= 4, one per band)
+PS1_MIN_STACK_DETECTIONS_NO_ZTF = 2   # ... for an in_pstarr object with no ZTF match, where PS1 alone vouches for it. Was 4 (real sources: one per band);
+                                      # 2 since 2026-12-16 as a trial for the pilot rerun, which makes this the same bar as the one above
 BRIGHT_STAR_G_MAX = 13.5        # Gaia stars brighter than this get a mask circle and spike strips (ZTF saturates at ~12.5-13.2 mag per exposure, ZSDS section 11)
 SELF_ARCSEC = 1.0               # a mask star this close to an object is the object itself
 SPIKE_PA = (0.0, 30.0, 90.0, 150.0, 180.0, 210.0, 270.0, 330.0)   # ZTF diffraction spikes: angles (deg, through E) of the eight arms from the detector columns (`ztf_columns`)
