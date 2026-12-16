@@ -27,8 +27,8 @@ unmatched PS1 object), and every band of it is judged in the same order, each st
      from the primary skycell of the band's PS1 entry and, for a detection, the band measured on the primary stack
      (infoFlag3 STACK_PRIMARY);
   2. detection (`detection_status`): on a usable side, D a measurement at S/N >= SNR_MIN, L one below it (a ZTF
-     detection under SNR_MIN, a PS1 measurement, forced fluxes <= 0 included), U nothing measured (no ZTF detection, no
-     PS1 object): the survey's limit stands in. The measurement, its S/N and everything after it are the photometry
+     detection under SNR_MIN, a PS1 measurement; either survey's forced fluxes, those <= 0 included), U nothing
+     measured (no ZTF detection or forced fit, no PS1 object): the survey's limit stands in. The measurement, its S/N and everything after it are the photometry
      the object's morphology commits it to (`band_photometry`, `point_source`: PSF for a point source, Kron for an
      extended object; the other kind is never read again);
   3. comparison and sorting: `COMPARISON` maps the (ZTF, PS1) pair to what the band compares, `{b}_cat`: 0 ZTF
@@ -56,9 +56,9 @@ unmatched PS1 object), and every band of it is judged in the same order, each st
      a galaxy's light, which ALLSTAR subtracts only as a PSF at the galaxy's centre), for every catalog the band
      inside the envelopes' range (`in_envelope_range`), and last, for in_pstarr with `ztf_resolved`, ZTF able to
      show the object as its own peak (`annotate_blends`): no object matched in both surveys and at least as bright
-     close enough that, at the image's FWHM (the larger of the header's and its ePSF's width along the pair), the
-     pair's summed profile has no dip (`resolvable_dmag`; a PS1-only object there is a piece of the neighbour's
-     light or merged into it);
+     close enough that the Kron culling rule, on the pair as the image's ePSF, zero point and noise predict it,
+     merges the object into the neighbour (`Extracting.blend.blend_grid`; a PS1-only object there is a piece of the
+     neighbour's light or merged into it);
   5. population: no Gaia proper motion or parallax at 5 sigma;
   6. calibrate, once, from what survives 4 in every catalog (the Gaia checks of 5 do not apply to the envelope sample:
      they remove nearly every bright point source, which the envelopes need): the limits above and, per band, one KDE envelope
@@ -93,6 +93,7 @@ The optional cuts are a `Cuts` (defaults: the full pipeline; `NO_CUTS`: none of 
 `filter_prepared`, `assign_catalogs`, `cut_bands` and `run_branch`. Everything is a function of a pandas frame; the
 only state is the `Waterfall` record each catalog returns, from which the outcomes are derived.
 """
+import glob
 import os
 import warnings
 from dataclasses import dataclass, field, replace
@@ -159,9 +160,6 @@ ENVELOPE_MONOTONE_FROM = 20.0   # fainter than this, no envelope edge comes in f
 ENVELOPE_MIN_PER_ROW = 50       # an envelope row with fewer objects is not measured: it takes the nearest measured row
 ERR_FLOOR_MAG = 0.01            # calibration floor per survey (PS1 ubercal, zubercal: ~1%), added in quadrature
 MAG_SNR = 2.5 / np.log(10)      # S/N of a magnitude with error e is MAG_SNR / e (Kron magnitudes carry no flux S/N of their own)
-FWHM_PER_SIGMA = 2.0 * np.sqrt(2.0 * np.log(2.0))   # of a Gaussian
-RESOLVE_SEARCH_FWHM = 2.5       # ZTF neighbours are searched this many FWHM around an object ZTF did not detect: farther out the pair shows a
-                                # dip (`resolvable_dmag`) unless the neighbour is > 13.9 mag brighter (Notebooks/resolvability_cut)
 
 
 @dataclass(frozen=True)
@@ -179,7 +177,7 @@ class Cuts:
     ps1_sky_max: Optional[float] = 1e-7       # a PS1 band with residual sky above this (Jy/arcsec^2) is untrustworthy
     ps1_min_nframes: Optional[int] = 4        # a PS1 band from a stack of fewer input frames is untrustworthy
     in_ztf_basin_px_max: Optional[float] = 150   # drop extended in_ztf objects whose ZTF segmentation basin is larger than this (pixels) in some band: field 860's 99th percentile is 150-190 px, its ZTF-only streaks and scattered-light peaks own 145-2,000
-    ztf_resolved: bool = True                 # an in_pstarr band ZTF could not have shown as its own peak beside a brighter object matched in both surveys is dropped (`annotate_blends`; replaced the flat `isolation_arcsec` on 2026-12-10)
+    ztf_resolved: bool = True                 # an in_pstarr band ZTF could not have shown as its own peak beside a brighter object matched in both surveys is dropped (`annotate_blends`; replaced the flat `isolation_arcsec` on 2026-12-10, judged with the per-image blend grid since 2026-12-16)
     snr_keep: Optional[float] = None          # optional last step: a candidate's band needs this S/N on every side it measures (off: the site filters on S/N)
     envelope_clip_mad: Optional[float] = 5.0  # envelope sample clipped at this many MAD-sigma of its rolling median (the envelope's own windows)
     ztf_forced: bool = True                   # `filter_field`: forced ZTF PSF photometry of the in_pstarr candidates, then re-sorted and re-judged (`rejudge_forced`)
@@ -349,14 +347,15 @@ def band_photometry(src: pd.DataFrame, b: str, side: str, point: Optional[np.nda
     column). Everything after the morphology reads photometry through here and never the other kind. The S/N is the
     catalog's own for PSF (DAOPhot's `snr`; PS1's flux over its error, forced fluxes included, so it can be <= 0) and
     MAG_SNR / error for Kron. `measured`: the side has that photometry (a point source on the PS1 side: any flux
-    measurement, a forced flux <= 0 included, so it still counts as sub-threshold). An extended object without a Kron
+    measurement, a forced flux <= 0 included, so it still counts as sub-threshold; on the ZTF side a magnitude or a
+    forced fit, `ztf_forced`, likewise). An extended object without a Kron
     has no measurement on that side: where its PSF S/N is under SNR_MIN that is a sub-threshold source and the limit
     stands in (`detection_status` L); where the PSF says a significant source is there, the side is unusable
     (`ztf_checks`, `ps1_checks`: it cannot be judged, and is not a non-detection either)."""
     point = src.point_source.values if point is None else np.asarray(point, bool)
     psf, psf_err = src[f'{b}_{side}_psf'].values, src[f'{b}_{side}_psf_err'].values
     kron, kron_err = src[f'{b}_{side}_kron'].values, src[f'{b}_{side}_kron_err'].values
-    psf_measured = src[f'{b}_ps1_meas'].values if side == 'ps1' else np.isfinite(psf)
+    psf_measured = src[f'{b}_ps1_meas'].values if side == 'ps1' else np.isfinite(psf) | ztf_forced(src, b)
     kron_measured = np.isfinite(kron) & (kron_err > 0)
     mag, err = np.where(point, psf, kron), np.where(point, psf_err, kron_err)
     snr = np.where(point, src[f'{b}_{side}_snr'].values, MAG_SNR / np.where(kron_err > 0, kron_err, np.nan))
@@ -366,11 +365,18 @@ def band_photometry(src: pd.DataFrame, b: str, side: str, point: Optional[np.nda
 
 # ----------------------------------------------------------------------------------------------- trust, detection, catalogs
 
+def ztf_forced(src: pd.DataFrame, b: str) -> np.ndarray:
+    """The ZTF side of band b is a forced fit at the PS1 position (`apply_forced`), whatever the flux's sign: PS1's
+    `{b}_ps1_meas` for a forced flux. False before the fits are run."""
+    return src[f'{b}_ztf_forced'].values.astype(bool) if f'{b}_ztf_forced' in src else np.zeros(len(src), bool)
+
+
 def ztf_detected(src: pd.DataFrame, b: str, point: Optional[np.ndarray] = None) -> np.ndarray:
-    """ZTF measured the object in band b: its DAOPhot catalog has it (a ZTF magnitude there), or, for an extended
-    object (`point`, else the `point_source` column), the builder measured a Kron at its position (`{b}_ztf_kron_seeded`:
-    a PS1-matched object ZTF detected in another band). A point source is judged on PSF, which a seeded Kron is not."""
-    det = np.isfinite(src[f'{b}_ztf_psf'].values)
+    """ZTF measured the object in band b: its DAOPhot catalog has it (a ZTF magnitude there), a forced fit measured
+    its position (`ztf_forced`; a flux <= 0 has no magnitude), or, for an extended object (`point`, else the
+    `point_source` column), the builder measured a Kron at its position (`{b}_ztf_kron_seeded`: a PS1-matched object
+    ZTF detected in another band). A point source is judged on PSF, which a seeded Kron is not."""
+    det = np.isfinite(src[f'{b}_ztf_psf'].values) | ztf_forced(src, b)
     if f'{b}_ztf_kron_seeded' not in src:
         return det
     if point is None:
@@ -487,8 +493,8 @@ def usable_sides(src: pd.DataFrame, b: str, point: np.ndarray, cuts: Cuts = Cuts
 def detection_status(src: pd.DataFrame, b: str, point: Optional[np.ndarray] = None) -> Tuple[np.ndarray, np.ndarray]:
     """Step 2, detection: (ZTF, PS1) status of band b per object, what each survey has there in the photometry the
     morphology commits it to (`band_photometry`): 'D' a measurement at S/N >= SNR_MIN, 'L' a measurement below it (a
-    ZTF detection under SNR_MIN, a PS1 measurement, forced fluxes included), 'U' nothing measured (no ZTF detection,
-    or no PS1 object): the survey's limit stands in."""
+    ZTF detection under SNR_MIN, a PS1 measurement; either survey's forced fluxes, those <= 0 included), 'U' nothing
+    measured (no ZTF detection or forced fit, or no PS1 object): the survey's limit stands in."""
     z_snr, p_snr = band_photometry(src, b, 'ztf', point)[2], band_photometry(src, b, 'ps1', point)[2]
     z = np.where(~ztf_detected(src, b, point), 'U', np.where(z_snr >= SNR_MIN, 'D', 'L'))
     p = np.where(src.ps1_idx.values < 0, 'U', np.where(p_snr >= SNR_MIN, 'D', 'L'))
@@ -1071,7 +1077,6 @@ def ztf_columns(field_id: int, ra: np.ndarray, dec: np.ndarray, data_dir: Option
     detector columns (+y), from the quadrant's WCS. `bleed_arm`: the SPIKE_PA arm a saturated star's bleed trail runs
     along, 0 (+y) on quadrants 1-2 and 180 (-y) on 3-4, i.e. towards the middle of the CCD (every star checked on 7
     fields; Notebooks/star_mask_860). Zeros and NaN, with a warning, when the field has no reference images."""
-    import glob
     from astropy.coordinates import position_angle
     from astropy.io import fits
     from astropy.wcs import WCS
@@ -1099,95 +1104,12 @@ def ztf_columns(field_id: int, ra: np.ndarray, dec: np.ndarray, data_dir: Option
     return (out + 180) % 360 - 180, bleed[which]
 
 
-def resolvable_dmag(sep_arcsec: np.ndarray, fwhm_arcsec: np.ndarray) -> np.ndarray:
-    """The largest magnitude difference at which two point sources this far apart still show two peaks under a Gaussian
-    PSF of this FWHM: -2.5 log10 of the critical light ratio x^2 exp((x^-2 - x^2) / 2), x = (rho + sqrt(rho^2 - 4)) / 2,
-    rho the separation in PSF sigma (Penoyre 2025, RASTI 5, eq. 28; arXiv:2512.05047). 0 for rho <= 2, where no pair
-    does. No dip is no separate DAOPhot detection (`find` takes peaks and ALLSTAR adds none); a dip does not promise
-    one, so this is a lower bound on what ZTF merges."""
-    rho = np.atleast_1d(np.asarray(sep_arcsec, float) * FWHM_PER_SIGMA / np.asarray(fwhm_arcsec, float))
-    out = np.zeros_like(rho); ok = rho > 2
-    x = (rho[ok] + np.sqrt(rho[ok] ** 2 - 4)) / 2
-    out[ok] = -2.5 * np.log10(x ** 2 * np.exp((x ** -2 - x ** 2) / 2))
-    return np.where(np.isfinite(rho), out, np.nan)
-
-
-def ztf_fwhm(field_id: int, data_dir: Optional[str] = None) -> Dict[str, np.ndarray]:
-    """Per band, the FWHM (arcsec) of the field's reference images as a [ccd, quadrant] table (NaN where there is none):
-    the header's MEDFWHM (pixels; `Extracting.images.load_refimg` reads the same) times the image's pixel scale. Empty
-    tables, with a warning, when the field has no reference images."""
-    import glob
-    from astropy.io import fits
-    from astropy.wcs import WCS
-    from astropy.wcs.utils import proj_plane_pixel_scales
-    out = {b: np.full((17, 5), np.nan) for b in BANDS}
-    paths = sorted(glob.glob(os.path.join(data_dir or get_data_path(), 'ztf_data', f'field{int(field_id):06d}', '*_refimg.fits')))
-    if not paths:
-        warnings.warn(f'field {field_id}: no ZTF reference images, no FWHM for the resolvability check (`annotate_blends`)')
-    for path in paths:
-        band, ccd, qid = os.path.basename(path).split('_')[2:5]             # ztf_<field>_z<b>_c<cc>_q<q>_refimg.fits
-        h = fits.getheader(path)
-        px = float(h['MEDFWHM']) if 'MEDFWHM' in h else float(h['SEEING'])
-        with warnings.catch_warnings():
-            warnings.simplefilter('ignore')
-            scale = float(np.mean(proj_plane_pixel_scales(WCS(h)))) * 3600.0
-        if band[1] in out:
-            out[band[1]][int(ccd[1:]), int(qid[1:])] = px * scale
-    return out
-
-
-def annotate_blends(src: pd.DataFrame, fwhm: Dict[str, np.ndarray],
-                    epsf: Optional[Dict[str, Tuple[np.ndarray, np.ndarray]]] = None) -> pd.DataFrame:
-    """Per band, for every PS1 object ZTF's catalog does not have in it: `{b}_ztf_fwhm` (arcsec; of the band's reference
-    image at the object, `ztf_fwhm`) and, where ZTF could not have shown it as its own peak, the nearest neighbour that
-    hides it: `{b}_ztf_blend_arcsec` (their separation), `{b}_ztf_blend_dmag` (how much brighter the neighbour is) and
-    `{b}_ztf_blend_fwhm` (the FWHM the pair was judged with); all NaN where nothing hides it. A neighbour is an object
-    matched in both surveys with a ZTF detection in the band, at its ZTF position and ZTF PSF magnitude (what ZTF
-    recorded: a merged detection sits towards the hidden object and holds its flux). It hides the object, at its PS1
-    position and PS1 PSF magnitude, if it is at least as bright and brighter by more than `resolvable_dmag` at their
-    separation. A fainter neighbour hides nothing: the merged peak would be on the object, which would then be matched.
-
-    The FWHM of a pair is the header's, or with `epsf` (`Extracting.psf.field_epsf_widths`) the larger of that and the
-    image's ePSF half-maximum width along the line joining the pair (its sky direction turned into the pixel frame with
-    the image's matrix, the width interpolated between the measured angles); a pair on an image with no saved ePSF
-    raises. Neighbours are searched RESOLVE_SEARCH_FWHM times the widest FWHM out."""
-    from Extracting.psf import EPSF_ANGLES
-    n = len(src); cols = {}
-    matched = (src.ztf_idx.values >= 0) & (src.ps1_idx.values >= 0)
-    for b in BANDS:
-        zmag, pmag = src[f'{b}_ztf_psf'].values, src[f'{b}_ps1_psf'].values
-        ccd, qid = (np.nan_to_num(src[f'{b}_{c}'].values.astype(float), nan=-1).astype(int) for c in ('ccd', 'qid'))
-        on = (ccd >= 1) & (ccd <= 16) & (qid >= 1) & (qid <= 4)
-        fw = np.where(on, fwhm[b][np.where(on, ccd, 0), np.where(on, qid, 0)], np.nan)
-        tgt = np.flatnonzero((src.ps1_idx.values >= 0) & np.isfinite(pmag) & ~np.isfinite(zmag) & np.isfinite(fw))
-        nbr = np.flatnonzero(matched & np.isfinite(zmag))
-        sep_out, dm_out, fw_out = (np.full(n, np.nan, np.float32) for _ in range(3))
-        if len(tgt) and len(nbr):
-            widest = fw[tgt].max() if epsf is None else max(fw[tgt].max(), np.nanmax(epsf[b][0], initial=0.0))
-            pairs = cKDTree(sky_xyz(src.ps1_ra.values[tgt], src.ps1_dec.values[tgt])).sparse_distance_matrix(
-                cKDTree(sky_xyz(src.ra.values[nbr], src.dec.values[nbr])), chord(RESOLVE_SEARCH_FWHM * widest), output_type='coo_matrix')
-            i, j, sep = tgt[pairs.row], nbr[pairs.col], chord_to_arcsec(pairs.data)
-            dm = pmag[i] - zmag[j]
-            fw_pair = fw[i]
-            if epsf is not None and len(i):
-                widths, cd = epsf[b][0][ccd[i], qid[i]], epsf[b][1][ccd[i], qid[i]]
-                if not np.isfinite(widths).all():
-                    bad = sorted(set(zip(ccd[i][~np.isfinite(widths).all(1)], qid[i][~np.isfinite(widths).all(1)])))
-                    raise RuntimeError(f'{b}: no saved ePSF for the images (ccd, quadrant) {bad}')
-                dx = (src.ra.values[j] - src.ps1_ra.values[i] + 180) % 360 - 180               # the pair's sky offset (deg) ...
-                east, north = dx * np.cos(np.radians(src.ps1_dec.values[i])), src.dec.values[j] - src.ps1_dec.values[i]
-                det = cd[:, 0, 0] * cd[:, 1, 1] - cd[:, 0, 1] * cd[:, 1, 0]                     # ... and its direction in pixels (cd^-1)
-                angle = np.degrees(np.arctan2((cd[:, 0, 0] * north - cd[:, 1, 0] * east) / det, (cd[:, 1, 1] * east - cd[:, 0, 1] * north) / det)) % 180
-                step = EPSF_ANGLES[1] - EPSF_ANGLES[0]; k = np.floor(angle / step).astype(int) % len(EPSF_ANGLES); t = angle / step - np.floor(angle / step)
-                rows = np.arange(len(i))
-                along = (1 - t) * widths[rows, k] + t * widths[rows, (k + 1) % len(EPSF_ANGLES)]   # period 180 deg
-                fw_pair = np.maximum(fw_pair, along)
-            hides = np.flatnonzero((dm >= 0) & (dm > resolvable_dmag(sep, fw_pair)))
-            hides = hides[np.argsort(-sep[hides])]                         # the nearest written last: it is the one recorded
-            sep_out[i[hides]], dm_out[i[hides]], fw_out[i[hides]] = sep[hides], dm[hides], fw_pair[hides]
-        cols[f'{b}_ztf_fwhm'] = np.where(np.isfinite(zmag), np.nan, fw).astype(np.float32)
-        cols[f'{b}_ztf_blend_arcsec'], cols[f'{b}_ztf_blend_dmag'], cols[f'{b}_ztf_blend_fwhm'] = sep_out, dm_out, fw_out
-    return _attach(src, cols)
+def annotate_blends(src: pd.DataFrame, grids) -> pd.DataFrame:
+    """Per band, for every PS1 object ZTF's catalog does not have in it and a brighter matched neighbour hides in ZTF,
+    that neighbour: `{b}_ztf_blend_arcsec`, `{b}_ztf_blend_dmag` and `{b}_ztf_blend_limit_arcsec`; NaN where nothing
+    hides it (`Extracting.blend.blend_columns`, with the field's `grids`: `Extracting.blend.field_blend_grids`)."""
+    from Extracting.blend import blend_columns
+    return _attach(src, blend_columns(src, grids))
 
 
 def annotate_bright_stars(src: pd.DataFrame, stars: pd.DataFrame, out_to: float = 3.0) -> pd.DataFrame:
@@ -1308,9 +1230,10 @@ def real_checks(src: pd.DataFrame, catalog: int, cuts: Cuts = Cuts()) -> List[Tu
         checks.append((f'ZTF: segmentation basin <= {cuts.in_ztf_basin_px_max:g} px (extended)',
                        src.point_source.values | ~(ztf_basin_px(src) > cuts.in_ztf_basin_px_max)))
     if catalog == 2:                                                       # PS1's own detection pass, where nothing else vouches for the object
-        checks.append((f'PS1: nStackDetections >= {PS1_MIN_STACK_DETECTIONS}', ps1_stack_detections(src) >= PS1_MIN_STACK_DETECTIONS))
+        n = ps1_stack_detections(src)
+        checks.append((f'PS1: nStackDetections >= {PS1_MIN_STACK_DETECTIONS}', n >= PS1_MIN_STACK_DETECTIONS))
         checks.append((f'PS1: nStackDetections >= {PS1_MIN_STACK_DETECTIONS_NO_ZTF} without a ZTF match',
-                       (src.ztf_idx.values >= 0) | (ps1_stack_detections(src) >= PS1_MIN_STACK_DETECTIONS_NO_ZTF)))
+                       (src.ztf_idx.values >= 0) | (n >= PS1_MIN_STACK_DETECTIONS_NO_ZTF)))
     return checks
 
 
@@ -1551,6 +1474,23 @@ def _rows_text(rows: List[Tuple[str, Optional[int], Optional[float]]]) -> str:
     return '\n'.join([head] + lines)
 
 
+def _box_width_for_text(text: str, fontsize: float = 12.5, inches_per_unit: float = 0.5, padding: float = 0.5) -> float:
+    """Return the minimum schemdraw Box w needed to contain `text` without clipping.
+
+    Uses TextPath to measure glyph extents, then applies an empirical 1.13× correction
+    to match matplotlib's actual rendered width (TextPath underestimates by ~13%).
+    """
+    fp = FontProperties(size=fontsize)
+    max_w_pts = 0.0
+    for line in text.split('\n'):
+        if line.strip():
+            tp = TextPath((0, 0), line, prop=fp)
+            bb = tp.get_extents()
+            max_w_pts = max(max_w_pts, bb.width)
+    text_units = (max_w_pts / 72.0) / inches_per_unit * 1.13
+    return max(3.0, text_units + padding)
+
+
 def _flowchart(start: str, steps: List[Tuple[str, str]], end: Optional[Tuple[str, str]] = None):
     """A vertical chain of boxes: `start`, then each (arrow label, box text), then the optional `end` the same way;
     monospace box text so the columns line up."""
@@ -1614,7 +1554,7 @@ def catalog_flowchart(src: pd.DataFrame, cuts: Cuts = Cuts(), table: Optional[pd
 
 # ----------------------------------------------------------------------------------------------- driver
 
-def field_box(src: pd.DataFrame, pad_deg: float = 0.4) -> Tuple[float, float, float, float]:
+def field_box(src: pd.DataFrame, pad_deg: float = GAIA_PAD_DEG) -> Tuple[float, float, float, float]:
     """(ra0, ra1, dec0, dec1) around the objects, padded for the brightest stars' masks (3 R ~ 0.35 deg at G = 4); a
     field across RA = 0 gives ra0 < 0."""
     ra, dec = src.ra.values, src.dec.values
@@ -1629,19 +1569,22 @@ def prepare_field(field_id: int, data_dir: Optional[str] = None, n_jobs: Optiona
     of that star's spike strips (oriented along the detector columns, `ztf_columns`), and the brighter neighbour ZTF
     would have merged it into, if any (`annotate_blends`). `nearest_other_arcsec` comes with the merged table.
 
-    The blends need each reference image's ePSF, so this also builds and saves them (`Extracting.psf.build_epsfs`, in
-    `n_jobs` processes; cached) from the PSF stars the default cuts select (`psf_stars`, on the in_both chain up to its
-    confident checks). The forced photometry (`rejudge_forced`) reads the same files."""
-    from Extracting.psf import build_epsfs, field_epsf_widths
+    The blends need each reference image's ePSF and, from it, its blend grid, so this also builds and saves both
+    (`Extracting.epsf.build_epsfs`, `Extracting.blend.build_blend_grids`, in `n_jobs` processes; cached), the ePSFs from the PSF stars
+    the default cuts select (`psf_stars`, on the in_both chain up to its confident checks). The forced photometry
+    (`rejudge_forced`) reads the same ePSF files."""
+    from Extracting.blend import build_blend_grids, field_blend_grids
+    from Extracting.epsf import build_epsfs
     data_dir = data_dir or get_data_path()
     base = load_merged(field_id, data_dir)
-    gaia = gaia_field(field_id, data_dir, box=field_box(base, pad_deg=GAIA_PAD_DEG))
+    gaia = gaia_field(field_id, data_dir, box=field_box(base))
     stars = bright_stars(field_id, data_dir, gaia=gaia)
     stars['column_pa'], stars['bleed_arm'] = ztf_columns(field_id, stars.ra.values, stars.dec.values, data_dir)
     base = annotate_bright_stars(annotate_skycells(annotate_gaia(base, gaia)), stars)
     sorted_ = assign_catalogs(base)
     build_epsfs(field_id, sorted_, psf_stars(sorted_, cut_bands(sorted_, 0)[0]), data_dir, n_jobs)
-    return annotate_blends(base, ztf_fwhm(field_id, data_dir), field_epsf_widths(field_id, data_dir))
+    build_blend_grids(field_id, sorted_, data_dir, n_jobs)
+    return annotate_blends(base, field_blend_grids(field_id, data_dir))
 
 
 KEPT = 'kept'
@@ -1731,7 +1674,7 @@ PSF_STAR_NAN_DIST = 13.0          # px from a masked pixel: a clean 25 px stamp
 
 
 def psf_stars(src: pd.DataFrame, wf_in_both: 'Waterfall') -> Dict[str, np.ndarray]:
-    """Per band, the PSF stars each image's ePSF is built from (`Extracting.psf.build_epsfs`): in_both point sources whose
+    """Per band, the PSF stars each image's ePSF is built from (`Extracting.epsf.build_epsfs`): in_both point sources whose
     band is still two-sided after the confident checks (so ZTF flags 0, chi <= ztf_chi_max, clear of masked pixels and
     bright-star masks, clean PS1 band flags and stack; taken before the Gaia steps, which remove stars), and in that
     band well measured, inside the tight point-source locus, isolated, and clear of masked pixels by a stamp."""
@@ -1756,19 +1699,32 @@ def apply_forced(src: pd.DataFrame, phot: pd.DataFrame) -> pd.DataFrame:
     """Fill the ZTF side of each (row, band) `Extracting.psf.forced_ztf` measured with its forced flux, as a ZTF
     measurement the rest of the pipeline reads like any other (`ztf_detected`: a finite `{b}_ztf_psf`; D at S/N >=
     SNR_MIN, else L): `{b}_ztf_psf`, `_psf_err`, `_snr`, flags 0, chi and sharp NaN (no DAOPhot fit), `{b}_ztf_forced`
-    True. A flux <= 0 (no magnitude) leaves the band as it was: the limit stands."""
+    True. A flux <= 0 has no magnitude, as in PS1's forced photometry: the band is L with its S/N, and the limit
+    stands in. The error and S/N carry the ERR_FLOOR_MAG calibration floor, as every catalog measurement does
+    (`load_merged`); the fit's own are kept in `{b}_ztf_forced_flux_err` and `_snr`."""
     src = src.copy()
     for b in BANDS:
         src[f'{b}_ztf_forced'] = False
-        p = phot[(phot.band == b) & np.isfinite(phot.mag)]
+        p = phot[(phot.band == b) & np.isfinite(phot.snr)]
         i = src.index.get_indexer(p.index)
-        for col, v in ((f'{b}_ztf_psf', p.mag.values), (f'{b}_ztf_psf_err', p.mag_err.values), (f'{b}_ztf_snr', p.snr.values),
+        for col, v in ((f'{b}_ztf_psf', p.mag.values), (f'{b}_ztf_psf_err', floor_err(p.mag_err.values)), (f'{b}_ztf_snr', floor_snr(p.snr.values)),
                        (f'{b}_ztf_flags', 0), (f'{b}_ztf_chi', np.nan), (f'{b}_ztf_sharp', np.nan), (f'{b}_ztf_forced', True)):
             src.iloc[i, src.columns.get_loc(col)] = v
     return src
 
 
-FORCED_COLS = ('flux', 'flux_err', 'snr', 'nearest_arcsec', 'corr')     # of `forced_ztf`, stored as `{b}_ztf_forced_<name>`; the magnitude goes in `{b}_ztf_psf` (`apply_forced`)
+FORCED_BRIGHTER_STEP = f'forced ZTF flux not brighter than PS1 by > {SIGMA_BOUNDARY:.0f}σ'
+
+
+def forced_brighter(src: pd.DataFrame) -> np.ndarray:
+    """Objects a forced ZTF measurement makes significantly brighter than PS1 in some band (sigma < -SIGMA_BOUNDARY),
+    at any S/N: a poor fit's inflated error can put such a flux below SNR_MIN. ZTF's catalog has nothing at the
+    position, so that flux is a neighbour's light the joint point-source fit cannot absorb (a galaxy's, a bright
+    star's wing), not a brightening: the object is dropped (`rejudge_forced`)."""
+    return np.logical_or.reduce([ztf_forced(src, b) & (src[f'{b}_sigma'].values < -SIGMA_BOUNDARY) for b in BANDS])
+
+
+FORCED_COLS = ('flux', 'flux_err', 'snr', 'chi', 'nearest_arcsec', 'corr')     # of `forced_ztf`, stored as `{b}_ztf_forced_<name>`; the magnitude goes in `{b}_ztf_psf` (`apply_forced`)
 
 
 def rejudge_forced(field_id: int, src: pd.DataFrame, candidates: Dict[str, pd.DataFrame], waterfalls: Dict[str, 'Waterfall'],
@@ -1777,8 +1733,9 @@ def rejudge_forced(field_id: int, src: pd.DataFrame, candidates: Dict[str, pd.Da
     every ZTF detection within 20"), then each re-sorted (`assign_catalogs`) and re-judged (`cut_bands`, `judge_bands`)
     with the field's envelopes as they are; the forced bands never enter an envelope. ZTF's catalog misses a companion
     a few arcsec from a brighter object (DAOPhot folds it into the neighbour), so PS1's detection was being compared
-    with a ZTF limit that did not apply. A point source's forced magnitude is compared like a catalog one; an extended
-    object's only tells whether ZTF has a source there (`forced_targets`). Returns (src, candidates, phot): `src` with
+    with a ZTF limit that did not apply. A point source's forced magnitude is compared like a catalog one, unless it
+    comes out brighter than PS1 (`forced_brighter`: dropped); an extended object's only tells whether ZTF has a source
+    there (`forced_targets`). Returns (src, candidates, phot): `src` with
     every fit's result (`{b}_ztf_forced_<FORCED_COLS>`, NaN where not fit), `{b}_ztf_forced` (the fit fills the ZTF
     side) and, for the re-judged rows, their new `catalog`, statuses and `outcome` (prefixed 'forced ZTF: '); the
     candidate tables, which carry the same columns, with the in_pstarr rows replaced by whatever survives, in the
@@ -1799,6 +1756,8 @@ def rejudge_forced(field_id: int, src: pd.DataFrame, candidates: Dict[str, pd.Da
     new = {}
     for c in CATALOG:
         wf, reach = cut_bands(sub, c, cuts)
+        reach = {b: reach[b] & ~forced_brighter(sub) for b in BANDS}
+        wf.add(FORCED_BRIGHTER_STEP, reach, 'confident')
         new[wf.catalog] = judge_bands(sub, wf, reach, cuts); wfs[wf.catalog] = wf
     sub = annotate_outcomes(sub, wfs, new)
     sub['outcome'] = pd.Categorical('forced ZTF: ' + sub.outcome.astype(str))
@@ -1851,23 +1810,6 @@ def filter_field(field_id: int, data_dir: Optional[str] = None, cuts: Cuts = Cut
             for b, env in per_band.items():
                 np.savez(os.path.join(out, f'envelope_{m}_{b}.npz'), mag_grid=env.mag_grid, dmag_grid=env.dmag_grid, kde_ys=env.kde_ys)
     return src, envelopes, candidates, waterfalls
-
-
-def _box_width_for_text(text: str, fontsize: float = 12.5, inches_per_unit: float = 0.5, padding: float = 0.5) -> float:
-    """Return the minimum schemdraw Box w needed to contain `text` without clipping.
-
-    Uses TextPath to measure glyph extents, then applies an empirical 1.13× correction
-    to match matplotlib's actual rendered width (TextPath underestimates by ~13%).
-    """
-    fp = FontProperties(size=fontsize)
-    max_w_pts = 0.0
-    for line in text.split('\n'):
-        if line.strip():
-            tp = TextPath((0, 0), line, prop=fp)
-            bb = tp.get_extents()
-            max_w_pts = max(max_w_pts, bb.width)
-    text_units = (max_w_pts / 72.0) / inches_per_unit * 1.13
-    return max(3.0, text_units + padding)
 
 
 EXPLAIN_COLS = (['ra', 'dec', 'ztf_idx', 'ps1_idx', 'catalog', 'catalog_reason', 'outcome', 'point_source']

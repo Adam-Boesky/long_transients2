@@ -25,7 +25,7 @@ from astropy.visualization import simple_norm
 from scipy.spatial import cKDTree
 
 from experiments.common import B3, Stamps, experiments_dir, stamp_figure
-from Extracting import psf
+from Extracting import epsf as epsf_mod, psf
 from Extracting.field_tables import refimg_path
 from Extracting.images import load_refimg
 from Extracting.utils import chord, get_data_path, sky_xyz
@@ -72,14 +72,14 @@ def fits_figure(field: int, src: pd.DataFrame, rows: np.ndarray, path: str, n: i
             quad = psf.Quadrant(load_refimg(refimg_path(ztf_dir, field, key[1], key[2], b), b))
             here = (src[f'{b}_ccd'].values == key[1]) & (src[f'{b}_qid'].values == key[2])
             st = src[here & psf_stars_saved(src, b)]
-            epsf = psf.build_epsf(quad, *quad.to_pixel(st.ra.values, st.dec.values))
+            epsf = epsf_mod.build_epsf(quad.sub, *quad.to_pixel(st.ra.values, st.dec.values))
             det = src[here & np.isfinite(src[f'{b}_ztf_psf'].values) & ~src[f'{b}_ztf_forced'].values]
             cache[key] = (quad, epsf, det, cKDTree(sky_xyz(det.ra.values, det.dec.values)))
         quad, epsf, det, tree = cache[key]
         n_ = det.iloc[tree.query_ball_point(sky_xyz([r.ps1_ra], [r.ps1_dec])[0], chord(psf.NEIGHBOUR_ARCSEC))]
         tx, ty = quad.to_pixel([r.ps1_ra], [r.ps1_dec]); nx, ny = quad.to_pixel(n_.ra.values, n_.dec.values)
         xs, ys = np.r_[tx, nx], np.r_[ty, ny]
-        f, _ = psf.fit_psf(quad, epsf, xs, ys)
+        f, *_ = psf.fit_psf(quad, epsf, xs, ys)
         xi, yi = int(round(xs[0])), int(round(ys[0])); h = STAMP_HALF
         d = quad.sub[yi - h: yi + h + 1, xi - h: xi + h + 1]; yy, xx = np.mgrid[yi - h: yi + h + 1, xi - h: xi + h + 1]
         models = [f[k] * epsf.evaluate(xx, yy, 1.0, xs[k], ys[k]) for k in range(len(xs))]

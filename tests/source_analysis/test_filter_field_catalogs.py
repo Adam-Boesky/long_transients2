@@ -295,54 +295,54 @@ def test_the_nframes_cut_is_off_by_default_and_marks_a_few_frame_ps1_band_untrus
     assert 'PS1: stack nFrames >= 4' in wf.steps
 
 
-def test_two_gaussians_show_a_dip_only_beyond_two_sigma_and_farther_out_the_fainter_one_is():
-    fwhm = 2.0
-    assert list(ff.resolvable_dmag([0.5, 0.849 * fwhm], fwhm)) == [0.0, 0.0]                  # 2 sigma = 0.849 FWHM: no dip at any ratio
-    assert np.allclose(ff.resolvable_dmag(np.array([1.17, 1.35, 1.50, 1.62]) * fwhm, fwhm), [1, 2, 3, 4], atol=0.05)
-    assert ff.resolvable_dmag(ff.RESOLVE_SEARCH_FWHM * fwhm, fwhm)[0] > 13                    # the search radius never decides
+def _grids(boundary=2.5, limit=22.0):
+    """Blend grids (`Extracting.blend.field_blend_grids`) with one boundary (arcsec) everywhere; north is +y in the image."""
+    from Extracting.blend import BLEND_ANGLES, BLEND_N_SRC, BLEND_NBR_MAGS, BlendGrids
+    grid = np.full((17, 5, BLEND_N_SRC, len(BLEND_NBR_MAGS), len(BLEND_ANGLES)), boundary, np.float32)
+    cd = np.broadcast_to(np.array([[-1.0, 0.0], [0.0, 1.0]]) / 3600, (17, 5, 2, 2))
+    return {b: BlendGrids(np.full((17, 5), limit), grid.copy(), cd) for b in BANDS}
 
 
-def _pair(sep_arcsec, nbr_ztf_mag, nbr='DDD', nbr_ps1='DDD'):
-    """An in_pstarr object (PS1 PSF 20 in every band) and a neighbour `sep_arcsec` north of it, in a 2" FWHM image."""
+def _pair(sep_arcsec, nbr_ztf_mag, nbr='DDD', nbr_ps1='DDD', grids=None):
+    """An in_pstarr object (PS1 PSF 20 in every band) and a neighbour `sep_arcsec` north of it."""
     tgt = {**object_row('---', 'DDD', 4), 'ps1_ra': 10.0, 'ps1_dec': 20.0}
     other = {**object_row(nbr, nbr_ps1), 'dec': 20.0 + sep_arcsec / 3600, 'ps1_ra': 10.0, 'ps1_dec': 20.0 + sep_arcsec / 3600,
              **{f'{b}_ztf_psf': nbr_ztf_mag for b in BANDS}}
-    fwhm = {b: np.full((17, 5), 2.0) for b in BANDS}
-    return ff.annotate_blends(pd.DataFrame([tgt, other], index=['target', 'neighbour']), fwhm)
+    return ff.annotate_blends(pd.DataFrame([tgt, other], index=['target', 'neighbour']), grids or _grids())
 
 
-def test_a_ps1_only_object_is_hidden_by_a_brighter_matched_neighbour_inside_the_dip_separation():
+def test_a_ps1_only_object_is_hidden_by_a_brighter_matched_neighbour_inside_the_grid_boundary():
     hidden = lambda *a, **k: bool(np.isfinite(_pair(*a, **k).loc['target', 'r_ztf_blend_arcsec']))
-    assert hidden(2.0, 19.0)                                    # 1 FWHM away, 1 mag brighter: needs 1.17 FWHM
-    assert not hidden(2.0, 19.9)                                # 0.1 mag brighter: resolved at 1 FWHM
-    assert hidden(1.5, 19.9) and not hidden(1.5, 20.5)          # inside 2 sigma any neighbour as bright hides it; a fainter one never does
-    assert not hidden(3.2, 19.0) and hidden(3.2, 15.0)          # 1.6 FWHM: only a neighbour ~4 mag brighter
+    assert hidden(2.0, 19.0) and not hidden(3.0, 19.0)          # the boundary is 2.5"
+    assert hidden(2.0, 20.0) and not hidden(2.0, 20.5)          # a neighbour as bright hides it; a fainter one never does
     assert not hidden(2.0, 19.0, nbr_ps1='---')                 # a ZTF detection with no PS1 match is not a neighbour
     s = _pair(2.0, 19.0)
     assert np.isclose(s.loc['target', 'r_ztf_blend_arcsec'], 2.0, atol=1e-3) and np.isclose(s.loc['target', 'r_ztf_blend_dmag'], 1.0)
-    assert s.loc['target', 'r_ztf_fwhm'] == 2.0 and np.isnan(s.loc['neighbour', 'r_ztf_blend_arcsec'])   # a ZTF-detected band is never a target
+    assert np.isclose(s.loc['target', 'r_ztf_blend_limit_arcsec'], 2.5) and np.isnan(s.loc['neighbour', 'r_ztf_blend_arcsec'])   # a ZTF-detected band is never a target
 
 
-def test_the_epsf_width_along_the_pair_replaces_a_narrower_header_fwhm():
-    """A neighbour 2" north, 0.2 mag brighter: resolved at the header's 2" FWHM, hidden if the ePSF is 2.6" wide along
-    the pair. North is +y in the image (angle 90 deg), so only the width there counts."""
-    from Extracting.psf import EPSF_ANGLES
-    tgt = {**object_row('---', 'DDD', 4), 'ps1_ra': 10.0, 'ps1_dec': 20.0}
-    other = {**object_row('DDD', 'DDD'), 'dec': 20.0 + 2.0 / 3600, 'ps1_ra': 10.0, 'ps1_dec': 20.0 + 2.0 / 3600, **{f'{b}_ztf_psf': 19.8 for b in BANDS}}
-    src = pd.DataFrame([tgt, other], index=['target', 'neighbour'])
-    fwhm = {b: np.full((17, 5), 2.0) for b in BANDS}
-    cd = np.broadcast_to(np.array([[-1.0, 0.0], [0.0, 1.0]]) / 3600, (17, 5, 2, 2))
-
-    def hidden(width_at_90, elsewhere):
-        w = np.full((17, 5, len(EPSF_ANGLES)), elsewhere); w[..., EPSF_ANGLES == 90] = width_at_90
-        return ff.annotate_blends(src, fwhm, {b: (w, cd) for b in BANDS}).loc['target']
-    assert np.isnan(ff.annotate_blends(src, fwhm).loc['target', 'r_ztf_blend_arcsec'])
-    s = hidden(2.6, 1.0)
-    assert np.isfinite(s.r_ztf_blend_arcsec) and np.isclose(s.r_ztf_blend_fwhm, 2.6)
-    assert np.isnan(hidden(1.0, 2.6).r_ztf_blend_arcsec)                         # wide only across the pair: the header's 2" stands
-    assert np.isnan(hidden(1.5, 1.5).r_ztf_blend_arcsec)                         # an ePSF narrower than the header never loosens it
-    with pytest.raises(RuntimeError, match='no saved ePSF'):
-        hidden(np.nan, np.nan)
+def test_the_boundary_is_the_grids_at_the_pairs_magnitudes_and_direction():
+    """A neighbour 2" north (+y, 90 deg), 1 mag brighter than the 20 mag object, on a grid with limit 22."""
+    from Extracting.blend import BLEND_ANGLES, BLEND_MAG_STEP, BLEND_NBR_MAGS
+    hidden = lambda g: bool(np.isfinite(_pair(2.0, 19.0, grids=g).loc['target', 'r_ztf_blend_arcsec']))
+    along = _grids(1.0); across = _grids(1.0)
+    for b in BANDS:
+        along[b].grid[..., BLEND_ANGLES == 90] = 3.0; across[b].grid[..., BLEND_ANGLES == 0] = 3.0
+    assert hidden(along) and not hidden(across)                 # only the boundary along the pair counts
+    k_src, k_nbr = -1 - int(2.0 / BLEND_MAG_STEP), int(np.argmin(np.abs(BLEND_NBR_MAGS - 19.0)))
+    here = _grids(1.0); elsewhere = _grids(3.0)
+    for b in BANDS:
+        here[b].grid[:, :, k_src, k_nbr] = 3.0; elsewhere[b].grid[:, :, k_src, k_nbr] = 1.0
+    assert hidden(here) and not hidden(elsewhere)               # ... at the object's and the neighbour's magnitudes
+    faint = _grids(1.0, limit=19.0)                             # the object is 1 mag fainter than the grid's limit:
+    for b in BANDS:
+        faint[b].grid[:, :, -1] = 3.0                             # judged with the grid's faintest row
+    assert hidden(faint)
+    none = _grids()
+    for b in BANDS:
+        none[b].limit[:] = np.nan
+    with pytest.raises(RuntimeError, match='no saved blend grid'):
+        hidden(none)
 
 
 def test_the_resolvability_check_drops_hidden_in_pstarr_bands_and_no_other_catalogs():
@@ -765,9 +765,29 @@ def test_a_forced_ztf_measurement_resorts_a_ps1_only_object():
                          for b in BANDS]).set_index('index')
     s2 = ff.assign_catalogs(ff.apply_forced(s, phot), OFF)
     assert list(s2.catalog) == [0, 2, 2]                                      # D/D -> in_both; L beside D stays in_pstarr; a flux <= 0 keeps the limit
-    assert list(s2.r_ztf_status) == ['D', 'L', 'U'] and list(s2.r_ztf_forced) == [True, True, False]
+    assert list(s2.r_ztf_status) == ['D', 'L', 'L'] and list(s2.r_ztf_forced) == [True, True, True]   # a flux <= 0 is still a measurement, as PS1's
+    assert np.isnan(s2.loc['no flux', 'r_ztf_psf']) and not s2.loc['no flux', 'r_ztf_use_meas'] and s2.loc['no flux', 'r_cat'] == 2
+    assert s2.loc['measured', 'r_ztf_psf_err'] == pytest.approx(np.hypot(1.0857 / 20, ff.ERR_FLOOR_MAG))       # the calibration floor, as on catalog values
+    assert s2.loc['measured', 'r_ztf_snr'] == pytest.approx(ff.floor_snr(np.array([20.0]))[0]) and s2.loc['no flux', 'r_ztf_snr'] == pytest.approx(-1.0, abs=1e-3)
     assert s2.loc['faint', 'r_ztf_rec75_limit'] < 21.5 and not s2.loc['faint', 'r_ztf_use_meas']   # fainter than the limit: the limit stands
-    assert ff.forced_targets(s2, np.ones(len(s2), bool))['r'].tolist() == [False, False, True]
+    assert ff.forced_targets(s2, np.ones(len(s2), bool))['r'].tolist() == [False, False, False]
+    phot.loc['no flux', ['mag', 'mag_err', 'snr']] = phot.loc['measured', ['mag', 'mag_err', 'snr']].values
+    phot.loc[(phot.index == 'no flux') & (phot.band != 'g'), ['mag', 'mag_err', 'snr']] = [np.nan, np.nan, -1.0]
+    s3 = ff.assign_catalogs(ff.apply_forced(s, phot), OFF)                    # detected in g only, flux <= 0 in r, i: in_both, like PS1's 'DFF'
+    assert s3.loc['no flux', 'catalog'] == 0 and [s3.loc['no flux', f'{b}_cat'] for b in BANDS] == [0, 2, 2]
+
+
+def test_a_forced_ztf_flux_brighter_than_ps1_is_flagged_at_any_snr():
+    rows = {k: object_row('---', 'DDD') for k in ('brighter', 'fainter', 'catalog detection', 'brighter below S/N 5')}
+    rows['catalog detection'] = object_row('DDD', 'DDD')
+    s = ff.assign_catalogs(pd.DataFrame(list(rows.values()), index=list(rows)), OFF)
+    phot = pd.DataFrame([dict(index=i, band=b, mag=20.0, mag_err=1.0857 / 20, snr=20.0) for i in ('brighter', 'fainter') for b in BANDS]
+                        + [dict(index='brighter below S/N 5', band=b, mag=20.0, mag_err=1.0857 / 4, snr=4.0) for b in BANDS]).set_index('index')
+    s2 = ff.assign_catalogs(ff.apply_forced(s, phot), OFF)
+    assert s2.loc['brighter below S/N 5', 'r_ztf_status'] == 'L' and s2.loc['brighter', 'r_ztf_status'] == 'D'
+    for b in BANDS:
+        s2[f'{b}_sigma'] = [-5.0, 5.0, -5.0, -5.0]                            # ZTF brighter, fainter; brighter in ZTF's own catalog; brighter, not a detection
+    assert ff.forced_brighter(s2).tolist() == [True, False, False, True]
 
 
 def test_a_forced_ztf_detection_drops_an_extended_ps1_only_objects_bands():

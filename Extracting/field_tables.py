@@ -717,6 +717,43 @@ def bright_star_table(field: int, ref: pd.DataFrame, data_dir: Optional[str] = N
     return stars.assign(radius_arcsec=ff.bright_star_radius(stars.phot_g_mean_mag.values))
 
 
+def row_images(src: pd.DataFrame, band: str) -> Tuple[np.ndarray, np.ndarray]:
+    """(ccd, quadrant) of the band's reference image each row lies on (`{b}_ccd`, `{b}_qid`), as integers; -1 where none."""
+    ccd, qid = (np.nan_to_num(src[f'{band}_{c}'].values.astype(float), nan=-1).astype(int) for c in ('ccd', 'qid'))
+    return ccd, qid
+
+
+def images_of(src: pd.DataFrame, band: str) -> list:
+    """The band's reference images the table's rows lie on, as sorted (ccd, quadrant) pairs."""
+    ccd, qid = row_images(src, band)
+    return sorted({(int(c), int(q)) for c, q in zip(ccd[ccd >= 1], qid[ccd >= 1])})
+
+
+def run_jobs(job, tasks: list, n_jobs: Optional[int] = None) -> list:
+    """`job(task)` for every task, in `n_jobs` processes (default: `SLURM_CPUS_PER_TASK`, else 1); the results in order."""
+    n_jobs = n_jobs or int(os.environ.get('SLURM_CPUS_PER_TASK', 1))
+    if n_jobs > 1 and len(tasks) > 1:
+        from concurrent.futures import ProcessPoolExecutor
+        with ProcessPoolExecutor(min(n_jobs, len(tasks))) as pool:
+            return list(pool.map(job, tasks))
+    return [job(t) for t in tasks]
+
+
+def cached_npz(path: str, key: str, build, overwrite: bool = False) -> dict:
+    """The arrays of the npz at `path` if it was saved with this `key`; else `build()`'s (a dict of arrays), saved with
+    the key (under a temporary name until complete)."""
+    if os.path.exists(path) and not overwrite:
+        with np.load(path) as z:
+            if str(z['key']) == key:
+                return {k: z[k] for k in z.files}
+    arrays = build()
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path + '.part', 'wb') as fh:
+        np.savez(fh, key=key, **arrays)
+    os.replace(path + '.part', path)
+    return arrays
+
+
 def _kron_cache(field, ccd, qid, band, data_dir, kind):
     return os.path.join(field_dir(field, data_dir), 'quadrants', f'{kind}_{quadrant_name(ccd, qid)}_{band}.parquet')
 
