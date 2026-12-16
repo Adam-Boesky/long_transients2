@@ -1,5 +1,6 @@
 import numpy as np
 import pandas as pd
+import pytest
 
 from Downloading import footprint, gaia
 
@@ -86,3 +87,27 @@ def test_a_catalogues_unprefixed_columns_get_its_prefix_and_never_clobber_the_ta
     cat.load_catalog.cache_clear()
     assert 'ra' not in out.columns and 'dec' not in out.columns
     assert out.gaia_vari_agn_ra.tolist() == [99.0] and out.gaia_vari_agn_dec.tolist() == [-9.0]
+
+
+def _gaia_rows():
+    nan = np.float32(np.nan)
+    return pd.DataFrame({'source_id': [1, 2, 3], 'astrometric_params': [95, 2015, 3],
+                         'parallax': np.array([1.0, nan, nan], 'float32'), 'parallax_error': np.array([0.1, nan, nan], 'float32'),
+                         'parallax_over_error': np.array([10.0, nan, nan], 'float32'), 'pm': np.array([5.0, nan, nan], 'float32'),
+                         'pmra': [3.0, np.nan, np.nan], 'pmdec': [4.0, np.nan, np.nan],
+                         'pmra_error': np.array([0.1, nan, nan], 'float32'), 'pmdec_error': np.array([0.1, nan, nan], 'float32')})
+
+
+def _nss_patch(ids):
+    return pd.DataFrame({'source_id': ids, 'parallax': 8.0, 'parallax_error': 0.5, 'pmra': 30.0, 'pmra_error': 0.2, 'pmdec': -40.0, 'pmdec_error': 0.3})
+
+
+def test_the_nss_patch_fills_only_the_sources_gaia_source_left_empty():
+    out = gaia.fill_nss(_gaia_rows(), _nss_patch([1, 2]))
+    assert out.pmra.tolist()[:2] == [3.0, 30.0] and out.pm[1] == 50.0 and out.parallax_over_error[1] == 16.0
+    assert np.isnan(out.pmra[2]) and out.pm.dtype == 'float32'                 # a position-only source stays empty
+
+
+def test_a_full_solution_still_without_a_proper_motion_raises():
+    with pytest.raises(ValueError, match='1 Gaia sources'):
+        gaia.fill_nss(_gaia_rows(), _nss_patch([7]))

@@ -13,6 +13,11 @@ before a column was added to COLUMNS gets only the new columns fetched and appen
     python -m Downloading.gaia                    # mirror the whole footprint
     python -m Downloading.gaia --fields 860       # only the files these fields need
     python -m Downloading.gaia --status           # how much is needed, how much is on disk
+    python -m Downloading.gaia --nss              # fetch nss_patch.parquet (once; `read_box` needs it)
+
+DR4's `gaia_source` has no parallax or proper motion for ~3.5 million binaries (a bug in its generation: ESA's DR4
+known issues, "Missing proper motion and parallax for nearly 3 million binary sources"); the values are in the
+non-single-star tables. `fetch_nss_patch` saves them as <data>/gaia_dr4/nss_patch.parquet and `read_box` fills them in.
 """
 import argparse
 import csv
@@ -42,6 +47,10 @@ SAMPLE_DEG = 0.1                # sampling step within that reach; the smallest 
 MANIFEST_COLUMNS = ['path', 'region', 'rows', 'source_bytes', 'bytes']
 RETRY_WAITS_S = (30, 120, 600, 1800)    # a failed file is tried again after each of these; ESA's server answers 503 in bursts
 BLOCK_BYTES = 8 * 2 ** 20       # a remote file is read in ranges of this size
+TAP = 'https://gea.esac.esa.int/tap-server/tap/'
+NSS_COLUMNS = ['parallax', 'parallax_error', 'pmra', 'pmra_error', 'pmdec', 'pmdec_error']
+# (table, its solution types whose astrometry gaia_source lacks, RA slices: an anonymous job returns at most 3 million rows)
+NSS_TABLES = [('nss_acceleration_astro', ('JerkColour',), 4), ('nss_two_body_orbit', ('OrbitalPoorlyConstrained', 'AstroSpectroSB2'), 1)]
 
 
 def out_dir() -> str:
@@ -139,7 +148,56 @@ def read_box(ra0: float, ra1: float, dec0: float, dec1: float, out: Optional[str
     files = sorted(f for code in hit for f in glob.glob(os.path.join(present[code], '*.parquet')))
     in_ra = (pc.field('ra') >= ra0 + 360) | (pc.field('ra') <= ra1) if ra0 < 0 else (pc.field('ra') >= ra0) & (pc.field('ra') <= ra1)
     table = ds.dataset(files, format='parquet').to_table(columns=COLUMNS, filter=in_ra & (pc.field('dec') >= dec0) & (pc.field('dec') <= dec1))
-    return table.to_pandas()
+    return fill_nss(table.to_pandas(), pd.read_parquet(nss_patch_path(out)))
+
+
+def nss_patch_path(out: str) -> str:
+    return os.path.join(out, 'nss_patch.parquet')
+
+
+def fill_nss(tab: pd.DataFrame, patch: pd.DataFrame) -> pd.DataFrame:
+    """`tab` with the parallax and proper motion gaia_source lacks filled in from `patch` (`fetch_nss_patch`), by
+    source_id. Raises if a source with more than a position (astrometric_params != 3) is still without them."""
+    empty = tab.pmra.isna().values & tab.source_id.isin(patch.source_id).values
+    rows = patch.set_index('source_id').loc[tab.source_id.values[empty]]
+    for col in NSS_COLUMNS:
+        tab.loc[empty, col] = rows[col].values.astype(tab[col].dtype)
+    tab.loc[empty, 'pm'] = np.hypot(rows.pmra.values, rows.pmdec.values).astype(tab.pm.dtype)
+    tab.loc[empty, 'parallax_over_error'] = (rows.parallax.values / rows.parallax_error.values).astype(tab.parallax_over_error.dtype)
+    left = int((tab.pmra.isna() & (tab.astrometric_params != 3)).sum())
+    if left:
+        raise ValueError(f'{left} Gaia sources with a full astrometric solution have no proper motion after the NSS patch')
+    return tab
+
+
+def tap_csv(query: str) -> pd.DataFrame:
+    """The result of an ADQL query on ESA's Gaia archive, run as an asynchronous job."""
+    job = requests.post(TAP + 'async', data={'REQUEST': 'doQuery', 'LANG': 'ADQL', 'FORMAT': 'csv', 'PHASE': 'RUN', 'MAXREC': 3000000, 'QUERY': query}, timeout=120).url
+    while (phase := requests.get(job + '/phase', timeout=120).text.strip()) in ('PENDING', 'QUEUED', 'EXECUTING'):
+        time.sleep(10)
+    if phase != 'COMPLETED':
+        raise RuntimeError(f'Gaia archive job {job} ended {phase}: {query}')
+    return pd.read_csv(io.BytesIO(requests.get(job + '/results/result', timeout=3600).content))
+
+
+def fetch_nss_patch(out: str) -> pd.DataFrame:
+    """Download the astrometry of every source in NSS_TABLES and save it (`nss_patch_path`): source_id and NSS_COLUMNS."""
+    parts = []
+    for table, types, slices in NSS_TABLES:
+        where = ' or '.join(f"solution_type = '{t}'" for t in types)
+        expected = int(tap_csv(f'select count(*) as n from gaiadr4.{table} where {where}').n[0])
+        edges = np.linspace(0, 360, slices + 1)
+        got = [tap_csv(f"select source_id, {', '.join(NSS_COLUMNS)} from gaiadr4.{table} where ({where}) and ra >= {a} and ra < {b}")
+               for a, b in zip(edges[:-1], edges[1:])]
+        if sum(map(len, got)) != expected:
+            raise RuntimeError(f'{table}: {sum(map(len, got))} rows downloaded, the archive counts {expected}')
+        print(f'{table}: {expected:,} rows', flush=True)
+        parts += got
+    patch = pd.concat(parts, ignore_index=True)
+    if patch.source_id.duplicated().any() or patch[NSS_COLUMNS].isna().any().any():
+        raise RuntimeError('the NSS patch has a repeated source or an empty value')
+    patch.to_parquet(nss_patch_path(out) + '.part'); os.replace(nss_patch_path(out) + '.part', nss_patch_path(out))
+    return patch
 
 
 class RemoteFile(io.RawIOBase):
@@ -257,7 +315,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--fields', nargs='*', type=int, help='only the files these fields need')
     parser.add_argument('--status', action='store_true', help='report and exit')
+    parser.add_argument('--nss', action='store_true', help='fetch the NSS astrometry patch and exit')
     args = parser.parse_args()
+    if args.nss:
+        os.makedirs(out_dir(), exist_ok=True)
+        fetch_nss_patch(out_dir())
+        return
     files = needed_files(footprint.load(args.fields), source_files())
     complete = sum(not missing_columns(out_dir(), p) for p in files.path)
     print(f'{len(files)} files needed ({files.source_bytes.sum() / 1e9:.0f} GB at the source); '
