@@ -20,7 +20,8 @@ Order, per field:
      step 2 keeps it (`kept_objects`: its peak kept in at least MIN_KEPT_BANDS bands, or in its one band), and only a
      detection at PSF S/N >= SEED_SNR_MIN; the other detections get no Kron (`zkron_culled`). An object matched to PS1
      with a detection at S/N >= SEED_SNR_MIN also seeds a basin, and gets a Kron at its position, in each band image
-     that covers it but holds no detection of it (`{b}_ztf_kron_seeded` on merged);
+     that covers it but holds no detection of it (`{b}_ztf_kron_seeded` on merged). Every Kron radius is measured
+     on the ZTF image, never taken from PS1: a source that changed should change its radius too;
   5. the merged table (`merge_tables`): every ZTF object with its match, then every unmatched PS1 object.
 Every step works on one homogeneous table; nothing downstream needs to know about quadrants. A table holds only its
 own data and the row indices of the tables it was made from, never anything about tables made from it.
@@ -456,20 +457,11 @@ def ztf_coverage(ra: np.ndarray, dec: np.ndarray, field: int, quadrants: Iterabl
     return pd.DataFrame(out)
 
 
-def object_coverage(obj: pd.DataFrame, field: int, quadrants: Iterable[Tuple[int, int]], data_dir: Optional[str] = None,
-                    n_jobs: int = 1) -> pd.DataFrame:
-    """The ZTF objects with `ztf_coverage` at their positions: for a band without a detection this is where its limit
-    comes from; a band without a detection is a non-detection only where `{b}_covered`."""
-    cov = ztf_coverage(obj.ra.values, obj.dec.values, field, quadrants, data_dir, n_jobs)
-    return pd.concat([obj.reset_index(drop=True), cov.drop(columns='on_image')], axis=1)
-
-
-# ----------------------------------------------------------------------------------------------- PS1
-
 def _quadrant_sky_grid(field: int, ccd: int, qid: int, data_dir: Optional[str], step_px: int = 200) -> Tuple[np.ndarray, np.ndarray]:
-    """Positions every `step_px` pixels across one quadrant's reference image (r band; the bands share a footprint)."""
+    """Positions every `step_px` pixels across one quadrant's reference image, its last row and column included (r
+    band: the band whose footprint the PS1 step uses)."""
     bad, _, wcs = quadrant_mask(field, ccd, qid, 'r', data_dir)
-    yy, xx = np.mgrid[0:bad.shape[0]:step_px, 0:bad.shape[1]:step_px]
+    yy, xx = np.meshgrid(np.r_[0:bad.shape[0] - 1:step_px, bad.shape[0] - 1], np.r_[0:bad.shape[1] - 1:step_px, bad.shape[1] - 1], indexing='ij')
     ra, dec = wcs.pixel_to_world_values(xx.ravel(), yy.ravel())
     return np.asarray(ra), np.asarray(dec)
 
@@ -515,7 +507,7 @@ def ps1_field(field: int, quadrants: Iterable[Tuple[int, int]], data_dir: Option
     """The field's PS1 objects: the cleaned stack catalog of every partition under its reference images
     (`ps1_partitions`, or `full`), restricted to objects inside some image, with `ztf_coverage` at their positions
     (what ZTF has there, per band; `cov` where the caller already swept the images for them) and `{b}_nframes_local`
-    (`ps1_neighbourhood`; their own `{b}nFrames` where they have one). Objects on masked pixels (saturated stars)
+    (`ps1_neighbourhood`, at their own positions, so an object with frames counts among its neighbours). Objects on masked pixels (saturated stars)
     stay, so they can still serve as counterparts. Returns (the field's objects, the untrimmed partition catalog, for
     the neighbourhood of the ZTF objects)."""
     quadrants = list(quadrants)
@@ -758,6 +750,9 @@ def _kron_cache(field, ccd, qid, band, data_dir, kind):
     return os.path.join(field_dir(field, data_dir), 'quadrants', f'{kind}_{quadrant_name(ccd, qid)}_{band}.parquet')
 
 
+_KRON_RECIPE = np.array([v for k, v in sorted(vars(kron).items()) if k.isupper() and isinstance(v, (int, float))], float)   # every recipe constant of `kron`, for the cache keys: a changed constant rebuilds
+
+
 def _digest(*arrays) -> str:
     import hashlib
     h = hashlib.sha1()
@@ -785,10 +780,10 @@ def _cull_job(args):
     always kept. Cached, keyed by its inputs."""
     field, ccd, qid, band, data_dir, stars, overwrite = args
     path = _kron_cache(field, ccd, qid, band, data_dir, 'cull')
-    key = _digest(stars[['ra', 'dec', 'radius_arcsec']].values)
+    key = _digest(stars[['ra', 'dec', 'radius_arcsec']].values, _KRON_RECIPE)
     if os.path.exists(path) and not overwrite:
         old = pd.read_parquet(path)
-        if old.attrs.get('key') == key or ('key' in old and old.key.iloc[0] == key):
+        if 'key' in old and old.key.iloc[0] == key:
             return old.kept.values
     cat = band_catalog(field, ccd, qid, band, data_dir)
     im = load_refimg(refimg_path(os.path.join(data_dir or get_data_path(), 'ztf_data'), field, ccd, qid, band))
@@ -809,7 +804,7 @@ def _kron_job(args):
     by its inputs."""
     field, ccd, qid, band, data_dir, seeds, extra_ra, extra_dec, stars, overwrite = args
     path = _kron_cache(field, ccd, qid, band, data_dir, 'kron')
-    key = _digest(seeds, stars[['ra', 'dec', 'radius_arcsec']].values, extra_ra, extra_dec, np.array([SEED_SNR_MIN]))
+    key = _digest(seeds, stars[['ra', 'dec', 'radius_arcsec']].values, extra_ra, extra_dec, np.array([SEED_SNR_MIN]), _KRON_RECIPE)
     if os.path.exists(path) and not overwrite:
         old = pd.read_parquet(path)
         if 'key' in old and old.key.iloc[0] == key and set(KRON_EXTRA) <= set(old.columns):
@@ -827,7 +822,8 @@ def _kron_job(args):
     res = kron.kron_photometry(fr)
     got = pd.DataFrame({col: res[src].values for src, col in KRON_COLS.items()})
     xi, yi = np.round(fr.x).astype(int), np.round(fr.y).astype(int); own = fr.inside & ~got.zkron_culled.values.astype(bool)
-    area = np.bincount(fr.segmap.ravel()); got['zkron_basin_px'] = np.nan         # the basin at the detection's position
+    area = np.bincount(fr.segmap.ravel()).astype(float); area[0] = np.nan         # label 0 is no basin
+    got['zkron_basin_px'] = np.nan                                                # the basin at the detection's position
     got.loc[own, 'zkron_basin_px'] = area[fr.segmap[yi[own], xi[own]]]
     out = pd.DataFrame(np.nan, index=np.arange(n + n_x), columns=got.columns)  # every catalog row, then every extra position
     at = np.r_[np.flatnonzero(use), n + np.arange(n_x)]

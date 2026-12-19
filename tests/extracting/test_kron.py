@@ -96,3 +96,14 @@ def test_a_bright_star_core_seeds_its_own_basin(galaxy_and_peaks):
     fr = kron.prepare(_image(data, im.wcs), ra, dec, seeds=np.array([False, False, True]), stars=star)
     x, y = int(round(fr.x[1])), int(round(fr.y[1]))
     assert fr.segmap[y, x] == len(ra) + 1 and fr.culled[1]                  # the bump drains into the star's basin
+
+
+def test_the_window_limit_factor_scales_with_the_pixel_from_the_ps1_stack_value():
+    assert kron.sb_min_factor(0.25) == kron.KRON_SB_MIN_FACTOR
+    assert kron.sb_min_factor(1.0) == 4 * kron.KRON_SB_MIN_FACTOR
+
+
+def test_the_radius_floor_raises_when_no_source_is_bright_enough_to_set_it(frame):
+    with pytest.raises(ValueError, match='no Kron radius floor'):
+        kron.moment_floor(frame, np.zeros(len(frame.x)))                   # nothing at S/N >= FLOOR_SNR
+    kron.moment_floor(frame, np.full(len(frame.x), 100.0))                 # the module fixture's floor, restored

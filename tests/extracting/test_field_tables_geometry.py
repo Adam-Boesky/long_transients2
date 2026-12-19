@@ -36,3 +36,11 @@ def test_nearest_other_is_an_exact_angle_far_from_the_fields_median_declination(
     d = ft.nearest_other(merged)
     assert d[:2] == pytest.approx([2.5, 2.5], abs=1e-3)
     assert np.isnan(d[2:]).all()                                  # nothing within 60" of the filler rows
+
+
+def test_the_quadrant_sky_grid_reaches_the_last_row_and_column(monkeypatch):
+    from astropy.wcs import WCS
+    w = WCS(naxis=2); w.wcs.ctype = ['RA---TAN', 'DEC--TAN']; w.wcs.crval = [10.0, 20.0]; w.wcs.crpix = [1, 1]; w.wcs.cdelt = [-1.0 / 3600, 1.0 / 3600]
+    monkeypatch.setattr(ft, 'quadrant_mask', lambda *a: (np.zeros((3200, 3200), bool), None, w))
+    ra, dec = ft._quadrant_sky_grid(1, 1, 1, None)
+    assert dec.max() == pytest.approx(20.0 + 3199 / 3600, abs=1e-3) and len(ra) == 17 * 17   # a partition touching only the edge strip is found

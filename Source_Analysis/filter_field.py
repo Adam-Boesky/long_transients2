@@ -1,7 +1,7 @@
 """Filter one field for long-duration transients: ZTF deep-reference objects against the PS1 DR2 stack catalog.
 
 Runs on the field tables from `Extracting.field_tables` (ZTF objects merged across g, r, i with our Kron photometry,
-matched to the deduplicated PS1 catalog at 1"). Every object is a row (a ZTF object with its PS1 match, if any, or an
+matched to the deduplicated PS1 catalog at 1.5"). Every object is a row (a ZTF object with its PS1 match, if any, or an
 unmatched PS1 object), and every band of it is judged in the same order, each step tagged with its purpose (GROUPS;
 `Waterfall.groups`; tables `quality_table`, `sort_table`, `catalog_table`; flowcharts `quality_flowchart`,
 `catalog_flowchart`):
@@ -73,14 +73,20 @@ unmatched PS1 object), and every band of it is judged in the same order, each st
   7. interesting: sigma of every compared band against the envelope of the object's morphology (`annotate_sigma`; a limit band is clipped to the
      direction its limit supports), |sigma| > SIGMA_BOUNDARY in at least two bands, at least two of them of the same
      sign; optionally (`snr_keep`, off by default) each measured side of a kept band at that S/N, the rule re-checked.
-     Off, every candidate carries its per-band S/N and the website applies the threshold.
+     Off, every candidate carries its per-band S/N and the website applies the threshold;
+  8. forced ZTF photometry (`rejudge_forced`, with `ztf_forced`): each in_pstarr candidate is PSF-fit on the ZTF image
+     at the PS1 position in every band where PS1 was compared with the ZTF limit and ZTF measured nothing, jointly
+     with the ZTF detections around it; with that measurement on the ZTF side the object goes through steps 2 to 7
+     again (morphology and envelopes unchanged), and is dropped if a forced flux is more than SIGMA_BOUNDARY brighter
+     than PS1 (`forced_brighter`). An extended object's forced detection only drops the band (ZTF has a source there
+     but no Kron).
 
 A dropped band stays dropped, and an object leaves as soon as fewer than two bands remain. Every object's record of
 what happened to it is `{b}_dropped_by` and `outcome` (`annotate_outcomes`; `explain` reads them back by position).
 
 Morphology is one decision per object: per band, the excess of PSF - Kron over PSF_KRON_CUT in units of each catalog's
 error, combined by inverse variance over the two catalogs; extended when that exceeds PSF_KRON_NSIGMA in >= 2 measured
-bands and, on its own, each survey that measures both magnitudes in some band also finds the object extended (above
+bands (in the one band if only one is measured) and, on its own, each survey that measures both magnitudes in some band also finds the object extended (above
 PSF_KRON_VOTE_NSIGMA in >= 2 of its measured bands): one survey's excess cannot outvote the other's point source. A
 catalog's band fainter than PSF_KRON_MAG_MAX in PSF counts as a point-source measurement (excess capped at 0).
 dmag = ZTF - PS1 uses PSF magnitudes for point sources and Kron magnitudes for extended ones. Why not PSF for galaxies:
@@ -142,7 +148,7 @@ BAD_STACK, SUSPECT_STACK = 128, 64                        # qualityFlag
 DEFECT, PEAK_ON_SPIKE, SATSTAR = 2048, 1 << 29, 128        # infoFlag
 ON_SPIKE, ON_STARCORE, ON_BURNTOOL, SATSTAR_PROFILE = 8, 16, 32, 4096   # infoFlag2
 PSF_QF_MIN = 0.85               # PS1 psfQfPerfect: PSF-weighted unmasked fraction (Magnier et al. 2020 'generous' threshold)
-PS1_MIN_STACK_DETECTIONS = 2    # where PS1's side is a measurement (in_both, in_pstarr): PS1 detected the object in at least this many stacks
+PS1_MIN_STACK_DETECTIONS = 2    # in_pstarr (`real_checks`): PS1 detected the object in at least this many stacks
 PS1_MIN_STACK_DETECTIONS_NO_ZTF = 2   # ... for an in_pstarr object with no ZTF match, where PS1 alone vouches for it. Was 4 (real sources: one per band);
                                       # 2 since 2026-12-16 as a trial for the pilot rerun, which makes this the same bar as the one above
 BRIGHT_STAR_G_MAX = 13.5        # Gaia stars brighter than this get a mask circle and spike strips (ZTF saturates at ~12.5-13.2 mag per exposure, ZSDS section 11)
@@ -151,7 +157,7 @@ SPIKE_PA = (0.0, 30.0, 90.0, 150.0, 180.0, 210.0, 270.0, 330.0)   # ZTF diffract
 SPIKE_WIDTH_ARCSEC = 4.0        # full width of a spike strip (12" before 2026-11-28: ZTF spikes are ~2-3" wide)
 SPIKE_L16, SPIKE_GROWTH = 12.5, 1.41   # arm length = SPIKE_L16 * SPIKE_GROWTH ** (16 - G) (`spike_length`): ~95% of the arms measured on field 860 end inside it
 BLEED_L16, BLEED_GROWTH = 5.6, 1.9     # the same for the bleed trail, the column arm on the readout side (`ztf_columns`): ~90% of the measured trails
-STAR_R16, STAR_R_GROWTH = 850.0 * 1.4 ** -16, 1.5   # mask circle R = STAR_R16 * STAR_R_GROWTH ** (16 - G): 3.85" at G = 16 (`bright_star_radius`)
+STAR_R16, STAR_R_GROWTH = 850.0 * 1.4 ** -16, 1.5   # mask circle R = STAR_R16 * STAR_R_GROWTH ** (16 - G): 3.90" at G = 16 (`bright_star_radius`)
 ENVELOPE_MAG_GRID = np.arange(BRIGHT_MAG_MIN, 24, 0.25)   # the envelope rows (mean magnitude); each row's window is +-ENVELOPE_HALF_WINDOW
 ENVELOPE_HALF_WINDOW = 0.5      # mag: a row's sample is every object within this of its magnitude (a top-hat window)
 LIMIT_COMPLETENESS = 0.75       # a survey's limit is the magnitude at which it recovers this fraction of point sources (75%: on field 860 PS1 sources there are still visible in binned stamps and ZTF sees 78% of them)
@@ -204,9 +210,10 @@ def load_merged(field_id: int, data_dir: Optional[str] = None) -> pd.DataFrame:
         cols[f'{b}_ps1_psf_err'] = floor_err(src[f'{b}_ps1_psf_err'].values)
         cols[f'{b}_ps1_kron_err'] = floor_err(src[f'{b}_ps1_kron_err'].values)
         flux = src[f'{b}_ps1_flux'].values
-        err = floor_flux_err(flux, src[f'{b}_ps1_flux_err'].values)
+        raw_err = src[f'{b}_ps1_flux_err'].values
+        err = floor_flux_err(flux, raw_err)
         cols[f'{b}_ps1_flux_err'] = err
-        meas = np.isfinite(flux) & (err > 0)
+        meas = np.isfinite(flux) & (raw_err > 0)                      # the catalog's own error: the floor makes every error positive
         cols[f'{b}_ps1_meas'] = meas
         cols[f'{b}_ps1_snr'] = np.where(meas, flux / np.where(err > 0, err, 1.0), np.nan)
     return _attach(src, cols)
@@ -605,7 +612,7 @@ def in_envelope_range(src: pd.DataFrame, b: str) -> np.ndarray:
     return ~np.logical_or.reduce(bright)
 
 
-def assign_catalogs(src: pd.DataFrame, cuts: Cuts = Cuts()) -> pd.DataFrame:
+def assign_catalogs(src: pd.DataFrame, cuts: Cuts = Cuts(), point: Optional[np.ndarray] = None) -> pd.DataFrame:
     """`catalog` per object; per band `{b}_ztf_status`, `{b}_ps1_status`, `{b}_cat` (the comparison), `point_source`
     (one morphology per object), `{b}_extendedness` and `{b}_ztf_use_meas` / `{b}_ps1_use_forced` (a limit side uses
     its own sub-threshold measurement); the magnitudes a band compares follow from these and the morphology
@@ -618,9 +625,11 @@ def assign_catalogs(src: pd.DataFrame, cuts: Cuts = Cuts()) -> pd.DataFrame:
     two-sided band keeps its D/L bands, compared the same way (its D/U bands, where PS1 has no object, are dropped).
 
     Extended objects (`point_source`) are judged on Kron photometry throughout, point sources on PSF; a side without
-    the morphology's photometry is unmeasured there. `run_branch` drops objects left with fewer than two compared bands."""
+    the morphology's photometry is unmeasured there. `run_branch` drops objects left with fewer than two compared bands.
+    With `point` (the morphology already decided, `rejudge_forced`), it and `{b}_extendedness` are kept as they are."""
     src = completeness_limits(src, cuts)
-    point = point_source(src)
+    decided = point is not None
+    point = np.asarray(point, bool) if decided else point_source(src)
     status = {b: band_status(src, b, point, cuts) for b in BANDS}
     raw = {b: comparison(z, p) for b, (z, p) in status.items()}
     n_measured = sum((ztf_detected(src, b, point) | src[f'{b}_ps1_meas'].values).astype(int) for b in BANDS)
@@ -637,7 +646,7 @@ def assign_catalogs(src: pd.DataFrame, cuts: Cuts = Cuts()) -> pd.DataFrame:
         z_meas = (cat == 2) & (z == 'L') & np.isfinite(z_mag) & (z_mag < src[limit_col('ztf', b)].values)
         cols.update({
             f'{b}_ztf_status': z, f'{b}_ps1_status': p, f'{b}_cat': cat,
-            f'{b}_extendedness': extendedness(src, b),
+            f'{b}_extendedness': src[f'{b}_extendedness'].values if decided and f'{b}_extendedness' in src else extendedness(src, b),
             f'{b}_ztf_use_meas': z_meas, f'{b}_ps1_use_forced': forced,
         })
     return _attach(src, cols)
@@ -873,7 +882,7 @@ def annotate_sigma(src: pd.DataFrame, envelopes: Dict[str, Dict[str, Envelope_KD
         cat = src[f'{b}_cat'].values
         against_ps1_limit = (cat == 1) & ~src[f'{b}_ps1_use_forced'].values
         against_ztf_limit = (cat == 2) & ~src[f'{b}_ztf_use_meas'].values
-        sigma = np.where(against_ps1_limit, np.fmin(sigma, 0.0), np.where(against_ztf_limit, np.fmax(sigma, 0.0), sigma))
+        sigma = np.where(against_ps1_limit, np.minimum(sigma, 0.0), np.where(against_ztf_limit, np.maximum(sigma, 0.0), sigma))   # NaN stays NaN
         sigma[cat < 0] = np.nan
         cols.update({f'{b}_dmag': dmag, f'{b}_sigma': sigma})
     return _attach(src, cols)
@@ -881,7 +890,7 @@ def annotate_sigma(src: pd.DataFrame, envelopes: Dict[str, Dict[str, Envelope_KD
 
 # ----------------------------------------------------------------------------------------------- Gaia
 
-GAIA_PAD_DEG = 0.4              # the field table reaches this far past the images: a G = 4 star's mask (3 R) is ~0.35 deg
+GAIA_PAD_DEG = 0.4              # the field table reaches this far past the images: a G = 4 star's mask circle (R) is ~0.14 deg, and `annotate_bright_stars` looks out to 3 R
 # The Gaia population cut below (`gaia_population_ok`) is still the rule tuned on DR3. DR4 is what the filter now
 # matches; its own cuts (proper-motion significance with pmra_pmdec_corr; Carnerero et al. 2026, arXiv:2612.02681)
 # are not designed yet, so every run says so.
@@ -1018,7 +1027,7 @@ def gaia_population_ok(src: pd.DataFrame) -> Tuple[np.ndarray, np.ndarray]:
 # ----------------------------------------------------------------------------------------------- bright stars
 
 def bright_star_radius(g: np.ndarray) -> np.ndarray:
-    """Mask radius in arcsec around a star of Gaia G magnitude `g`: STAR_R16 x STAR_R_GROWTH^(16 - G), 3.85" at G = 16,
+    """Mask radius in arcsec around a star of Gaia G magnitude `g`: STAR_R16 x STAR_R_GROWTH^(16 - G), 3.90" at G = 16,
     8.7" at G = 14, 44" at G = 10, 222" at G = 6. R at G >= 14 is about half the Legacy Surveys DR9 MEDIUM radius
     (legacypipe `mask_radius_for_mag`, which removed clean sources next to unsaturated G ~ 15 stars on ZTF's coadds);
     the growth (1.5 per magnitude, 1.4 before 2026-11-30) makes the circles of G <~ 10 stars cover the
@@ -1350,10 +1359,11 @@ SIGMA_STEP = f'|σ| > {SIGMA_BOUNDARY:.0f} in >= 2 bands'
 SIGN_STEP = '... >= 2 of them the same sign'
 
 
-def interesting_checks(src: pd.DataFrame) -> List[Tuple[str, np.ndarray]]:
-    """The |sigma| checks over each object's compared bands (`{b}_cat` >= 0), (label, passes) in order; what
-    `judge_bands` applies to the bands that reach it."""
-    sig = {b: np.where(src[f'{b}_cat'].values >= 0, src[f'{b}_sigma'].values, np.nan) for b in BANDS}
+def interesting_checks(src: pd.DataFrame, bands: Optional[Dict[str, np.ndarray]] = None) -> List[Tuple[str, np.ndarray]]:
+    """The |sigma| checks over each object's compared bands (`{b}_cat` >= 0, or the rows of `bands` per band),
+    (label, passes) in order; what `judge_bands` applies to the bands that reach it."""
+    bands = {b: src[f'{b}_cat'].values >= 0 for b in BANDS} if bands is None else bands
+    sig = {b: np.where(bands[b], src[f'{b}_sigma'].values, np.nan) for b in BANDS}
     n_big = sum((np.abs(sig[b]) > SIGMA_BOUNDARY).astype(int) for b in BANDS)
     pos = sum((sig[b] > SIGMA_BOUNDARY).astype(int) for b in BANDS)
     neg = sum((sig[b] < -SIGMA_BOUNDARY).astype(int) for b in BANDS)
@@ -1419,10 +1429,21 @@ def quality_table(src: pd.DataFrame, survey: str, cuts: Cuts = Cuts()) -> pd.Dat
 
 
 def catalog_checks(src: pd.DataFrame, catalog: int, cuts: Cuts = Cuts()) -> List[Tuple[str, np.ndarray]]:
-    """A catalog's object-wide checks after the sort, in order: `real_checks`, `population_checks`, then
-    `interesting_checks` once `{b}_sigma` is annotated."""
-    sigma = interesting_checks(src) if all(f'{b}_sigma' in src for b in BANDS) else []
-    return real_checks(src, catalog, cuts) + population_checks(src) + sigma
+    """A catalog's chain after the sort as object-wide checks, in the order `cut_bands` and `judge_bands` apply them:
+    `real_checks`; each of `branch_band_checks` as 'at least two compared bands still pass'; `population_checks`;
+    once the forced fits are in the table, FORCED_BRIGHTER_STEP; then `interesting_checks` on the bands the per-band
+    checks left, once `{b}_sigma` is annotated. Passing all of them is being a candidate (without `snr_keep`)."""
+    checks = real_checks(src, catalog, cuts)
+    m = {b: src[f'{b}_cat'].values >= 0 for b in BANDS}
+    for label, ok in branch_band_checks(src, catalog, cuts):
+        m = {b: m[b] & ok[b] for b in BANDS}
+        checks.append((label, sum(m[b].astype(int) for b in BANDS) >= 2))
+    checks += population_checks(src)
+    if not all(f'{b}_sigma' in src for b in BANDS):
+        return checks
+    if any(ztf_forced(src, b).any() for b in BANDS):
+        checks.append((FORCED_BRIGHTER_STEP, ~forced_brighter(src)))
+    return checks + interesting_checks(src, m)
 
 
 def catalog_table(src: pd.DataFrame, cuts: Cuts = Cuts()) -> pd.DataFrame:
@@ -1449,12 +1470,13 @@ def sort_table(src: pd.DataFrame) -> pd.DataFrame:
 
 
 def significant_bands_table(candidates: Dict[str, pd.DataFrame]) -> pd.DataFrame:
-    """Candidates by their compared bands with |sigma| > SIGMA_BOUNDARY, per catalog."""
+    """Candidates by the bands that made them one (compared, not dropped by a check, |sigma| > SIGMA_BOUNDARY: the
+    bands `{b}_dropped_by` records as kept), per catalog."""
     cols = {}
     for name, cand in candidates.items():
         combo = np.full(len(cand), '', dtype=object)
         for b in BANDS:
-            big = (cand[f'{b}_cat'].values >= 0) & (np.abs(cand[f'{b}_sigma'].values) > SIGMA_BOUNDARY)
+            big = cand[f'{b}_dropped_by'].astype(str).values == KEPT
             combo = combo + np.where(big, b, '')
         cols[name] = pd.Series(combo, dtype=object).value_counts()
     t = pd.DataFrame(cols).fillna(0).astype(int)
@@ -1555,7 +1577,7 @@ def catalog_flowchart(src: pd.DataFrame, cuts: Cuts = Cuts(), table: Optional[pd
 # ----------------------------------------------------------------------------------------------- driver
 
 def field_box(src: pd.DataFrame, pad_deg: float = GAIA_PAD_DEG) -> Tuple[float, float, float, float]:
-    """(ra0, ra1, dec0, dec1) around the objects, padded for the brightest stars' masks (3 R ~ 0.35 deg at G = 4); a
+    """(ra0, ra1, dec0, dec1) around the objects, padded by GAIA_PAD_DEG for the brightest stars' masks; a
     field across RA = 0 gives ra0 < 0."""
     ra, dec = src.ra.values, src.dec.values
     if ra.max() - ra.min() > 180:                           # across RA = 0: shift the western half below zero
@@ -1727,11 +1749,11 @@ def forced_brighter(src: pd.DataFrame) -> np.ndarray:
 FORCED_COLS = ('flux', 'flux_err', 'snr', 'chi', 'nearest_arcsec', 'corr')     # of `forced_ztf`, stored as `{b}_ztf_forced_<name>`; the magnitude goes in `{b}_ztf_psf` (`apply_forced`)
 
 
-def rejudge_forced(field_id: int, src: pd.DataFrame, candidates: Dict[str, pd.DataFrame], waterfalls: Dict[str, 'Waterfall'],
-                   envelopes, cuts: Cuts = Cuts(), data_dir: Optional[str] = None, n_jobs: Optional[int] = None):
+def rejudge_forced(field_id: int, src: pd.DataFrame, candidates: Dict[str, pd.DataFrame], envelopes,
+                   cuts: Cuts = Cuts(), data_dir: Optional[str] = None, n_jobs: Optional[int] = None):
     """Forced ZTF photometry of the in_pstarr candidates (`Extracting.psf.forced_ztf`, at the PS1 position jointly with
     every ZTF detection within 20"), then each re-sorted (`assign_catalogs`) and re-judged (`cut_bands`, `judge_bands`)
-    with the field's envelopes as they are; the forced bands never enter an envelope. ZTF's catalog misses a companion
+    with the field's envelopes and the morphology as they are; the forced bands never enter an envelope. ZTF's catalog misses a companion
     a few arcsec from a brighter object (DAOPhot folds it into the neighbour), so PS1's detection was being compared
     with a ZTF limit that did not apply. A point source's forced magnitude is compared like a catalog one, unless it
     comes out brighter than PS1 (`forced_brighter`: dropped); an extended object's only tells whether ZTF has a source
@@ -1751,7 +1773,7 @@ def rejudge_forced(field_id: int, src: pd.DataFrame, candidates: Dict[str, pd.Da
             cols[f'{b}_ztf_forced_{c}'] = p[c].values
     src = _attach(src, cols)
     sub = apply_forced(src[rows], phot)
-    sub = annotate_sigma(assign_catalogs(sub, cuts), envelopes)
+    sub = annotate_sigma(assign_catalogs(sub, cuts, point=sub.point_source.values), envelopes)   # a forced PSF magnitude must not change the morphology
     wfs = {'all': quality_waterfall(sub, cuts)}
     new = {}
     for c in CATALOG:
@@ -1791,7 +1813,7 @@ def filter_field(field_id: int, data_dir: Optional[str] = None, cuts: Cuts = Cut
     if cuts.ztf_forced and len(candidates['in_pstarr']):
         if verbose: print(f"Forced ZTF photometry of {len(candidates['in_pstarr'])} in_pstarr candidates")
         n_before = {k: len(v) for k, v in candidates.items()}
-        src, candidates, phot = rejudge_forced(field_id, src, candidates, waterfalls, envelopes, cuts, data_dir, n_jobs)
+        src, candidates, phot = rejudge_forced(field_id, src, candidates, envelopes, cuts, data_dir, n_jobs)
         if verbose: print(f'  candidates {n_before} -> {dict((k, len(v)) for k, v in candidates.items())}')
     if save:
         out = os.path.join(field_dir(field_id, data_dir), 'filter')
@@ -1815,14 +1837,16 @@ def filter_field(field_id: int, data_dir: Optional[str] = None, cuts: Cuts = Cut
 EXPLAIN_COLS = (['ra', 'dec', 'ztf_idx', 'ps1_idx', 'catalog', 'catalog_reason', 'outcome', 'point_source']
                 + [f'{b}_{c}' for b in BANDS for c in ('ztf_status', 'ps1_status', 'sigma', 'dropped_by')]
                 + [f'{b}_{side}_{c}' for b in BANDS for side in ('ztf', 'ps1') for c in ('psf', 'psf_err', 'kron', 'kron_err', 'snr')]
-                + [f'{b}_ps1_meas' for b in BANDS])                                       # what `band_photometry` reads
+                + [f'{b}_ps1_meas' for b in BANDS] + [f'{b}_ztf_forced' for b in BANDS])                                       # what `band_photometry` reads
 
 
 def explain(field_id: int, ra: float, dec: float, data_dir: Optional[str] = None, max_arcsec: float = 2.0) -> Optional[pd.Series]:
     """What the last filter run did with the object nearest (ra, dec): its statuses, magnitudes, catalog, the step that
     dropped each band and its outcome, read from the saved object table; None if nothing lies within `max_arcsec`."""
     path = os.path.join(field_dir(field_id, data_dir or get_data_path()), 'filter', 'objects.parquet')
-    t = pd.read_parquet(path, columns=EXPLAIN_COLS)
+    import pyarrow.parquet as pq
+    have = set(pq.read_schema(path).names)                  # the forced columns exist only once a forced fit has run
+    t = pd.read_parquet(path, columns=[c for c in EXPLAIN_COLS if c in have])
     sep = SkyCoord(t.ra.values * u.deg, t.dec.values * u.deg).separation(SkyCoord(ra * u.deg, dec * u.deg)).arcsec
     i = int(np.argmin(sep))
     if sep[i] > max_arcsec:
@@ -1846,7 +1870,7 @@ if __name__ == '__main__':
     import argparse
     ap = argparse.ArgumentParser(description='Filter a field, or explain what the last run did with one object.')
     sub = ap.add_subparsers(dest='cmd', required=True)
-    r = sub.add_parser('run', help='filter one field; writes objects, candidates, stats and envelopes under <data>/fields/<field>/filter/')
+    r = sub.add_parser('run', help='filter one field; writes objects, candidates, the check tables and envelopes under <data>/fields/<field>/filter/')
     r.add_argument('field', type=int); r.add_argument('--data-dir', default=None)
     r.add_argument('--snr-keep', type=float, default=None, help='also apply the measured-sides S/N step at this value')
     r.add_argument('--n-jobs', type=int, default=None, help='processes for the forced ZTF photometry (default: SLURM_CPUS_PER_TASK, else 1)')

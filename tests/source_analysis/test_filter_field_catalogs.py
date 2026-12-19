@@ -20,7 +20,7 @@ PS1 = {'D': (1e-5, 1e-6, 0, 0, 1.0), 'L': (3e-6, 1e-6, 0, 0, 1.0), 'F': (-1e-6, 
 
 
 def object_row(ztf: str, ps1: str, n_stack_detections: int = 3) -> dict:
-    """One object from three-letter g, r, i status codes per survey, in the columns `object_table` writes."""
+    """One object from three-letter g, r, i status codes per survey, in the columns of the merged table (`field_tables.merge_tables`, `load_merged`)."""
     r = {'ra': 10.0, 'dec': 20.0, 'ccd': 1, 'qid': 1, **{f'{b}_{c}': v for b in BANDS for c, v in (('ccd', 1), ('qid', 1))}, 'ps1_qualityFlag': 0, 'ps1_catalog_missing': False, **{f'{b}_ps1_covered': True for b in BANDS}, **{f'{b}_ps1_{c}': 0 for b in BANDS for c in ('projcell', 'skycell')},
          'ps1_nStackDetections': n_stack_detections, 'ps1_n_primary_rows': 1,
          'ztf_idx': -1 if set(ztf) <= {'-', 'N'} else 0, 'ps1_idx': -1 if set(ps1) == {'-'} else 0,
@@ -76,14 +76,14 @@ CASES = {
 }
 
 
-STACK_M90 = 22.0                  # the stand-in injection-recovery magnitude of every PS1 stack
+STACK_LIMIT = 22.0                  # the stand-in injection-recovery magnitude of every PS1 stack
 
 
 @pytest.fixture(scope='module', autouse=True)
 def stack_recovery():
-    """PS1's injection table is not on disk in tests: every stack recovers LIMIT_COMPLETENESS at STACK_M90 (module scope, for `src`)."""
+    """PS1's injection table is not on disk in tests: every stack recovers LIMIT_COMPLETENESS at STACK_LIMIT (module scope, for `src`)."""
     mp = pytest.MonkeyPatch()
-    mp.setattr(ff.ps1_stack, 'stack_recovery_mag', lambda b, proj, cell, p, path=None: np.where(np.asarray(proj) >= 0, STACK_M90, np.nan))
+    mp.setattr(ff.ps1_stack, 'stack_recovery_mag', lambda b, proj, cell, p, path=None: np.where(np.asarray(proj) >= 0, STACK_LIMIT, np.nan))
     yield
     mp.undo()
 
@@ -276,7 +276,7 @@ def test_an_unmeasured_envelope_row_takes_the_nearest_measured_row():
     assert np.allclose(env.kde_ys[-1], env.kde_ys[0]) and not np.isnan(env.kde_ys).any()   # 10 objects at 21: unmeasured, takes the 18 mag row
 
 
-def test_the_ps1_sky_cut_is_off_by_default_and_marks_a_high_sky_ps1_band_untrustworthy():
+def test_the_ps1_sky_cut_marks_a_high_sky_ps1_band_untrustworthy_and_can_be_turned_off():
     row = {**object_row('DDD', 'DDD'), 'g_ps1_sky': 3e-7}
     rows = pd.DataFrame([row], index=['high sky in g'])
     assert tuple(ff.assign_catalogs(rows, OFF).loc['high sky in g', [f'{b}_cat' for b in BANDS]]) == (0, 0, 0)
@@ -286,7 +286,7 @@ def test_the_ps1_sky_cut_is_off_by_default_and_marks_a_high_sky_ps1_band_untrust
     assert 'PS1: residual sky <= 1e-07' in wf.steps
 
 
-def test_the_nframes_cut_is_off_by_default_and_marks_a_few_frame_ps1_band_untrustworthy():
+def test_the_nframes_cut_marks_a_few_frame_ps1_band_untrustworthy_and_can_be_turned_off():
     rows = pd.DataFrame([{**object_row('DDD', 'DDD'), 'g_ps1_nFrames': 3.0, 'r_ps1_nFrames': 0.0}], index=['few frames'])
     assert tuple(ff.assign_catalogs(rows, OFF).loc['few frames', [f'{b}_cat' for b in BANDS]]) == (0, 0, 0)
     s = ff.assign_catalogs(rows, OFF.replace(ps1_min_nframes=4))
@@ -401,7 +401,7 @@ def test_the_ztf_recovery_magnitude_follows_the_image_depth_and_noise_ratio():
 def test_completeness_limits_read_each_survey_off_its_own_image(monkeypatch):
     s, mag, rec = _reference_field(np.random.default_rng(0))
     out = ff.completeness_limits(s, OFF)
-    assert (out.g_ps1_rec75_limit == STACK_M90).all()
+    assert (out.g_ps1_rec75_limit == STACK_LIMIT).all()
     assert np.allclose(out.g_ztf_rec75_limit, ff.ztf_recovery_mag(23.3, 1.0, 1.0), atol=1e-5)
     ext, _, _ = _reference_field(np.random.default_rng(0), kron_offset=0.5)    # the references' morphology is irrelevant to either
     assert ff.completeness_limits(ext, OFF)[['g_ps1_rec75_limit', 'g_ztf_rec75_limit']].equals(out[['g_ps1_rec75_limit', 'g_ztf_rec75_limit']])
@@ -416,7 +416,7 @@ def test_a_band_whose_stack_never_reaches_the_completeness_is_uncovered_by_ps1(m
     rows = {'ztf only': object_row('DDD', '---'), 'ps1 forced only in g': object_row('DDD', 'LDD'), 'ps1 detected in g': object_row('DDD', 'DDD')}
     s = pd.DataFrame(list(rows.values()), index=list(rows))
     s.loc[:, 'g_ps1_skycell'] = 7
-    monkeypatch.setattr(ff.ps1_stack, 'stack_recovery_mag', lambda b, proj, cell, p, path=None: np.where((np.asarray(cell) == 7) & (b == 'g'), np.nan, STACK_M90))
+    monkeypatch.setattr(ff.ps1_stack, 'stack_recovery_mag', lambda b, proj, cell, p, path=None: np.where((np.asarray(cell) == 7) & (b == 'g'), np.nan, STACK_LIMIT))
     label = f'PS1: stack reaches {100 * ff.LIMIT_COMPLETENESS:g}% at the position'
     assert list(dict(ff.ps1_checks(s, 'g', ff.point_source(s), OFF))[label]) == [False, False, True]                 # waived only for a PS1 detection in the band
     assert dict(ff.ps1_checks(s, 'r', ff.point_source(s), OFF))[label].all()
@@ -746,7 +746,7 @@ def test_the_envelope_clip_follows_a_rolling_median_and_removes_only_far_outlier
 
 def test_a_sub_threshold_measurement_is_used_only_when_brighter_than_the_limit(src):   # `src` for its stack-limit patch
     rows = {'forced 4 sigma, fainter than the limit': object_row('DDD', 'LLL'), 'forced 4 sigma, brighter than the limit': object_row('DDD', 'LLL')}
-    for b in BANDS:                                                              # PS1 limit 22.0 (STACK_M90)
+    for b in BANDS:                                                              # PS1 limit 22.0 (STACK_LIMIT)
         rows['forced 4 sigma, fainter than the limit'].update({f'{b}_ps1_flux': 3.8e-6, f'{b}_ps1_flux_err': 0.95e-6, f'{b}_ps1_snr': 4.0, f'{b}_ps1_psf': 22.45})
         rows['forced 4 sigma, brighter than the limit'].update({f'{b}_ps1_flux': 6.0e-6, f'{b}_ps1_flux_err': 1.5e-6, f'{b}_ps1_snr': 4.0, f'{b}_ps1_psf': 21.95})
     s = ff.assign_catalogs(pd.DataFrame(list(rows.values()), index=list(rows)), OFF)
@@ -833,7 +833,7 @@ def test_the_kron_masking_check_applies_to_extended_objects_only():
     assert not any('masked' in l and 'Kron' in l for l, _ in ff.ztf_checks(src, 'r', np.zeros(2, bool), OFF))
 
 
-def test_a_band_with_a_measurement_brighter_than_the_envelopes_is_dropped_before_the_comparison():
+def test_a_band_with_a_measurement_brighter_than_the_envelopes_is_dropped_after_the_sort():
     rows = {'20 mag': object_row('DDD', 'DDD'), 'r at 14 mag in ZTF': object_row('DDD', 'DDD'), 'in_ztf, r at 14 mag': object_row('DDD', '---')}
     src = pd.DataFrame(list(rows.values()), index=list(rows))
     src.loc[['r at 14 mag in ZTF', 'in_ztf, r at 14 mag'], 'r_ztf_psf'] = 14.0
@@ -886,6 +886,7 @@ def test_gaia_field_reads_its_table_or_cuts_one_from_the_dr4_mirror(tmp_path):
     for code in {mirror.region_codes(2, mirror.healpix_nested(2, np.array([r]), np.array([5.0])))[0] for r in (9.0, 10.0, 11.0, 30.0)}:
         (tmp_path / 'gaia_dr4' / 'dataset' / f'region={code}').mkdir(parents=True)
         rows.to_parquet(tmp_path / 'gaia_dr4' / 'dataset' / f'region={code}' / 'a.parquet')
+    pd.DataFrame({'source_id': [1], **{c: [0.0] for c in mirror.NSS_COLUMNS}}).to_parquet(mirror.nss_patch_path(str(tmp_path / 'gaia_dr4')))   # `read_box` fills from it; nothing here needs it
     g = ff.gaia_field(1, data_dir=str(tmp_path), box=(9.0, 11.0, 4.0, 6.0))
     assert g.ra.unique().tolist() == [10.0] and g.source_id.dtype == np.int64           # only the box; ids exact
     assert (tmp_path / 'gaia_cache' / '000001_gaia_dr4.parquet').exists()
@@ -957,3 +958,33 @@ def test_a_band_fainter_than_psf_21_votes_point():
             'r faint only': row((20.0, 21.5, 20.0))}                   # two of three
     s = pd.DataFrame(list(rows.values()), index=list(rows))
     assert list(ff.point_source(s)) == [False, True, True, False]
+
+
+def test_the_catalog_table_and_the_significant_bands_count_only_the_bands_the_branch_kept():
+    rows = {'two big bands': object_row('DDD', 'DDD'), 'one of them too bright': object_row('DDD', 'DDD')}
+    src = pd.DataFrame(list(rows.values()), index=list(rows))
+    src.loc['one of them too bright', 'g_ztf_psf'] = 14.0                    # g leaves at the range step, so only r is big
+    s = ff.assign_catalogs(src, OFF).assign(g_sigma=5.0, r_sigma=5.0, i_sigma=0.0)
+    cand, wf = ff.run_branch(s, 0, OFF)
+    assert list(cand.index) == ['two big bands']
+    table = ff.catalog_table(s, OFF).loc['in_both']
+    assert ff.RANGE_STEP in table.index and table.after.iloc[-1] == len(cand)
+    out = ff.annotate_outcomes(s, {'all': ff.quality_waterfall(s, OFF), 'in_both': wf}, {'in_both': cand})
+    assert list(ff.significant_bands_table({'in_both': out.loc[cand.index]}).index) == ['gr']
+
+
+def test_a_decided_morphology_is_kept_when_an_object_is_sorted_again():
+    r = object_row('DDD', 'DDD')                                             # PSF - Kron 1.5 mag in every band and survey: extended
+    r.update({f'{b}_{side}_{c}': v for b in BANDS for side in ('ps1', 'ztf') for c, v in (('kron', 18.5), ('kron_err', 0.1))})
+    src = pd.DataFrame([r])
+    assert not ff.assign_catalogs(src, OFF).point_source.iloc[0]
+    assert ff.assign_catalogs(src, OFF, point=np.array([True])).point_source.iloc[0]   # `rejudge_forced`: the forced PSF magnitude has no say
+
+
+def test_a_band_without_a_ztf_limit_has_no_sigma():
+    class Flat:                                                              # an envelope that puts every finite dmag at 4 sigma
+        def sigma(self, mag, dmag):
+            return (np.where(np.isfinite(dmag), 4.0, np.nan),)
+    src = pd.DataFrame([{**object_row('---', 'DDD'), 'g_ztf_mag_5sigma': np.nan}])
+    s = ff.annotate_sigma(ff.assign_catalogs(src, OFF), {m: {b: Flat() for b in BANDS} for m in ff.MORPHOLOGIES})
+    assert s.g_cat.iloc[0] == 2 and np.isnan(s.g_sigma.iloc[0]) and s.r_sigma.iloc[0] == 4.0   # not 0: a NaN is not a measured agreement
