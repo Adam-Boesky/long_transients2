@@ -5,7 +5,7 @@ import pytest
 from astropy.coordinates import SkyCoord
 import astropy.units as u
 
-from Extracting import field_tables as ft
+from Extracting import field_tables as ft, ztf_objects as zo
 from Extracting.utils import chord, chord_to_arcsec, sky_xyz
 
 
@@ -41,6 +41,6 @@ def test_nearest_other_is_an_exact_angle_far_from_the_fields_median_declination(
 def test_the_quadrant_sky_grid_reaches_the_last_row_and_column(monkeypatch):
     from astropy.wcs import WCS
     w = WCS(naxis=2); w.wcs.ctype = ['RA---TAN', 'DEC--TAN']; w.wcs.crval = [10.0, 20.0]; w.wcs.crpix = [1, 1]; w.wcs.cdelt = [-1.0 / 3600, 1.0 / 3600]
-    monkeypatch.setattr(ft, 'quadrant_mask', lambda *a: (np.zeros((3200, 3200), bool), None, w))
-    ra, dec = ft._quadrant_sky_grid(1, 1, 1, None)
+    monkeypatch.setattr(zo, 'quadrant_mask', lambda *a: (np.zeros((3200, 3200), bool), None, w))
+    ra, dec = zo._quadrant_sky_grid(1, 1, 1, None)
     assert dec.max() == pytest.approx(20.0 + 3199 / 3600, abs=1e-3) and len(ra) == 17 * 17   # a partition touching only the edge strip is found

@@ -4,7 +4,7 @@ import pandas as pd
 import pytest
 from astropy.wcs import WCS
 
-from Extracting import field_tables as ft
+from Extracting import field_tables as ft, ztf_kron as zk, ztf_objects as zo
 
 SIZE = 100                                     # pixels per side, 1"/px
 
@@ -51,10 +51,10 @@ def field(monkeypatch):
                  'i': (_bad((bx - 15, by)), WCS_B)},
     }
     from scipy.ndimage import distance_transform_edt
-    with_dist = lambda bad, wcs: (bad, ft._unpack_dist(ft._pack_dist(distance_transform_edt(~bad))), wcs)
-    monkeypatch.setattr(ft, 'quadrant_mask', lambda field, ccd, qid, band, data_dir=None: with_dist(*masks[(ccd, qid)][band]))
+    with_dist = lambda bad, wcs: (bad, zo._unpack_dist(zo._pack_dist(distance_transform_edt(~bad))), wcs)
+    monkeypatch.setattr(zo, 'quadrant_mask', lambda field, ccd, qid, band, data_dir=None: with_dist(*masks[(ccd, qid)][band]))
     depth = {(1, 1): dict(maglim_header=22.0, gpctsig=1.3, medpunc=1.0, mag_5sigma=21.7), (1, 2): dict(maglim_header=21.0, gpctsig=1.2, medpunc=1.0, mag_5sigma=20.7)}
-    monkeypatch.setattr(ft, 'quadrant_depth', lambda field, ccd, qid, band, data_dir=None: depth[(ccd, qid)])
+    monkeypatch.setattr(zo, 'quadrant_depth', lambda field, ccd, qid, band, data_dir=None: depth[(ccd, qid)])
     cat = pd.DataFrame({
         'PanSTARR_ID': [1, 2, 3, 4, 5],
         'ra': [_sky(WCS_A, 10, 50)[0], ra_o, ra_t, 11.0, ra_c],       # A only, overlap near a mask in A, tie, outside both, clean overlap
@@ -245,14 +245,14 @@ def test_kron_pass_seeds_a_ps1_matched_object_in_the_bands_ztf_did_not_detect_it
     snr = {'g': [10.0, 10.0, 10.0, 3.0], 'r': [10.0], 'i': [10.0]}
     bands = {b: pd.DataFrame({'ra': obj.ra.values[obj[f'{b}_idx'] >= 0], 'snr': snr[b], 'ccd': 1, 'qid': 1}) for b in 'gri'}
     images = [(b, 1, 1) for b in 'gri']
-    monkeypatch.setattr(ft, '_image_rows', lambda field, bands_, data_dir: (images, {im: np.arange(len(bands[im[0]])) for im in images}))
+    monkeypatch.setattr(zk, '_image_rows', lambda field, bands_, data_dir: (images, {im: np.arange(len(bands[im[0]])) for im in images}))
     seen = {}
     def fake_job(args):                                            # every catalog row Kron 20, every extra position 21
         field, ccd, qid, b, data_dir, seeds, xra, xdec, stars, overwrite = args
         seen[b] = list(xra)
         row = lambda m, n: pd.DataFrame({**{c: np.full(n, m) for c in [*ft.KRON_COLS.values(), *ft.KRON_EXTRA]}, 'zkron_culled': np.zeros(n, bool)})
         return row(20.0, len(seeds)), row(21.0, len(xra))
-    monkeypatch.setattr(ft, '_kron_job', fake_job)
+    monkeypatch.setattr(zk, '_kron_job', fake_job)
     out, seeded = ft.kron_pass(860, bands, obj, pd.DataFrame({'ztf_obj': [0, 2, 3]}), stars=None,
                                kept={b: np.ones(len(bands[b]), bool) for b in 'gri'}, kept_images=[np.ones(len(bands[b]), bool) for b, _, _ in images])
     assert seen == {'g': [], 'r': [1.0], 'i': [1.0]}               # only the matched object with a confident detection, only where it has none

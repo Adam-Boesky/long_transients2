@@ -26,7 +26,7 @@ from scipy.spatial import cKDTree
 
 from experiments.common import B3, Stamps, experiments_dir, stamp_figure
 from Extracting import epsf as epsf_mod, psf
-from Extracting.field_tables import refimg_path
+from Extracting.ztf_products import refimg_path
 from Extracting.images import load_refimg
 from Extracting.utils import chord, get_data_path, sky_xyz
 from Source_Analysis import filter_field as ff

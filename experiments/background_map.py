@@ -26,7 +26,7 @@ from matplotlib.colors import TwoSlopeNorm
 
 from experiments.common import experiments_dir
 from Extracting import kron
-from Extracting.field_tables import field_dir
+from Extracting.ztf_objects import field_dir
 from Extracting.images import load_refimg
 from Extracting.utils import get_data_path, sky_xyz
 from Extracting.ztf_products import refimg_path

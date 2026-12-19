@@ -15,7 +15,9 @@ from astropy.table import Table
 from photutils.psf import EPSFBuilder, EPSFFitter, ImagePSF, extract_stars
 from scipy.ndimage import map_coordinates
 
-from .field_tables import _digest, cached_npz, field_dir, images_of, quadrant_name, refimg_path, row_images, run_jobs
+from .ztf_kron import _digest, cached_npz, images_of, row_images, run_jobs
+from .ztf_objects import field_dir, quadrant_name
+from .ztf_products import refimg_path
 from .images import load_refimg
 from .kron import background
 from .utils import get_data_path

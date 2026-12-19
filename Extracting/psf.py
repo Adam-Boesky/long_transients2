@@ -23,7 +23,9 @@ import pandas as pd
 from scipy.spatial import cKDTree
 
 from .epsf import BANDS, epsf_path, load_epsf
-from .field_tables import quadrant_name, refimg_path, run_jobs
+from .ztf_kron import run_jobs
+from .ztf_objects import quadrant_name
+from .ztf_products import refimg_path
 from .images import Image, load_refimg
 from .kron import background
 from .utils import chord, get_data_path, sky_xyz
