@@ -2,7 +2,7 @@
 
 A cone, not the pipeline's object ids
 -------------------------------------
-Every PS1 object within `CONE_RADIUS_ARCSEC` of the source position contributes its detections. The ids the filter
+Every PS1 object within `MATCH_RADIUS_ARCSEC` of the source position contributes its detections. The ids the filter
 carries are stack objects only, and PS1 files single-epoch detections it did not associate with a stack object under
 objects of their own: in a 280-source sample, 41 of 280 sources had such an object within 1". `objID` and
 `sep_arcsec` are kept on every raw row, so a point can be traced to the object it came from.
@@ -37,7 +37,7 @@ from source_db.paths import RAW_DIR  # noqa: E402
 
 SURVEY = 'panstarrs'
 
-CONE_RADIUS_ARCSEC = 1.0
+MATCH_RADIUS_ARCSEC = 1.5   # the shared match radius (source_db.constants.MATCH_RADIUS_ARCSEC)
 
 # From the PS1 `Filter` table, not guessed.
 FILTERID_TO_BAND = {1: 'g', 2: 'r', 3: 'i', 4: 'z', 5: 'y'}
@@ -82,7 +82,7 @@ def _run(upload, sql_for, chunk_id: str) -> pd.DataFrame:
     return out
 
 
-def fetch_chunk(sub: pd.DataFrame, chunk_id: str, radius_arcsec: float = CONE_RADIUS_ARCSEC) -> pd.DataFrame:
+def fetch_chunk(sub: pd.DataFrame, chunk_id: str, radius_arcsec: float = MATCH_RADIUS_ARCSEC) -> pd.DataFrame:
     """Detections of every PS1 object within the cone of each source.
 
     fGetNearbyObjEq takes its radius in *arcminutes* and returns `distance` in arcminutes too. `idx` carries each row
@@ -109,7 +109,7 @@ def fetch(limit: Optional[int] = None, raw_dir: Path = RAW_DIR,
           chunk_size: int = CHUNK_SIZE, resume: bool = True) -> dict:
     positions = _positions(limit)
     todo = _base.pending_chunks(SURVEY, positions, chunk_size, raw_dir, resume)
-    print(f'{SURVEY}: {len(positions):,} sources, {len(todo)} chunks to do ({CONE_RADIUS_ARCSEC}" cone)', flush=True)
+    print(f'{SURVEY}: {len(positions):,} sources, {len(todo)} chunks to do ({MATCH_RADIUS_ARCSEC}" cone)', flush=True)
 
     t0 = time.time()
     n = 0
