@@ -21,7 +21,7 @@ Data/fields/<field>/
 ├── ztf.parquet                    │
 ├── ps1.parquet                    │
 ├── merged.parquet                 ┘ the ZTF objects and PS1 objects joined on their match: what the filter reads
-├── filter/                        filter (Source_Analysis.filter_field run), rewritten each run
+├── filter/                        filter (Filtering.filter_field run), rewritten each run
 │   ├── objects.parquet              merged + annotations + outcome
 │   ├── in_both_candidates.parquet
 │   ├── in_ztf_candidates.parquet

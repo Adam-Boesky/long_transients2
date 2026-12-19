@@ -47,8 +47,8 @@ The quality checks (step 1), each answering "is the data at this position sound?
 | | a stack row from the primary skycell of the band's PS1 entry (infoFlag3 STACK_PRIMARY; not seen only in a neighbour's overlap) |
 | | a PS1 detection measured on the primary stack (the band's own infoFlag3 STACK_PRIMARY; not only on another stack image of the same sky) |
 
-Code: `Source_Analysis/filter_field.py` (`usable_sides`, `detection_status`, `COMPARISON`, `object_catalog`, `real_checks`, `completeness_limits`, `kde_envelopes`,
-`judge_bands`); every object's record of what happened to it is in `objects.parquet` (`{b}_dropped_by`, `outcome`; `python -m Source_Analysis.filter_field explain FIELD RA DEC`).
+Code: `Filtering/` (`filter_field.py`, `filters.py`, `envelope.py`, `forced.py`, `report.py`) (`usable_sides`, `detection_status`, `COMPARISON`, `object_catalog`, `real_checks`, `completeness_limits`, `kde_envelopes`,
+`judge_bands`); every object's record of what happened to it is in `objects.parquet` (`{b}_dropped_by`, `outcome`; `python -m Filtering.filter_field explain FIELD RA DEC`).
 Every column of the field tables and the object table, native or ours: `docs/object_columns.md`.
 Walkthrough with field 860: `Notebooks/pipeline_review_860.ipynb`.
 
@@ -83,8 +83,8 @@ This step will associate the sources stored in the ZTF and Pan-STARRS `.ecsv` fi
 It is important to realize that sources may have non-detections in Pan-STARRS or ZTF!
 
 ### 3. Filter sources
-This step sorts each field's objects into in_both, in_ztf and in_pstarr and applies the cuts (`Source_Analysis/filter_field.py`; its module docstring lists the steps).
-- Run `python -m Source_Analysis.filter_field run <field>`, or one field per array task with `jobs/filter_field.sh`.
+This step sorts each field's objects into in_both, in_ztf and in_pstarr and applies the cuts (`Filtering/`; the module docstring of `Filtering/filter_field.py` lists the steps).
+- Run `python -m Filtering.filter_field run <field>`, or one field per array task with `jobs/filter_field.sh`.
 - The objects, candidates, stats and envelopes are written under `<data>/fields/<field>/filter/`.
 
 ### 4. Combine filtration results into one table

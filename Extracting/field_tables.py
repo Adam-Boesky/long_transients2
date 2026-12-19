@@ -703,7 +703,7 @@ def match_ps1(bands: Dict[str, pd.DataFrame], obj: pd.DataFrame, ps1: pd.DataFra
 def bright_star_table(field: int, ref: pd.DataFrame, data_dir: Optional[str] = None) -> pd.DataFrame:
     """The field's bright Gaia stars (the filter's mask stars: `filter_field.bright_stars`) with their mask radii, the
     seeds of the stars' basins (`kron.segment`)."""
-    from Source_Analysis import filter_field as ff
+    from Filtering import filter_field as ff
     gaia = ff.gaia_field(field, data_dir, box=ff.field_box(ref, pad_deg=ff.GAIA_PAD_DEG))
     stars = ff.bright_stars(field, data_dir, gaia=gaia)
     return stars.assign(radius_arcsec=ff.bright_star_radius(stars.phot_g_mean_mag.values))
