@@ -21,15 +21,14 @@ object (`point_source`): point sources are judged on PSF magnitudes, extended ob
 is `{b}_dropped_by` and `outcome` (`annotate_outcomes`); `explain` reads them back by position.
 
 Files: filter_field.py (the run), filters.py (`Cuts`, the constants, every rule), envelope.py (envelopes and sigma),
-forced.py (step 8), report.py (tables and flowcharts).
+forced.py (step 8), report.py (tables and flowcharts). The Gaia table and the bright stars' mask geometry come from
+`Extracting.gaia`.
 
     python -m Filtering.filter_field run <field>
     python -m Filtering.filter_field explain <field> <ra> <dec>
 """
-import glob
 import os
-import warnings
-from typing import Optional, Tuple
+from typing import Optional
 
 import numpy as np
 import pandas as pd
@@ -37,14 +36,15 @@ from astropy.coordinates import SkyCoord
 import astropy.units as u
 from scipy.spatial import cKDTree
 
-from Extracting.field_tables import BANDS, field_dir
-from Extracting.utils import chord, chord_to_arcsec, get_data_path, sky_xyz
 from Extracting import ps1_skycells
-from Filtering.filters import (BLEED_GROWTH, BLEED_L16, BRIGHT_STAR_G_MAX, CATALOG, GAIA_CANDIDATES,
-    GAIA_MATCH_ARCSEC, GAIA_OBS_EPOCH, MORPHOLOGIES, NOT_COMPARABLE, PS1_EPOCH, SELF_ARCSEC, SPIKE_GROWTH, SPIKE_L16,
-    SPIKE_PA, SPIKE_WIDTH_ARCSEC, STAR_R16, STAR_R_GROWTH, annotate_outcomes, assign_catalogs, _attach,
-    band_photometry, cut_bands, Cuts, floor_err, floor_flux_err, floor_snr, judge_bands, morphology,
-    quality_waterfall)
+from Extracting.gaia import (GAIA_OBS_EPOCH, bright_star_radius, bright_stars, field_box, gaia_field, gaia_positions,
+    spike_length)
+from Extracting.ps1_stack import BANDS
+from Extracting.utils import chord, chord_to_arcsec, get_data_path, sky_xyz
+from Extracting.ztf_objects import field_dir, ztf_columns
+from Filtering.filters import (CATALOG, GAIA_CANDIDATES, GAIA_MATCH_ARCSEC, MORPHOLOGIES, NOT_COMPARABLE, PS1_EPOCH,
+    SELF_ARCSEC, SPIKE_PA, SPIKE_WIDTH_ARCSEC, annotate_outcomes, assign_catalogs, _attach, band_photometry, cut_bands,
+    Cuts, floor_err, floor_flux_err, floor_snr, judge_bands, morphology, quality_waterfall)
 from Filtering.envelope import annotate_sigma, clip_envelope_sample, envelope_tables, kde_envelopes
 from Filtering.forced import psf_stars, rejudge_forced
 from Filtering.report import SURVEY_CHECKS, catalog_table, quality_table, sort_table
@@ -74,7 +74,6 @@ def load_merged(field_id: int, data_dir: Optional[str] = None) -> pd.DataFrame:
 
 # ----------------------------------------------------------------------------------------------- Gaia
 
-GAIA_PAD_DEG = 0.4              # the Gaia table reaches this far past the images, for the brightest stars' masks
 # (Gaia DR4 column, output column, dtype) carried onto each matched object
 GAIA_EXTRA = [('source_id', 'gaia_source_id', 'Int64'), ('parallax', 'gaia_parallax', 'float32'),
               ('parallax_error', 'gaia_parallax_err', 'float32'), ('pmra_pmdec_corr', 'gaia_pmra_pmdec_corr', 'float32'),
@@ -87,38 +86,6 @@ GAIA_EXTRA = [('source_id', 'gaia_source_id', 'Int64'), ('parallax', 'gaia_paral
               ('classprob_dsc_combmod_quasar', 'gaia_classprob_quasar', 'float32'),
               ('classprob_dsc_combmod_galaxy', 'gaia_classprob_galaxy', 'float32'),
               ('classprob_dsc_combmod_star', 'gaia_classprob_star', 'float32')]
-
-
-def gaia_path(field_id: int, data_dir: Optional[str] = None) -> str:
-    """The field's Gaia DR4 table: `gaia_cache/<field>_gaia_dr4.parquet`."""
-    return os.path.join(data_dir or get_data_path(), 'gaia_cache', f'{int(field_id):06d}_gaia_dr4.parquet')
-
-
-def gaia_field(field_id: int, data_dir: Optional[str] = None, box: Optional[Tuple[float, float, float, float]] = None) -> pd.DataFrame:
-    """The field's Gaia DR4 table (`gaia_path`), read by the astrometry match and the bright-star mask. If missing, it
-    is cut from the DR4 mirror over `box` = (ra0, ra1, dec0, dec1) and saved; the mirror lives on Cannon
-    (`tools/prefetch_gaia.py`)."""
-    path = gaia_path(field_id, data_dir)
-    if not os.path.exists(path):
-        from Downloading import gaia as mirror
-        mirror_dir = os.path.join(data_dir or get_data_path(), 'gaia_dr4')
-        if box is None or not os.path.isdir(mirror_dir):
-            raise FileNotFoundError(f'no Gaia DR4 table for field {field_id}: {path} (cut it where the mirror is with '
-                                    f'tools/prefetch_gaia.py, then copy it here)')
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        tab = mirror.read_box(*box, out=mirror_dir)
-        tab.to_parquet(path + '.part'); os.replace(path + '.part', path)
-    return pd.read_parquet(path)
-
-
-def gaia_positions(gaia: pd.DataFrame, epoch) -> Tuple[np.ndarray, np.ndarray]:
-    """(ra, dec) of the Gaia sources at `epoch` (Julian year: one for all, or one per source), moved from `ref_epoch` by
-    their proper motions; a source without one, or a table without astrometry, stays where it is."""
-    if not {'pmra', 'pmdec', 'ref_epoch'} <= set(gaia.columns):
-        return gaia.ra.values, gaia.dec.values
-    dt = epoch - gaia.ref_epoch.values.astype(float)
-    return (gaia.ra.values + np.nan_to_num(gaia.pmra.values.astype(float) * dt) / 3.6e6 / np.cos(np.radians(gaia.dec.values)),
-            gaia.dec.values + np.nan_to_num(gaia.pmdec.values.astype(float) * dt) / 3.6e6)
 
 
 def position_epoch(src: pd.DataFrame) -> np.ndarray:
@@ -163,22 +130,7 @@ def annotate_gaia(src: pd.DataFrame, gaia: pd.DataFrame, max_arcsec: float = GAI
                          **{out: take(col, dtype) for col, out, dtype in GAIA_EXTRA}})
 
 
-# ----------------------------------------------------------------------------------------------- bright stars
-
-def bright_star_radius(g: np.ndarray) -> np.ndarray:
-    """Mask radius (arcsec) around a star of Gaia G magnitude `g`: STAR_R16 * STAR_R_GROWTH ** (16 - G), i.e. 3.90 at
-    G = 16, 8.7 at 14, 44 at 10."""
-    return STAR_R16 * STAR_R_GROWTH ** (16.0 - np.asarray(g, float))
-
-
-def bright_stars(field_id: int, data_dir: Optional[str] = None, box: Optional[Tuple[float, float, float, float]] = None,
-                 gaia: Optional[pd.DataFrame] = None) -> pd.DataFrame:
-    """Gaia stars with G < BRIGHT_STAR_G_MAX over the field (`ra`, `dec`, `phot_g_mean_mag`), moved to GAIA_OBS_EPOCH by
-    their proper motions, where the ZTF images saw them."""
-    gaia = gaia_field(field_id, data_dir, box) if gaia is None else gaia
-    stars = gaia[gaia.phot_g_mean_mag < BRIGHT_STAR_G_MAX].reset_index(drop=True)
-    ra, dec = gaia_positions(stars, GAIA_OBS_EPOCH)
-    return pd.DataFrame({'ra': ra, 'dec': dec, 'phot_g_mean_mag': stars.phot_g_mean_mag.values})
+# ----------------------------------------------------------------------------------------------- skycells, blends, bright stars
 
 
 def annotate_skycells(src: pd.DataFrame) -> pd.DataFrame:
@@ -187,45 +139,6 @@ def annotate_skycells(src: pd.DataFrame) -> pd.DataFrame:
     declination cut), so the absence says nothing."""
     has = src.ps1_idx.values >= 0
     return _attach(src, {'ps1_catalog_missing': ~has & ps1_skycells.catalog_missing(src.ra.values, src.dec.values)})
-
-
-def spike_length(mag: np.ndarray, bleed: bool = False) -> np.ndarray:
-    """Length in arcsec of a bright star's diffraction-spike strips, or of its bleed trail: L16 x growth^(16 - G).
-    Measured on field 860's r reference images as where an arm drops below the Kron segmentation threshold, with L16
-    raised to cover ~95% of stars (~90% for the trail); Notebooks/star_mask_860, section 4."""
-    L16, growth = (BLEED_L16, BLEED_GROWTH) if bleed else (SPIKE_L16, SPIKE_GROWTH)
-    return L16 * growth ** (16.0 - np.asarray(mag, float))
-
-
-def ztf_columns(field_id: int, ra: np.ndarray, dec: np.ndarray, data_dir: Optional[str] = None) -> Tuple[np.ndarray, np.ndarray]:
-    """(column_pa, bleed_arm) at each position, from the reference quadrant it lies deepest inside. `column_pa`:
-    position angle (deg, N through E) of the detector columns. `bleed_arm`: the SPIKE_PA arm a bleed trail runs along
-    (0 on quadrants 1-2, 180 on 3-4). Zeros and NaN, with a warning, without reference images."""
-    from astropy.coordinates import position_angle
-    from astropy.io import fits
-    from astropy.wcs import WCS
-    ra, dec = np.asarray(ra, float), np.asarray(dec, float)
-    files = {}
-    for path in sorted(glob.glob(os.path.join(data_dir or get_data_path(), 'ztf_data', f'field{int(field_id):06d}', '*_refimg.fits'))):
-        files.setdefault(tuple(os.path.basename(path).split('_')[3:5]), path)        # one band per (ccd, quadrant)
-    if not files or not len(ra):
-        if not files:
-            warnings.warn(f'field {field_id}: no ZTF reference images, spike strips left at sky position angles')
-        return np.zeros(len(ra)), np.full(len(ra), np.nan)
-    wcs = [WCS(fits.getheader(p)) for p in files.values()]
-    bleed = np.array([0.0 if quadrant in ('q1', 'q2') else 180.0 for _, quadrant in files])
-    depth = np.empty((len(wcs), len(ra)))
-    for k, w in enumerate(wcs):
-        x, y = w.world_to_pixel_values(ra, dec); ny, nx = w.array_shape
-        depth[k] = np.minimum.reduce([x, y, nx - 1 - x, ny - 1 - y])
-    which = np.argmax(depth, axis=0)
-    out = np.zeros(len(ra))
-    for k in np.unique(which):
-        i = which == k
-        x, y = wcs[k].world_to_pixel_values(ra[i], dec[i])
-        ra1, dec1 = wcs[k].pixel_to_world_values(x, y + 50)
-        out[i] = np.degrees(np.asarray(position_angle(np.radians(ra[i]), np.radians(dec[i]), np.radians(ra1), np.radians(dec1)), float))
-    return (out + 180) % 360 - 180, bleed[which]
 
 
 def annotate_blends(src: pd.DataFrame, grids) -> pd.DataFrame:
@@ -270,14 +183,6 @@ def annotate_bright_stars(src: pd.DataFrame, stars: pd.DataFrame, out_to: float 
 
 
 # ----------------------------------------------------------------------------------------------- the run
-
-def field_box(src: pd.DataFrame, pad_deg: float = GAIA_PAD_DEG) -> Tuple[float, float, float, float]:
-    """(ra0, ra1, dec0, dec1) around the objects, padded by GAIA_PAD_DEG for the brightest stars' masks; a
-    field across RA = 0 gives ra0 < 0."""
-    ra, dec = src.ra.values, src.dec.values
-    if ra.max() - ra.min() > 180:                           # across RA = 0: shift the western half below zero
-        ra = np.where(ra > 180, ra - 360, ra)
-    return float(ra.min() - pad_deg), float(ra.max() + pad_deg), float(dec.min() - pad_deg), float(dec.max() + pad_deg)
 
 
 def prepare_field(field_id: int, data_dir: Optional[str] = None, n_jobs: Optional[int] = None) -> pd.DataFrame:

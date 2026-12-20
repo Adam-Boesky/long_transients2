@@ -5,7 +5,7 @@ from typing import Dict, Optional
 import numpy as np
 import pandas as pd
 
-from Extracting.field_tables import BANDS
+from Extracting.ps1_stack import BANDS
 from Filtering.filters import (CATALOG, SIGMA_BOUNDARY, annotate_outcomes, assign_catalogs, _attach, cut_bands, Cuts,
     floor_err, floor_snr, judge_bands, quality_waterfall, ztf_detected, ztf_forced)
 from Filtering.envelope import annotate_sigma

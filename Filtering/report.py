@@ -8,7 +8,7 @@ import pandas as pd
 from matplotlib.font_manager import FontProperties
 from matplotlib.textpath import TextPath
 
-from Extracting.field_tables import BANDS
+from Extracting.ps1_stack import BANDS
 from Filtering.filters import (CATALOG, KEPT, NOT_COMPARABLE, SNR_MIN, branch_band_checks, comparison, Cuts,
     interesting_checks, population_checks, ps1_checks, real_checks, ztf_checks, ztf_forced)
 from Filtering.forced import FORCED_BRIGHTER_STEP, forced_brighter

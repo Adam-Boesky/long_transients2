@@ -1,18 +1,12 @@
-"""MAST CasJobs (PanSTARRS_DR2 context): the shared client and the per-object light-curve queries.
-
-One account, so only one process should talk to CasJobs at a time; the site's PS1 light-curve backfill
-(`source_db.lightcurves.panstarrs`) runs its own serial chunks.
+"""Per-object Pan-STARRS light-curve queries through MAST CasJobs (the client: `Downloading.casjobs`). The site's
+bulk backfill is `source_db.lightcurves.panstarrs`.
 """
 import numpy as np
 from astropy.table import Table
-from mastcasjobs import MastCasJobs
 
+from Downloading.casjobs import MASTCASJOBS
 from Extracting.ps1_stack import flag_set
-from Extracting.utils import get_credentials, img_flux_to_ab_mag
-
-MAST_CREDENTIAL_FNAME = 'mast_dino_login.txt'
-wsid, password = get_credentials(MAST_CREDENTIAL_FNAME)
-MASTCASJOBS = MastCasJobs(context="PanSTARRS_DR2", userid=wsid, password=password, request_type='POST')
+from Extracting.utils import img_flux_to_ab_mag
 
 
 def _add_pstarr_mag_cols(tab: Table) -> Table:

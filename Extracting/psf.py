@@ -23,12 +23,11 @@ import pandas as pd
 from scipy.spatial import cKDTree
 
 from .epsf import BANDS, epsf_path, load_epsf
-from .ztf_kron import run_jobs
 from .ztf_objects import quadrant_name
 from .ztf_products import refimg_path
 from .images import Image, load_refimg
 from .kron import background
-from .utils import chord, get_data_path, sky_xyz
+from .utils import chord, get_data_path, run_jobs, sky_xyz
 
 FIT_RADIUS_PX = 1.6          # AllStar FITTING RADIUS as ZTF ran it on the references (refimlog fi_als); fixed, not scaled by FWHM
 PERCENT_ERR = 0.0075         # AllStar PE (refimlog)

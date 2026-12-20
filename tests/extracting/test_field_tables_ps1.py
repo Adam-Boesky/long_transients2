@@ -4,7 +4,7 @@ import pandas as pd
 import pytest
 from astropy.wcs import WCS
 
-from Extracting import field_tables as ft, ztf_kron as zk, ztf_objects as zo
+from Extracting import field_tables as ft, ps1_stack, ztf_kron as zk, ztf_objects as zo
 
 SIZE = 100                                     # pixels per side, 1"/px
 
@@ -61,7 +61,7 @@ def field(monkeypatch):
         'dec': [_sky(WCS_A, 10, 50)[1], dec_o, dec_t, 0.0, dec_c],
         **{f'{b}{c}': v for b in 'gri' for c, v in (('PSFFlux', 1.0), ('PSFFluxErr', 0.1), ('nFrames', 10))},
     })
-    monkeypatch.setattr(ft.ps1_stack, 'objects', lambda ra, dec, directory=None: cat.copy())
+    monkeypatch.setattr(ps1_stack, 'objects', lambda ra, dec, directory=None: cat.copy())
     return ft.ps1_field(0, [(1, 1), (1, 2)])[0].set_index('PanSTARR_ID')
 
 
@@ -101,7 +101,7 @@ def test_merge_bands_links_every_pair_without_a_band_order_and_averages_position
     r = _band([10.0 + 0.2 * s, 10.0 + 1.5 * s], [20.0, 20.0], [100.0, 5.0])    # the star 0.2" off, a faint neighbour 1.5" away
     i = _band([10.0, 10.0 + 0.4 * s], [20.0 + 0.2 * s, 20.0 + 3.0 * s], [20.0, 8.0])   # the star; an unrelated i source 3" away
     for order in ({'g': g, 'r': r, 'i': i}, {'i': i, 'r': r, 'g': g}):
-        o = ft.merge_bands(order).sort_values(['ra', 'dec']).reset_index(drop=True)
+        o = zo.merge_bands(order).sort_values(['ra', 'dec']).reset_index(drop=True)
         n = o[['g_idx', 'r_idx', 'i_idx']].ge(0).sum(axis=1)
         assert len(o) == 3 and sorted(n) == [1, 1, 3]
         star = o[n == 3].iloc[0]
@@ -116,7 +116,7 @@ def test_merge_bands_splits_a_component_with_two_rows_of_one_band_at_its_longest
     g = _band([10.0], [20.0], [10.0])
     r = _band([10.0 + 0.3 * s], [20.0], [10.0])                               # r1: 0.3" from g1
     i = _band([10.0 + 0.9 * s, 10.0 - 0.8 * s], [20.0, 20.0], [10.0, 10.0])  # i1: 0.6" from r1 (mutual); i2: 0.8" from g1 (mutual with g1)
-    o = ft.merge_bands({'g': g, 'r': r, 'i': i})
+    o = zo.merge_bands({'g': g, 'r': r, 'i': i})
     counts = o[['g_idx', 'r_idx', 'i_idx']].ge(0).sum(axis=1)
     assert len(o) == 2 and sorted(counts) == [1, 3]                           # the 0.8" g-i2 edge goes; i2 stands alone
     three = o[counts == 3].iloc[0]
@@ -217,7 +217,7 @@ def test_kept_objects_needs_two_bands_unless_the_object_has_only_one():
     obj = pd.DataFrame({'g_idx': [0, 1, 2, -1], 'r_idx': [0, 1, -1, -1], 'i_idx': [0, -1, -1, 0]})
     kept = {'g': np.array([True, True, True]), 'r': np.array([True, False]), 'i': np.array([False])}
     # object 0: kept in g and r of three; 1: in g of two; 2: in its only band; 3: culled in its only band
-    assert ft.kept_objects(obj, kept).tolist() == [True, False, True, False]
+    assert zk.kept_objects(obj, kept).tolist() == [True, False, True, False]
 
 
 def test_merge_bands_gives_the_kept_detection_the_band_slot_and_still_attaches_a_lone_culled_one():
@@ -227,13 +227,13 @@ def test_merge_bands_gives_the_kept_detection_the_band_slot_and_still_attaches_a
     # r lists the first source twice: a culled row 0.3" from g and i, the kept peak 1.2" away; the second source's r is culled
     r = pd.DataFrame({'ra': [10.0 + 0.3 * a, 10.0 + 1.2 * a, 20.0], 'dec': [0.0, 0.0, 0.0], 'snr': [10.0, 10.0, 10.0]})
     kept = {'g': np.array([True, True]), 'r': np.array([False, True, False]), 'i': np.array([True])}
-    o = ft.merge_bands({'g': g, 'r': r, 'i': i}, kept=kept)
+    o = zo.merge_bands({'g': g, 'r': r, 'i': i}, kept=kept)
     first = o[(o.g_idx == 0)].iloc[0]
     assert (first.r_idx, first.i_idx) == (1, 0)                              # the kept r peak, not the nearer culled one
     assert o[o.g_idx == 1].r_idx.iloc[0] == 2                                # a culled row fills an empty band
     lone = o[o.r_idx == 0].iloc[0]
     assert (lone.g_idx, lone.i_idx) == (-1, -1) and len(o) == 3
-    plain = ft.merge_bands({'g': g, 'r': r, 'i': i})                         # without `kept`: the nearer r row
+    plain = zo.merge_bands({'g': g, 'r': r, 'i': i})                         # without `kept`: the nearer r row
     assert plain[plain.g_idx == 0].r_idx.iloc[0] == 0
 
 
@@ -250,10 +250,10 @@ def test_kron_pass_seeds_a_ps1_matched_object_in_the_bands_ztf_did_not_detect_it
     def fake_job(args):                                            # every catalog row Kron 20, every extra position 21
         field, ccd, qid, b, data_dir, seeds, xra, xdec, stars, overwrite = args
         seen[b] = list(xra)
-        row = lambda m, n: pd.DataFrame({**{c: np.full(n, m) for c in [*ft.KRON_COLS.values(), *ft.KRON_EXTRA]}, 'zkron_culled': np.zeros(n, bool)})
+        row = lambda m, n: pd.DataFrame({**{c: np.full(n, m) for c in [*zo.KRON_COLS.values(), *zo.KRON_EXTRA]}, 'zkron_culled': np.zeros(n, bool)})
         return row(20.0, len(seeds)), row(21.0, len(xra))
     monkeypatch.setattr(zk, '_kron_job', fake_job)
-    out, seeded = ft.kron_pass(860, bands, obj, pd.DataFrame({'ztf_obj': [0, 2, 3]}), stars=None,
+    out, seeded = zk.kron_pass(860, bands, obj, pd.DataFrame({'ztf_obj': [0, 2, 3]}), stars=None,
                                kept={b: np.ones(len(bands[b]), bool) for b in 'gri'}, kept_images=[np.ones(len(bands[b]), bool) for b, _, _ in images])
     assert seen == {'g': [], 'r': [1.0], 'i': [1.0]}               # only the matched object with a confident detection, only where it has none
     assert list(seeded['r'].index) == [0] and seeded['r'].zkron.tolist() == [21.0] and len(seeded['g']) == 0

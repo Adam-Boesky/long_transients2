@@ -439,7 +439,8 @@ def test_every_region_matches_its_module():
     import inspect
     from source_db.constants import MATCH_RADIUS_ARCSEC, QUERY_REGIONS
     from source_db.lightcurves import irsa, panstarrs, sdss, ztf
-    from Source_Analysis import enrich_combined_tabs, filter_field
+    from Filtering import filter_field
+    from Source_Analysis import enrich_combined_tabs
     from Source_Analysis.catalogs import erosita, wise
 
     for mod in (irsa, panstarrs, sdss, ztf, enrich_combined_tabs):

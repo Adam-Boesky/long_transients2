@@ -1,10 +1,10 @@
 """Cut every field's Gaia DR4 table, the one Gaia table the filter reads (astrometry match and bright-star mask), from
-the DR4 mirror (`Downloading.gaia`): `gaia_cache/<field>_gaia_dr4.parquet` (`filter_field.gaia_path`). Run it where the
+the DR4 mirror (`Downloading.gaia`): `gaia_cache/<field>_gaia_dr4.parquet` (`Extracting.gaia.gaia_path`). Run it where the
 mirror is (Cannon) and copy the tables to wherever the filter runs.
 
 The box is the union of the field's reference-image footprints (the r-band headers, any band where r is missing),
 padded by GAIA_PAD_DEG for the brightest stars' masks, the same cut the filter makes when a field has no table
-(`filter_field.gaia_field`). Fields with a table are skipped, so a rerun resumes.
+(`Extracting.gaia.gaia_field`). Fields with a table are skipped, so a rerun resumes.
 
     python tools/prefetch_gaia.py                 # the whole footprint, in manifest order
     python tools/prefetch_gaia.py --fields 345 370
@@ -25,7 +25,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from Downloading import footprint  # noqa: E402
 from Extracting.utils import get_data_path  # noqa: E402
 from Extracting.ztf_products import product_dir  # noqa: E402
-from Filtering.filter_field import BRIGHT_STAR_G_MAX, GAIA_PAD_DEG, field_box, gaia_field, gaia_path  # noqa: E402
+from Extracting.gaia import BRIGHT_STAR_G_MAX, GAIA_PAD_DEG, field_box, gaia_field, gaia_path  # noqa: E402
 
 
 def footprint_corners(field: int, ztf_dir: str) -> pd.DataFrame:

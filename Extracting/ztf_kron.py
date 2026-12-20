@@ -11,56 +11,10 @@ from scipy.spatial import cKDTree
 from . import kron
 from .images import load_refimg
 from .ps1_stack import BANDS
-from .utils import chord_to_arcsec, get_data_path, sky_xyz
+from .utils import _digest, chord_to_arcsec, get_data_path, sky_xyz
 from .ztf_products import refimg_path
 from .ztf_objects import (DEDUPE_ARCSEC, KRON_COLS, KRON_EXTRA, MIN_KEPT_BANDS, SEED_SNR_MIN, band_catalog, field_dir,
     quadrant_name)
-
-
-def bright_star_table(field: int, ref: pd.DataFrame, data_dir: Optional[str] = None) -> pd.DataFrame:
-    """The field's bright Gaia stars (the filter's mask stars: `filter_field.bright_stars`) with their mask radii, the
-    seeds of the stars' basins (`kron.segment`)."""
-    from Filtering import filter_field as ff
-    gaia = ff.gaia_field(field, data_dir, box=ff.field_box(ref, pad_deg=ff.GAIA_PAD_DEG))
-    stars = ff.bright_stars(field, data_dir, gaia=gaia)
-    return stars.assign(radius_arcsec=ff.bright_star_radius(stars.phot_g_mean_mag.values))
-
-
-def row_images(src: pd.DataFrame, band: str) -> Tuple[np.ndarray, np.ndarray]:
-    """(ccd, quadrant) of the band's reference image each row lies on (`{b}_ccd`, `{b}_qid`), as integers; -1 where none."""
-    ccd, qid = (np.nan_to_num(src[f'{band}_{c}'].values.astype(float), nan=-1).astype(int) for c in ('ccd', 'qid'))
-    return ccd, qid
-
-
-def images_of(src: pd.DataFrame, band: str) -> list:
-    """The band's reference images the table's rows lie on, as sorted (ccd, quadrant) pairs."""
-    ccd, qid = row_images(src, band)
-    return sorted({(int(c), int(q)) for c, q in zip(ccd[ccd >= 1], qid[ccd >= 1])})
-
-
-def run_jobs(job, tasks: list, n_jobs: Optional[int] = None) -> list:
-    """`job(task)` for every task, in `n_jobs` processes (default: `SLURM_CPUS_PER_TASK`, else 1); the results in order."""
-    n_jobs = n_jobs or int(os.environ.get('SLURM_CPUS_PER_TASK', 1))
-    if n_jobs > 1 and len(tasks) > 1:
-        from concurrent.futures import ProcessPoolExecutor
-        with ProcessPoolExecutor(min(n_jobs, len(tasks))) as pool:
-            return list(pool.map(job, tasks))
-    return [job(t) for t in tasks]
-
-
-def cached_npz(path: str, key: str, build, overwrite: bool = False) -> dict:
-    """The arrays of the npz at `path` if it was saved with this `key`; else `build()`'s (a dict of arrays), saved with
-    the key (under a temporary name until complete)."""
-    if os.path.exists(path) and not overwrite:
-        with np.load(path) as z:
-            if str(z['key']) == key:
-                return {k: z[k] for k in z.files}
-    arrays = build()
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path + '.part', 'wb') as fh:
-        np.savez(fh, key=key, **arrays)
-    os.replace(path + '.part', path)
-    return arrays
 
 
 def _kron_cache(field, ccd, qid, band, data_dir, kind):
@@ -68,14 +22,6 @@ def _kron_cache(field, ccd, qid, band, data_dir, kind):
 
 
 _KRON_RECIPE = np.array([v for k, v in sorted(vars(kron).items()) if k.isupper() and isinstance(v, (int, float))], float)   # every numeric constant of `kron`, for the cache keys
-
-
-def _digest(*arrays) -> str:
-    import hashlib
-    h = hashlib.sha1()
-    for a in arrays:
-        h.update(np.ascontiguousarray(a).tobytes())
-    return h.hexdigest()
 
 
 def _quadrant_rows(cat: pd.DataFrame, band_tab: pd.DataFrame, ccd: int, qid: int) -> np.ndarray:

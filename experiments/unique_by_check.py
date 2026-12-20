@@ -32,7 +32,7 @@ import numpy as np
 import pandas as pd
 
 from experiments.common import B3, KEY_COLS, M90, Stamps, candidates, experiments_dir, prepare, stamp_figure
-from Source_Analysis import filter_field as ff
+from Filtering import filters
 
 CHECK_FUNCS = ('ztf_checks', 'ps1_checks', 'real_checks', 'population_checks')
 
@@ -55,38 +55,38 @@ def passing(label: str):
             setattr(ff, name, f)
 
 
-def all_checks(src: pd.DataFrame, cuts: ff.Cuts):
+def all_checks(src: pd.DataFrame, cuts: filters.Cuts):
     """[(group, label)] of every check, in pipeline order."""
     point = src.point_source.values
-    out = [('quality', l) for l, _ in ff.ztf_checks(src, 'r', point, cuts) + ff.ps1_checks(src, 'r', point, cuts)]
-    for k in ff.CATALOG:
-        out += [('confident', l) for l, _ in ff.real_checks(src, k, cuts) if ('confident', l) not in out]
-    return out + [('population', l) for l, _ in ff.population_checks(src)]
+    out = [('quality', l) for l, _ in filters.ztf_checks(src, 'r', point, cuts) + filters.ps1_checks(src, 'r', point, cuts)]
+    for k in filters.CATALOG:
+        out += [('confident', l) for l, _ in filters.real_checks(src, k, cuts) if ('confident', l) not in out]
+    return out + [('population', l) for l, _ in filters.population_checks(src)]
 
 
 def would_be_catalog(src: pd.DataFrame) -> np.ndarray:
     """The catalog each object is sorted into, or, where the quality checks left it not comparable, the one its
     S/N >= 5 measurements alone would put it in: in_both (0) with both surveys, in_ztf (1) / in_pstarr (2) with one."""
-    z = np.logical_or.reduce([ff.ztf_detected(src, b) & (src[f'{b}_ztf_snr'].values >= ff.SNR_MIN) for b in B3])
-    p = np.logical_or.reduce([src[f'{b}_ps1_meas'].values & (src[f'{b}_ps1_snr'].values >= ff.SNR_MIN) for b in B3])
+    z = np.logical_or.reduce([filters.ztf_detected(src, b) & (src[f'{b}_ztf_snr'].values >= filters.SNR_MIN) for b in B3])
+    p = np.logical_or.reduce([src[f'{b}_ps1_meas'].values & (src[f'{b}_ps1_snr'].values >= filters.SNR_MIN) for b in B3])
     pre = np.select([z & p, z, p], [0, 1, 2], -1)
     return np.where(src.catalog.values >= 0, src.catalog.values, pre)
 
 
-def failing(src: pd.DataFrame, group: str, label: str, k: int, cuts: ff.Cuts):
+def failing(src: pd.DataFrame, group: str, label: str, k: int, cuts: filters.Cuts):
     """(object fails the check, {row: the band to show}): for a quality check, any band with data (measured by either
     survey) whose side fails it, whether or not the other checks drop the band too; the band shown is the failing one
     with the highest S/N on the judged side (ZTF's for ZTF checks, PS1's for PS1 checks)."""
     if group != 'quality':
-        checks = dict(ff.real_checks(src, k, cuts) + ff.population_checks(src))
+        checks = dict(filters.real_checks(src, k, cuts) + filters.population_checks(src))
         return (~np.asarray(checks[label], bool) if label in checks else np.zeros(len(src), bool)), {}
     point = src.point_source.values
     side = 'ps1' if 'PS1' in label.split(':')[0] else 'ztf'
     fails, best_snr, band_of = np.zeros(len(src), bool), np.full(len(src), -np.inf), {}
     for b in 'rgi':
-        checks = dict(ff.ztf_checks(src, b, point, cuts) + ff.ps1_checks(src, b, point, cuts))
+        checks = dict(filters.ztf_checks(src, b, point, cuts) + filters.ps1_checks(src, b, point, cuts))
         if label in checks:
-            f = ~np.asarray(checks[label], bool) & (ff.ztf_detected(src, b) | src[f'{b}_ps1_meas'].values)
+            f = ~np.asarray(checks[label], bool) & (filters.ztf_detected(src, b) | src[f'{b}_ps1_meas'].values)
             snr = np.nan_to_num(src[f'{b}_{side}_snr'].values, nan=-np.inf)
             better = f & (snr > best_snr)
             for i in np.flatnonzero(better):
@@ -139,7 +139,7 @@ def check_value(src: pd.DataFrame, label: str, b: str, i: int) -> str:
     if 'STACK' in label:
         return f'qualityFlag {int(r.ps1_qualityFlag)}'
     if 'proper motion' in label:
-        return f'pm {ff.gaia_pm_significance(src.iloc[[i]])[0]:.1f}σ'
+        return f'pm {filters.gaia_pm_significance(src.iloc[[i]])[0]:.1f}σ'
     if 'parallax' in label:
         return f'ϖ/σ {r.gaia_parallax_over_error:.1f}'
     if '|σ|' in label or 'same sign' in label:
@@ -151,12 +151,12 @@ class Failures:
     """Which checks each row of a filter run's table fails: the quality checks per band, its catalog's object checks
     and the |sigma| checks."""
 
-    def __init__(self, src: pd.DataFrame, cuts: ff.Cuts):
+    def __init__(self, src: pd.DataFrame, cuts: filters.Cuts):
         self.src = src
         point = src.point_source.values
-        self.quality = {b: dict(ff.ztf_checks(src, b, point, cuts) + ff.ps1_checks(src, b, point, cuts)) for b in B3}
-        sigma = ff.interesting_checks(src) if all(f'{b}_sigma' in src for b in B3) else []
-        self.objects = {k: dict(ff.real_checks(src, k, cuts) + ff.population_checks(src) + sigma) for k in ff.CATALOG}
+        self.quality = {b: dict(filters.ztf_checks(src, b, point, cuts) + filters.ps1_checks(src, b, point, cuts)) for b in B3}
+        sigma = filters.interesting_checks(src) if all(f'{b}_sigma' in src for b in B3) else []
+        self.objects = {k: dict(filters.real_checks(src, k, cuts) + filters.population_checks(src) + sigma) for k in filters.CATALOG}
 
     def caption(self, i: int, label: str, group: str, band: Optional[str] = None) -> str:
         k = int(self.src.catalog.values[i])
@@ -192,7 +192,7 @@ def main():
     p.add_argument('--n', type=int, default=10, help='objects per stamp figure')
     a = p.parse_args()
 
-    cuts = ff.Cuts()
+    cuts = filters.Cuts()
     m90 = M90(a.field, a.ps1_deteff) if a.m90 else None
     out = os.path.join(experiments_dir(a.field), 'unique_by_check' + ('_m90' if a.m90 else ''))
     os.makedirs(out, exist_ok=True)
@@ -209,7 +209,7 @@ def main():
         stamps = Stamps(a.field, src_off)
         fails_of = Failures(src_off, cuts)
         row = {'group': group, 'check': label}
-        for k, name in ff.CATALOG.items():
+        for k, name in filters.CATALOG.items():
             fails, band_of = failing(src_off, group, label, k, cuts)
             unique = np.setdiff1d(without[name], nominal[name])
             unique = unique[fails[unique]]                 # candidates only with the check off AND failing it: not the objects an envelope shift moved over 3 sigma

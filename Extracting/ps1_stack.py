@@ -109,7 +109,7 @@ def fetch_stack_deteff(path: Optional[str] = None, retries: int = 5) -> pd.DataF
     hours; MAST's connection drops now and then, hence `retries` per chunk). Returns the table as `stack_deteff`
     reads it."""
     import time
-    from Source_Analysis.casjobs import MASTCASJOBS as J
+    from Downloading.casjobs import MASTCASJOBS as J
     path = path or deteff_path()
     parts = []
     for lo in range(DETEFF_PROJCELLS[0], DETEFF_PROJCELLS[1], DETEFF_CHUNK):

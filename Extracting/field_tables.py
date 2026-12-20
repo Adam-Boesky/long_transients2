@@ -9,8 +9,8 @@
      image, never taken from PS1;
   6. the merged table: every ZTF object with its match, then every unmatched PS1 object (`merge_tables`).
 
-Files: ztf_objects.py (steps 1-2 and each image's mask, depth and coverage), ztf_kron.py (step 5), this file (PS1,
-the merged table, the driver). Every name is importable from here.
+Files: ztf_objects.py (steps 1-2 and each image's mask, depth and coverage), ztf_kron.py (step 5), gaia.py (the
+bright stars that seed their own basins), this file (PS1, the merged table, the driver).
 """
 import argparse
 import os
@@ -22,14 +22,12 @@ import pandas as pd
 from scipy.spatial import cKDTree
 
 from . import ps1_stack
+from .gaia import bright_star_table
 from .ps1_stack import BANDS
 from .utils import chord, chord_to_arcsec, sky_xyz
 from .ztf_objects import (DEPTH_COLS, MATCH_ARCSEC, field_band, field_dir, field_quadrants, merge_bands,
     mutual_nearest, _quadrant_sky_grid, ztf_coverage)
-from .ztf_kron import bright_star_table, cull_detections, kept_objects, kron_pass
-from .ztf_objects import *   # noqa: F401,F403  every name stays importable from here
-from .ztf_kron import *      # noqa: F401,F403
-from .ztf_kron import _kron_cache, _quadrant_rows   # noqa: F401  used by the notebooks
+from .ztf_kron import cull_detections, kept_objects, kron_pass
 
 PS1_COVERAGE_ARCMIN = 1.0          # PS1's band-b stack reaches a position if it measured some object in b this close (the old pipeline's 1' rule)
 NFRAMES_NEIGHBOURS, NFRAMES_MAX_ARCSEC = 5, 60.0   # PS1 stack frames at a position: median nFrames of its nearest PS1 objects

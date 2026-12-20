@@ -4,6 +4,7 @@
 """
 import glob
 import os
+import warnings
 from typing import Dict, Iterable, Optional, Tuple
 
 import numpy as np
@@ -429,3 +430,34 @@ def _quadrant_sky_grid(field: int, ccd: int, qid: int, data_dir: Optional[str], 
     yy, xx = np.meshgrid(np.r_[0:bad.shape[0] - 1:step_px, bad.shape[0] - 1], np.r_[0:bad.shape[1] - 1:step_px, bad.shape[1] - 1], indexing='ij')
     ra, dec = wcs.pixel_to_world_values(xx.ravel(), yy.ravel())
     return np.asarray(ra), np.asarray(dec)
+
+
+def ztf_columns(field_id: int, ra: np.ndarray, dec: np.ndarray, data_dir: Optional[str] = None) -> Tuple[np.ndarray, np.ndarray]:
+    """(column_pa, bleed_arm) at each position, from the reference quadrant it lies deepest inside. `column_pa`:
+    position angle (deg, N through E) of the detector columns. `bleed_arm`: the SPIKE_PA arm a bleed trail runs along
+    (0 on quadrants 1-2, 180 on 3-4). Zeros and NaN, with a warning, without reference images."""
+    from astropy.coordinates import position_angle
+    from astropy.io import fits
+    from astropy.wcs import WCS
+    ra, dec = np.asarray(ra, float), np.asarray(dec, float)
+    files = {}
+    for path in sorted(glob.glob(os.path.join(data_dir or get_data_path(), 'ztf_data', f'field{int(field_id):06d}', '*_refimg.fits'))):
+        files.setdefault(tuple(os.path.basename(path).split('_')[3:5]), path)        # one band per (ccd, quadrant)
+    if not files or not len(ra):
+        if not files:
+            warnings.warn(f'field {field_id}: no ZTF reference images, spike strips left at sky position angles')
+        return np.zeros(len(ra)), np.full(len(ra), np.nan)
+    wcs = [WCS(fits.getheader(p)) for p in files.values()]
+    bleed = np.array([0.0 if quadrant in ('q1', 'q2') else 180.0 for _, quadrant in files])
+    depth = np.empty((len(wcs), len(ra)))
+    for k, w in enumerate(wcs):
+        x, y = w.world_to_pixel_values(ra, dec); ny, nx = w.array_shape
+        depth[k] = np.minimum.reduce([x, y, nx - 1 - x, ny - 1 - y])
+    which = np.argmax(depth, axis=0)
+    out = np.zeros(len(ra))
+    for k in np.unique(which):
+        i = which == k
+        x, y = wcs[k].world_to_pixel_values(ra[i], dec[i])
+        ra1, dec1 = wcs[k].pixel_to_world_values(x, y + 50)
+        out[i] = np.degrees(np.asarray(position_angle(np.radians(ra[i]), np.radians(dec[i]), np.radians(ra1), np.radians(dec1)), float))
+    return (out + 180) % 360 - 180, bleed[which]

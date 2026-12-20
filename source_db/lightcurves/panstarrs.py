@@ -61,7 +61,7 @@ def _positions(limit: Optional[int] = None) -> pd.DataFrame:
 
 def _run(upload, sql_for, chunk_id: str) -> pd.DataFrame:
     """Upload a table, run the join INTO MyDB, download, drop both tables."""
-    from Source_Analysis.casjobs import MASTCASJOBS
+    from Downloading.casjobs import MASTCASJOBS
 
     up, res = f'lt_cone_{chunk_id}', f'lt_det_cone_{chunk_id}'
     for t in (up, res):

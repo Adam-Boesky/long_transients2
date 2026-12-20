@@ -22,7 +22,7 @@ from scipy.spatial import cKDTree
 from Extracting.images import load_refimg
 from Extracting.utils import get_data_path, sky_xyz
 from Extracting.ztf_products import refimg_path
-from Source_Analysis import filter_field as ff
+from Filtering import filter_field as ff, envelope, filters
 from source_db.cutouts.panstarrs import _post as ps1_filenames
 from source_db.cutouts.render import DEFAULT_PERCENT, DEFAULT_STRETCH, _get_fits, ps1_cutout_url, ps1_linear_flux
 
@@ -43,18 +43,18 @@ def prepare(field: int, data_dir: Optional[str] = None) -> pd.DataFrame:
     return ff.prepare_field(field, data_dir or get_data_path())
 
 
-def candidates(base: pd.DataFrame, cuts: ff.Cuts, m90: Optional['M90'] = None):
+def candidates(base: pd.DataFrame, cuts: filters.Cuts, m90: Optional['M90'] = None):
     """Run the filter on a prepared table. Returns (src, {catalog name: candidate row positions}). With `m90`, the
     |sigma| checks are redone with 90% recovery limits on every object passing its catalog's non-sigma checks."""
     src, env, cands, _ = ff.filter_prepared(base, cuts, verbose=False)
     if m90 is None:
         return src, {name: src.index.get_indexer(c.index) for name, c in cands.items()}
     out = {}
-    for k, name in ff.CATALOG.items():
-        checks = ff.real_checks(src, k, cuts) + ff.population_checks(src)
+    for k, name in filters.CATALOG.items():
+        checks = filters.real_checks(src, k, cuts) + filters.population_checks(src)
         rows = np.flatnonzero((src.catalog.values == k) & np.logical_and.reduce([np.asarray(ok, bool) for _, ok in checks]))
         new = m90.apply(src, src.iloc[rows], env)
-        out[name] = rows[np.logical_and.reduce([np.asarray(ok, bool) for _, ok in ff.interesting_checks(new)])]
+        out[name] = rows[np.logical_and.reduce([np.asarray(ok, bool) for _, ok in filters.interesting_checks(new)])]
     return src, out
 
 
@@ -80,23 +80,23 @@ class M90:
         self.ps1 = {(r.band, int(r.projectionID), int(r.skyCellID)): r.m90 for r in st.itertuples()}
 
     def apply(self, src: pd.DataFrame, sub: pd.DataFrame, envelopes) -> pd.DataFrame:
-        """`sub` with both limits replaced, the sub-threshold-measurement flags redone (as `ff.assign_catalogs`) and
-        sigma recomputed (`ff.annotate_sigma`)."""
+        """`sub` with both limits replaced, the sub-threshold-measurement flags redone (as `filters.assign_catalogs`) and
+        sigma recomputed (`envelope.annotate_sigma`)."""
         out = sub.copy()
         for b in B3:
-            out[ff.limit_col('ztf', b)] = [self.ztf.get((b, int(c), int(q)), np.nan) if c >= 0 else np.nan
+            out[filters.limit_col('ztf', b)] = [self.ztf.get((b, int(c), int(q)), np.nan) if c >= 0 else np.nan
                                      for c, q in zip(sub[f'{b}_ccd'], sub[f'{b}_qid'])]
             has = src[f'{b}_ps1_projcell'].values > 0
             cells = src.loc[has, [f'{b}_ps1_projcell', f'{b}_ps1_skycell']].values
             _, j = cKDTree(sky_xyz(src.ps1_ra.values[has], src.ps1_dec.values[has])).query(sky_xyz(sub.ra.values, sub.dec.values))
             own = sub[f'{b}_ps1_projcell'].values > 0
             pc = np.where(own, sub[f'{b}_ps1_projcell'].values, cells[j, 0]); sc = np.where(own, sub[f'{b}_ps1_skycell'].values, cells[j, 1])
-            out[ff.limit_col('ps1', b)] = [self.ps1.get((b, int(p), int(s)), np.nan) for p, s in zip(pc, sc)]
+            out[filters.limit_col('ps1', b)] = [self.ps1.get((b, int(p), int(s)), np.nan) for p, s in zip(pc, sc)]
             cat = sub[f'{b}_cat'].values
-            z_mag, p_mag = ff.band_photometry(sub, b, 'ztf')[0], ff.band_photometry(sub, b, 'ps1')[0]
-            out[f'{b}_ps1_use_forced'] = (cat == 1) & (sub[f'{b}_ps1_status'].values == 'L') & np.isfinite(p_mag) & (p_mag < out[ff.limit_col('ps1', b)].values)
-            out[f'{b}_ztf_use_meas'] = (cat == 2) & (sub[f'{b}_ztf_status'].values == 'L') & np.isfinite(z_mag) & (z_mag < out[ff.limit_col('ztf', b)].values)
-        return ff.annotate_sigma(out, envelopes)
+            z_mag, p_mag = filters.band_photometry(sub, b, 'ztf')[0], filters.band_photometry(sub, b, 'ps1')[0]
+            out[f'{b}_ps1_use_forced'] = (cat == 1) & (sub[f'{b}_ps1_status'].values == 'L') & np.isfinite(p_mag) & (p_mag < out[filters.limit_col('ps1', b)].values)
+            out[f'{b}_ztf_use_meas'] = (cat == 2) & (sub[f'{b}_ztf_status'].values == 'L') & np.isfinite(z_mag) & (z_mag < out[filters.limit_col('ztf', b)].values)
+        return envelope.annotate_sigma(out, envelopes)
 
 
 # ----------------------------------------------------------------------------------------------- stamps

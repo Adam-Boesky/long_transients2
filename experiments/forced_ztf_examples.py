@@ -29,7 +29,8 @@ from Extracting import epsf as epsf_mod, psf
 from Extracting.ztf_products import refimg_path
 from Extracting.images import load_refimg
 from Extracting.utils import chord, get_data_path, sky_xyz
-from Source_Analysis import filter_field as ff
+from Filtering import filters, forced
+from Extracting import ztf_objects as zo
 from source_db.cutouts.render import DEFAULT_PERCENT, DEFAULT_STRETCH
 
 STAMP_HALF = 30                                   # 61 px, the site's stamp size
@@ -45,18 +46,18 @@ def caption(src):
     def cap(i, b):
         r = src.iloc[i]
         per = '  '.join(f"{x} {r[f'{x}_ps1_psf']:.1f}/{r[f'{x}_ztf_psf']:.1f} ({r[f'{x}_sigma']:+.1f})" for x in B3 if r[f'{x}_ztf_forced'])
-        return f"PS1/ZTF (σ): {per}\n→ {ff.CATALOG.get(int(r.catalog), 'not comparable')}, nearest ZTF {np.nanmin([r[f'{x}_ztf_forced_nearest_arcsec'] for x in B3]):.1f}″"
+        return f"PS1/ZTF (σ): {per}\n→ {filters.CATALOG.get(int(r.catalog), 'not comparable')}, nearest ZTF {np.nanmin([r[f'{x}_ztf_forced_nearest_arcsec'] for x in B3]):.1f}″"
     return cap
 
 
 def psf_stars_saved(src: pd.DataFrame, b: str) -> np.ndarray:
-    """`ff.psf_stars` from a saved run: in_both point sources whose band survived the confident checks."""
-    confident = {label for label, _ in ff.real_checks(src.iloc[:1], 0, ff.Cuts())}
+    """`forced.psf_stars` from a saved run: in_both point sources whose band survived the confident checks."""
+    confident = {label for label, _ in filters.real_checks(src.iloc[:1], 0, filters.Cuts())}
     alive = ~src[f'{b}_dropped_by'].astype(str).isin(confident).values & (src[f'{b}_cat'].values == 0)
-    lo, hi = ff.PSF_STAR_SNR
+    lo, hi = forced.PSF_STAR_SNR
     return (alive & src.point_source.values & (src.catalog.values == 0) & (src[f'{b}_ztf_snr'].values >= lo) & (src[f'{b}_ztf_snr'].values <= hi)
-            & (src[f'{b}_ztf_chi'].values <= ff.PSF_STAR_CHI) & (np.abs(src[f'{b}_ztf_sharp'].values) <= ff.PSF_STAR_SHARP)
-            & (src.nearest_other_arcsec.values > ff.PSF_STAR_ISOLATION) & (src[f'{b}_ztf_nan_dist'].values > ff.PSF_STAR_NAN_DIST)
+            & (src[f'{b}_ztf_chi'].values <= forced.PSF_STAR_CHI) & (np.abs(src[f'{b}_ztf_sharp'].values) <= forced.PSF_STAR_SHARP)
+            & (src.nearest_other_arcsec.values > forced.PSF_STAR_ISOLATION) & (src[f'{b}_ztf_nan_dist'].values > forced.PSF_STAR_NAN_DIST)
             & ~src[f'{b}_ztf_forced'].values)
 
 
@@ -98,7 +99,7 @@ def fits_figure(field: int, src: pd.DataFrame, rows: np.ndarray, path: str, n: i
 def main():
     p = argparse.ArgumentParser(description=__doc__.split('\n')[0]); p.add_argument('field', type=int); p.add_argument('--n', type=int, default=20); p.add_argument('--stamps-only', action='store_true')
     a = p.parse_args()
-    src = pd.read_parquet(os.path.join(ff.field_dir(a.field), 'filter', 'objects.parquet'))
+    src = pd.read_parquet(os.path.join(zo.field_dir(a.field), 'filter', 'objects.parquet'))
     out = os.path.join(experiments_dir(a.field), 'forced_ztf'); os.makedirs(out, exist_ok=True)
     outcome = src.outcome.astype(str).values
     removed = np.flatnonzero(np.char.startswith(outcome.astype(str), 'forced ZTF: dropped'))

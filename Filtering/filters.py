@@ -9,7 +9,7 @@ import numpy as np
 import pandas as pd
 from scipy.stats import norm
 
-from Extracting.field_tables import BANDS
+from Extracting.ps1_stack import BANDS
 from Extracting import ps1_stack, ps1_skycells
 
 CATALOG = {0: 'in_both', 1: 'in_ztf', 2: 'in_pstarr'}
@@ -31,7 +31,6 @@ NAN_RADIUS_PX = 5               # a ZTF measurement or limit this close to a mas
 GAIA_MATCH_ARCSEC = 1.5         # match radius, the site's (source_db.constants.MATCH_RADIUS_ARCSEC)
 GAIA_NSIGMA = 5.0               # a proper motion or parallax this significant marks a Galactic star
 QUAIA_PM_G0 = 18.25             # ... if the motion also exceeds 10^(0.4 (G - this)) mas/yr (Storey-Fisher et al. 2024)
-GAIA_OBS_EPOCH = 2021.0         # epoch of ZTF positions: Gaia is moved here to match a ZTF object or mask a ZTF image
 PS1_EPOCH = 2012.5              # epoch of a PS1 position without a stack epoch of its own
 GAIA_CANDIDATES = 4             # Gaia sources tried, at its own epoch, for each PS1-only object
 
@@ -43,14 +42,10 @@ PSF_QF_MIN = 0.85               # minimum psfQfPerfect (Magnier et al. 2020)
 PS1_MIN_STACK_DETECTIONS = 2    # in_pstarr: PS1 detected the object in at least this many stacks
 PS1_MIN_STACK_DETECTIONS_NO_ZTF = 2   # ... the same without a ZTF match (4 until 2026-12-16)
 
-# bright-star masks (ZTF)
-BRIGHT_STAR_G_MAX = 13.5        # Gaia stars brighter than this are masked (ZTF saturates at ~12.5-13.2 mag)
+# bright-star masks (ZTF); the stars and their radii: Extracting.gaia
 SELF_ARCSEC = 1.0               # a mask star this close to an object is the object itself
 SPIKE_PA = (0.0, 30.0, 90.0, 150.0, 180.0, 210.0, 270.0, 330.0)   # diffraction-spike angles from the detector columns (deg, through E)
 SPIKE_WIDTH_ARCSEC = 4.0        # full width of a spike strip
-SPIKE_L16, SPIKE_GROWTH = 12.5, 1.41   # spike length (arcsec) = SPIKE_L16 * SPIKE_GROWTH ** (16 - G)
-BLEED_L16, BLEED_GROWTH = 5.6, 1.9   # the same for the bleed trail
-STAR_R16, STAR_R_GROWTH = 850.0 * 1.4 ** -16, 1.5   # mask radius (arcsec) = STAR_R16 * STAR_R_GROWTH ** (16 - G): 3.90 at G = 16
 
 # limits and envelopes
 ENVELOPE_MAG_GRID = np.arange(BRIGHT_MAG_MIN, 24, 0.25)   # envelope rows (mean magnitude)

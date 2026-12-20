@@ -9,7 +9,7 @@ from astropy.table import Table
 import astropy.units as u
 from scipy.stats import norm
 
-from Extracting.field_tables import BANDS
+from Extracting.ps1_stack import BANDS
 from source_db.constants import SIGMA_CAP
 from Filtering.filters import (ENVELOPE_HALF_WINDOW, ENVELOPE_MAG_GRID, ENVELOPE_MIN_PER_ROW, ENVELOPE_MONOTONE_FROM,
     MORPHOLOGIES, _attach, compared_magnitudes, morphology)

@@ -26,22 +26,22 @@ import numpy as np
 import pandas as pd
 
 from experiments.common import KEY_COLS, M90, Stamps, candidates, experiments_dir, prepare, stamp_figure
-from Source_Analysis import filter_field as ff
+from Filtering import filters
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     p.add_argument('field', type=int)
-    p.add_argument('cut', choices=[f.name for f in fields(ff.Cuts)], help='the Cuts field to change')
+    p.add_argument('cut', choices=[f.name for f in fields(filters.Cuts)], help='the Cuts field to change')
     p.add_argument('--value', default=None, help='its value in the second run (a Python literal; default: off). For a cut '
                    'that is off by default, the value to test it at')
-    p.add_argument('--catalogs', nargs='+', default=list(ff.CATALOG.values()))
+    p.add_argument('--catalogs', nargs='+', default=list(filters.CATALOG.values()))
     p.add_argument('--m90', action='store_true', help='redo the |sigma| checks with 90%% recovery limits')
     p.add_argument('--ps1-deteff', help='StackDetEffMeta table with m90 per stack (needed with --m90)')
     p.add_argument('--n', type=int, default=15, help='objects per stamp figure')
     a = p.parse_args()
 
-    default = ff.Cuts()
+    default = filters.Cuts()
     off = ast.literal_eval(a.value) if a.value is not None else (False if isinstance(getattr(default, a.cut), bool) else None)
     changed = default.replace(**{a.cut: off})
     if getattr(default, a.cut) in (None, False):                  # a cut that is off by default: --value is the cut to test
