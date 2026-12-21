@@ -44,3 +44,12 @@ def test_the_quadrant_sky_grid_reaches_the_last_row_and_column(monkeypatch):
     monkeypatch.setattr(zo, 'quadrant_mask', lambda *a: (np.zeros((3200, 3200), bool), None, w))
     ra, dec = zo._quadrant_sky_grid(1, 1, 1, None)
     assert dec.max() == pytest.approx(20.0 + 3199 / 3600, abs=1e-3) and len(ra) == 17 * 17   # a partition touching only the edge strip is found
+
+
+def test_the_position_columns_are_the_skycell_holding_each_position_and_whether_dr2_has_no_catalog_there():
+    from Extracting import ps1_skycells
+    ra, dec = np.array([10.0, 10.0, 10.0]), np.array([20.0, 20.0, -40.0])              # the last is south of DR2
+    cols = ps1_skycells.position_columns(ra, dec, np.array([True, False, False]))
+    proj, cell = ps1_skycells.skycell_of(ra, dec)
+    assert list(cols['ps1_pos_projcell']) == list(proj) and list(cols['ps1_pos_skycell']) == list(cell) and proj[0] >= 0
+    assert list(cols['ps1_catalog_missing']) == [False, False, True]                   # only where PS1 has no object and no catalog

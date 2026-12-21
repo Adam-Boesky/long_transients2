@@ -225,3 +225,11 @@ def catalog_missing(ra: np.ndarray, dec: np.ndarray) -> np.ndarray:
     for d0, d1, r0, r1 in MISSING_BOXES:
         out |= (dec >= d0 - pad) & (dec <= d1 + pad) & (ra >= r0 - pad_ra) & (ra <= r1 + pad_ra)
     return out
+
+
+def position_columns(ra: np.ndarray, dec: np.ndarray, has_ps1: np.ndarray) -> dict:
+    """PS1's tessellation at each position, for the merged table: `ps1_pos_projcell`, `ps1_pos_skycell` (`skycell_of`: the
+    stack a band with no PS1 row is judged in) and `ps1_catalog_missing` (no PS1 object, and DR2 has no catalog there
+    at all: `catalog_missing`, so the absence says nothing)."""
+    proj, cell = skycell_of(ra, dec)
+    return {'ps1_pos_projcell': proj, 'ps1_pos_skycell': cell, 'ps1_catalog_missing': ~np.asarray(has_ps1, bool) & catalog_missing(ra, dec)}

@@ -21,8 +21,8 @@ object (`point_source`): point sources are judged on PSF magnitudes, extended ob
 is `{b}_dropped_by` and `outcome` (`annotate_outcomes`); `explain` reads them back by position.
 
 Files: filter_field.py (the run), filters.py (`Cuts`, the constants, every rule), envelope.py (envelopes and sigma),
-forced.py (step 8), report.py (tables and flowcharts). The Gaia table and the bright stars' mask geometry come from
-`Extracting.gaia`.
+forced.py (step 8), report.py (tables and flowcharts). The Gaia table comes from `Extracting.gaia`, the bright-star mask
+columns from the build (`Extracting.bright_stars.annotate_bright_stars`).
 
     python -m Filtering.filter_field run <field>
     python -m Filtering.filter_field explain <field> <ra> <dec>
@@ -36,17 +36,15 @@ from astropy.coordinates import SkyCoord
 import astropy.units as u
 from scipy.spatial import cKDTree
 
-from Extracting import ps1_skycells
-from Extracting.gaia import (GAIA_OBS_EPOCH, bright_star_radius, bright_stars, field_box, gaia_field, gaia_positions,
-    spike_length)
+from Extracting.gaia import GAIA_OBS_EPOCH, field_box, gaia_field, gaia_positions
 from Extracting.ps1_stack import BANDS
-from Extracting.utils import chord, chord_to_arcsec, get_data_path, sky_xyz
-from Extracting.ztf_objects import field_dir, ztf_columns
+from Extracting.utils import chord_to_arcsec, get_data_path, sky_xyz
+from Extracting.ztf_objects import field_dir
 from Filtering.filters import (CATALOG, GAIA_CANDIDATES, GAIA_MATCH_ARCSEC, MORPHOLOGIES, NOT_COMPARABLE, PS1_EPOCH,
-    SELF_ARCSEC, SPIKE_PA, SPIKE_WIDTH_ARCSEC, annotate_outcomes, assign_catalogs, _attach, band_photometry, cut_bands,
+    annotate_outcomes, assign_catalogs, _attach, band_photometry, cut_bands,
     Cuts, floor_err, floor_flux_err, floor_snr, judge_bands, morphology, quality_waterfall)
 from Filtering.envelope import annotate_sigma, clip_envelope_sample, envelope_tables, kde_envelopes
-from Filtering.forced import psf_stars, rejudge_forced
+from Filtering.forced import rejudge_forced
 from Filtering.report import SURVEY_CHECKS, catalog_table, quality_table, sort_table
 
 # ----------------------------------------------------------------------------------------------- loading
@@ -130,15 +128,7 @@ def annotate_gaia(src: pd.DataFrame, gaia: pd.DataFrame, max_arcsec: float = GAI
                          **{out: take(col, dtype) for col, out, dtype in GAIA_EXTRA}})
 
 
-# ----------------------------------------------------------------------------------------------- skycells, blends, bright stars
-
-
-def annotate_skycells(src: pd.DataFrame) -> pd.DataFrame:
-    """`ps1_catalog_missing`: no PS1 object at a position
-    where DR2 has no catalog at all (`ps1_skycells.catalog_missing`: MAST's missing-data boxes, or south of its
-    declination cut), so the absence says nothing."""
-    has = src.ps1_idx.values >= 0
-    return _attach(src, {'ps1_catalog_missing': ~has & ps1_skycells.catalog_missing(src.ra.values, src.dec.values)})
+# ----------------------------------------------------------------------------------------------- blends, bright stars
 
 
 def annotate_blends(src: pd.DataFrame, grids) -> pd.DataFrame:
@@ -149,57 +139,18 @@ def annotate_blends(src: pd.DataFrame, grids) -> pd.DataFrame:
     return _attach(src, blend_columns(src, grids))
 
 
-def annotate_bright_stars(src: pd.DataFrame, stars: pd.DataFrame, out_to: float = 3.0) -> pd.DataFrame:
-    """Adds `bright_star_d_over_R` (distance to the nearest bright star in units of its mask radius; inf beyond `out_to`
-    radii) and `in_star_spike` (inside one of a star's eight spike strips, oriented along the detector columns at the
-    star, `ztf_columns`; the bleed arm gets its longer length). A star within SELF_ARCSEC is the object itself."""
-    from astropy.coordinates import angular_separation, position_angle
-    tree = cKDTree(sky_xyz(src.ra.values, src.dec.values))
-    G = stars.phot_g_mean_mag.values
-    R = bright_star_radius(G); L = spike_length(G); L_bleed = spike_length(G, bleed=True)
-    cpa = stars.column_pa.values if 'column_pa' in stars else np.zeros(len(stars))
-    bleed_arm = stars.bleed_arm.values if 'bleed_arm' in stars else np.full(len(stars), np.nan)
-    best = np.full(len(src), np.inf); spike = np.zeros(len(src), bool)
-    reach = chord(np.maximum.reduce([1.1 * out_to * R, 1.05 * L, 1.05 * L_bleed]))
-    ra_r, dec_r = np.radians(src.ra.values), np.radians(src.dec.values)
-    for (ra0, dec0), r, l, lb, c, arm, hits in zip(stars[['ra', 'dec']].values, R, L, L_bleed, cpa, bleed_arm,
-                                                   tree.query_ball_point(sky_xyz(stars.ra.values, stars.dec.values), reach)):
-        if not hits:
-            continue
-        hits = np.asarray(hits)
-        lon0, lat0 = np.radians(ra0), np.radians(dec0)                               # exact separation and position angle
-        sep = np.degrees(angular_separation(lon0, lat0, ra_r[hits], dec_r[hits])) * 3600
-        pa_obj = np.asarray(position_angle(lon0, lat0, ra_r[hits], dec_r[hits]), float)
-        dx, dy = sep * np.sin(pa_obj), sep * np.cos(pa_obj)                          # east, north (arcsec)
-        own = sep < SELF_ARCSEC
-        d = np.where(own, np.inf, sep / r)
-        np.minimum.at(best, hits, np.where(d <= out_to, d, np.inf))
-        for pa in SPIKE_PA:
-            th = np.radians(pa + c)
-            along = dx * np.sin(th) + dy * np.cos(th); across = dx * np.cos(th) - dy * np.sin(th)
-            trail = pa % 180 == 0 and arm != (pa + 180) % 360                        # a column arm not known to be the side opposite the trail
-            spike[hits[~own & (along >= 0) & (along <= (lb if trail else l)) & (np.abs(across) <= SPIKE_WIDTH_ARCSEC / 2)]] = True
-    return _attach(src, {'bright_star_d_over_R': best, 'in_star_spike': spike})
-
-
 # ----------------------------------------------------------------------------------------------- the run
 
 
-def prepare_field(field_id: int, data_dir: Optional[str] = None, n_jobs: Optional[int] = None) -> pd.DataFrame:
-    """Everything that does not depend on the cuts: the merged table with its Gaia match, PS1 skycell coverage,
-    bright-star distances and spikes, and the brighter neighbour ZTF would have merged each object into
-    (`annotate_blends`). Also builds and caches each reference image's ePSF and blend grid, in `n_jobs` processes."""
-    from Extracting.blend import build_blend_grids, field_blend_grids
-    from Extracting.epsf import build_epsfs
+def prepare_field(field_id: int, data_dir: Optional[str] = None) -> pd.DataFrame:
+    """Everything that does not depend on the cuts: the merged table (bright-star distances and spikes included, from
+    the build) with its Gaia match, and the brighter neighbour ZTF would have merged each object into
+    (`annotate_blends`, with the build's blend grids)."""
+    from Extracting.blend import field_blend_grids
     data_dir = data_dir or get_data_path()
     base = load_merged(field_id, data_dir)
     gaia = gaia_field(field_id, data_dir, box=field_box(base))
-    stars = bright_stars(field_id, data_dir, gaia=gaia)
-    stars['column_pa'], stars['bleed_arm'] = ztf_columns(field_id, stars.ra.values, stars.dec.values, data_dir)
-    base = annotate_bright_stars(annotate_skycells(annotate_gaia(base, gaia)), stars)
-    sorted_ = assign_catalogs(base)
-    build_epsfs(field_id, sorted_, psf_stars(sorted_, cut_bands(sorted_, 0)[0]), data_dir, n_jobs)
-    build_blend_grids(field_id, sorted_, data_dir, n_jobs)
+    base = annotate_gaia(base, gaia)
     return annotate_blends(base, field_blend_grids(field_id, data_dir))
 
 
@@ -238,7 +189,7 @@ def filter_field(field_id: int, data_dir: Optional[str] = None, cuts: Cuts = Cut
     """Everything above for one field. Returns (src, envelopes, candidates, waterfalls), the last two keyed by catalog
     name; with `save`, writes them under `<data>/fields/<field>/filter/`."""
     data_dir = data_dir or get_data_path()
-    src, envelopes, candidates, waterfalls = filter_prepared(prepare_field(field_id, data_dir, n_jobs), cuts, verbose=verbose)
+    src, envelopes, candidates, waterfalls = filter_prepared(prepare_field(field_id, data_dir), cuts, verbose=verbose)
     if cuts.ztf_forced and len(candidates['in_pstarr']):
         if verbose: print(f"Forced ZTF photometry of {len(candidates['in_pstarr'])} in_pstarr candidates")
         n_before = {k: len(v) for k, v in candidates.items()}

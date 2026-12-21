@@ -22,10 +22,11 @@ import numpy as np
 import pandas as pd
 from scipy.spatial import cKDTree
 
-from .epsf import BANDS, epsf_path, load_epsf
+from .epsf import epsf_path, load_epsf
 from .ztf_objects import quadrant_name
 from .ztf_products import refimg_path
 from .images import Image, load_refimg
+from .ps1_stack import BANDS
 from .kron import background
 from .utils import chord, get_data_path, run_jobs, sky_xyz
 

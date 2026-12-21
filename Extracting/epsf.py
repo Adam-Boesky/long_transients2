@@ -1,9 +1,10 @@
 """The empirical PSF of each ZTF deep reference image.
 
-IRSA ships no PSF model with the reference images, so each (band, quadrant) image gets an empirical PSF (Anderson &
-King 2000, photutils `EPSFBuilder`) from clean, isolated, well-measured stars the caller selects (`build_epsfs`), saved
-under the field's `quadrants/` with its half-maximum width along EPSF_ANGLES (`epsf_widths`). An image with fewer than
-MIN_PSF_STARS stars raises. The forced photometry (`psf`) and the blend grids (`blend`) read the saved files.
+IRSA ships no PSF model with the reference images, so the build gives each (band, quadrant) image an empirical PSF
+(Anderson & King 2000, photutils `EPSFBuilder`) from the merged table's clean, isolated point sources (`psf_stars`,
+`build_epsfs`), saved under the field's `quadrants/` with its half-maximum width along EPSF_ANGLES (`epsf_widths`). An
+image with fewer than MIN_PSF_STARS stars raises. The forced photometry (`psf`) and the blend grids (`blend`) read the
+saved files.
 """
 import os
 from typing import Dict, Optional
@@ -14,20 +15,62 @@ from astropy.nddata import NDData
 from astropy.table import Table
 from photutils.psf import EPSFBuilder, EPSFFitter, ImagePSF, extract_stars
 from scipy.ndimage import map_coordinates
+from scipy.spatial import cKDTree
 
+from .bright_stars import bright_star_masked
 from .ztf_objects import field_dir, quadrant_name
 from .ztf_products import refimg_path
 from .images import load_refimg
 from .kron import background
-from .utils import _digest, cached_npz, get_data_path, images_of, row_images, run_jobs
+from .ps1_stack import BANDS
+from .utils import _digest, cached_npz, chord, get_data_path, images_of, row_images, run_jobs, sky_xyz
 
-BANDS = ('g', 'r', 'i')
 EPSF_OVERSAMPLING = 4        # photutils default; the coadd's ~1.8 px FWHM is undersampled
 EPSF_STAMP_PX = 19           # star cutouts for the ePSF, radius 9 px: ZTF's own reference PSF radius (refimlog PSF RADIUS)
 EPSF_MAX_ITERS = 10
 MIN_PSF_STARS = 30           # an image with fewer has no ePSF: `build_epsfs` raises
 EPSF_ANGLES = np.arange(0.0, 180.0, 5.0)   # deg, from +x towards +y in image pixels: the directions the ePSF's width is measured along
+# the stars
+PSF_STAR_SNR = (15.0, 500.0)      # ZTF PSF S/N; it plateaus near 45 brighter than ~18.5 mag (DAOPhot error ~ chi)
+PSF_STAR_MAG_MIN = 15.0           # brighter than this ZTF saturates
+PSF_STAR_CHI, PSF_STAR_SHARP = 1.2, 0.1
+PSF_STAR_NAN_DIST = 13.0          # px from a masked pixel: a clean 25 px stamp
+PSF_STAR_PSF_KRON_MAX = 0.05      # point-like in PS1: PSF - Kron below this (Chambers et al. 2016)
+PSF_STAR_ISOLATION = 15.0         # arcsec clear of other PS1 objects: the 19 px (~9.6" radius) stamp plus a neighbour's wing
+PSF_STAR_NEIGHBOUR_NSTACK = 3     # ... detected in more stacks than this (ps1_nStackDetections); fewer are mostly spurious
 
+
+# ----------------------------------------------------------------------------------------------- the stars
+
+def isolated(merged: pd.DataFrame, rows: np.ndarray) -> np.ndarray:
+    """Which of `rows` (bool over the table) have no other row's PS1 object within PSF_STAR_ISOLATION, counting only
+    those detected in more than PSF_STAR_NEIGHBOUR_NSTACK stacks."""
+    nb = np.flatnonzero((merged.ps1_idx.values >= 0) & (merged.ps1_nStackDetections.values > PSF_STAR_NEIGHBOUR_NSTACK))
+    cand = np.flatnonzero(rows)
+    pairs = cKDTree(sky_xyz(merged.ra.values[cand], merged.dec.values[cand])).sparse_distance_matrix(
+        cKDTree(sky_xyz(merged.ps1_ra.values[nb], merged.ps1_dec.values[nb])), chord(PSF_STAR_ISOLATION), output_type='ndarray')
+    out = np.asarray(rows, bool).copy()
+    out[cand[pairs['i'][nb[pairs['j']] != cand[pairs['i']]]]] = False
+    return out
+
+
+def psf_stars(merged: pd.DataFrame) -> Dict[str, np.ndarray]:
+    """Per band, the merged table's rows each image's ePSF is built from: ZTF detections matched to a PS1 object that
+    is point-like in the band, with S/N in PSF_STAR_SNR, inside the tight chi / sharp locus, clear of masked pixels and
+    of bright stars' masks (`bright_star_masked`), and `isolated`. Depends on no filter cut."""
+    base = (merged.ztf_idx.values >= 0) & (merged.ps1_idx.values >= 0) & ~bright_star_masked(merged)   # matched, unmasked
+    lo, hi = PSF_STAR_SNR
+    col = lambda b, c: merged[f'{b}_{c}'].values
+    with np.errstate(invalid='ignore'):
+        clean = {b: base & (col(b, 'ztf_snr') >= lo) & (col(b, 'ztf_snr') <= hi) & (col(b, 'ztf_psf') > PSF_STAR_MAG_MIN)
+                    & (col(b, 'ztf_chi') <= PSF_STAR_CHI) & (np.abs(col(b, 'ztf_sharp')) <= PSF_STAR_SHARP)
+                    & (col(b, 'ztf_nan_dist') > PSF_STAR_NAN_DIST) & (col(b, 'ps1_psf') - col(b, 'ps1_kron') < PSF_STAR_PSF_KRON_MAX)
+                 for b in BANDS}
+    iso = isolated(merged, np.any(list(clean.values()), axis=0))
+    return {b: clean[b] & iso for b in BANDS}
+
+
+# ----------------------------------------------------------------------------------------------- one ePSF
 
 def build_epsf(sub: np.ndarray, x: np.ndarray, y: np.ndarray):
     """The ePSF of the background-subtracted image `sub` from stars at its pixel positions (x, y); stars whose stamp
@@ -62,6 +105,8 @@ def epsf_widths(epsf) -> np.ndarray:
     return np.array([half_width(a) + half_width(a + 180) for a in EPSF_ANGLES])
 
 
+# ----------------------------------------------------------------------------------------------- saved per image
+
 def epsf_path(field: int, ccd: int, qid: int, band: str, data_dir: Optional[str] = None) -> str:
     return os.path.join(field_dir(field, data_dir), 'quadrants', f'epsf_{quadrant_name(ccd, qid)}_{band}.npz')
 
@@ -73,6 +118,8 @@ def load_epsf(path: str):
         f = {k: z[k] for k in z.files}
     return ImagePSF(f['data'], oversampling=f['oversampling'], origin=f['origin']), f
 
+
+# ----------------------------------------------------------------------------------------------- the field
 
 def _epsf_job(args) -> int:
     """One image's ePSF from its stars (ra, dec), saved with its widths; cached, keyed by the stars and the build's

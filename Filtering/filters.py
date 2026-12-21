@@ -11,6 +11,7 @@ from scipy.stats import norm
 
 from Extracting.ps1_stack import BANDS
 from Extracting import ps1_stack, ps1_skycells
+from Extracting.bright_stars import bright_star_masked
 
 CATALOG = {0: 'in_both', 1: 'in_ztf', 2: 'in_pstarr'}
 NOT_COMPARABLE = 'not comparable'   # catalog -1
@@ -41,11 +42,6 @@ ON_SPIKE, ON_STARCORE, ON_BURNTOOL, SATSTAR_PROFILE = 8, 16, 32, 4096   # infoFl
 PSF_QF_MIN = 0.85               # minimum psfQfPerfect (Magnier et al. 2020)
 PS1_MIN_STACK_DETECTIONS = 2    # in_pstarr: PS1 detected the object in at least this many stacks
 PS1_MIN_STACK_DETECTIONS_NO_ZTF = 2   # ... the same without a ZTF match (4 until 2026-12-16)
-
-# bright-star masks (ZTF); the stars and their radii: Extracting.gaia
-SELF_ARCSEC = 1.0               # a mask star this close to an object is the object itself
-SPIKE_PA = (0.0, 30.0, 90.0, 150.0, 180.0, 210.0, 270.0, 330.0)   # diffraction-spike angles from the detector columns (deg, through E)
-SPIKE_WIDTH_ARCSEC = 4.0        # full width of a spike strip
 
 # limits and envelopes
 ENVELOPE_MAG_GRID = np.arange(BRIGHT_MAG_MIN, 24, 0.25)   # envelope rows (mean magnitude)
@@ -247,12 +243,6 @@ def ztf_detected(src: pd.DataFrame, b: str, point: Optional[np.ndarray] = None) 
     return det | (src[f'{b}_ztf_kron_seeded'].values.astype(bool) & ~np.asarray(point, bool))
 
 
-def bright_star_masked(src: pd.DataFrame) -> np.ndarray:
-    """Inside a Gaia G < BRIGHT_STAR_G_MAX star's mask: its circle (`bright_star_d_over_R` < 1) or one of its spike
-    strips (`in_star_spike`), as measured on ZTF's images (`annotate_bright_stars`)."""
-    return (src.bright_star_d_over_R.values < 1) | src.in_star_spike.values
-
-
 def ztf_checks(src: pd.DataFrame, b: str, point: np.ndarray, cuts: Cuts = Cuts()) -> List[Tuple[str, np.ndarray]]:
     """ZTF's side of band b as (label, passes), in order: its own peak (`ztf_own_peak`); outside bright-star masks; the
     image covers the position; DAOPhot flags 0; chi <= `ztf_chi_max`; |sharp| <= `sharp_max` at S/N >= SNR_MIN; clear
@@ -390,13 +380,11 @@ def ps1_limit(src: pd.DataFrame, b: str) -> np.ndarray:
 
 def ps1_stack_cell(src: pd.DataFrame, b: str) -> Tuple[np.ndarray, np.ndarray]:
     """(projection cell, skycell) of the PS1 deep stack band b is judged in: the band row's (`{b}_ps1_projcell`,
-    `{b}_ps1_skycell`) where the object has one, else the skycell whose core holds the position
-    (`ps1_skycells.skycell_of`; -1 south of the tessellation)."""
-    proj, cell = src[f'{b}_ps1_projcell'].values.astype(np.int64).copy(), src[f'{b}_ps1_skycell'].values.astype(np.int64).copy()
+    `{b}_ps1_skycell`) where the object has one, else the skycell holding the position (`ps1_pos_projcell`,
+    `ps1_pos_skycell`, from the build; -1 south of the tessellation)."""
+    proj, cell = src[f'{b}_ps1_projcell'].values.astype(np.int64), src[f'{b}_ps1_skycell'].values.astype(np.int64)
     need = proj < 0
-    if need.any():
-        proj[need], cell[need] = ps1_skycells.skycell_of(src.ra.values[need], src.dec.values[need])
-    return proj, cell
+    return np.where(need, src.ps1_pos_projcell.values, proj), np.where(need, src.ps1_pos_skycell.values, cell)
 
 
 def compared_magnitudes(src: pd.DataFrame, b: str) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:

@@ -10,24 +10,6 @@ from Filtering.filters import (CATALOG, SIGMA_BOUNDARY, annotate_outcomes, assig
     floor_err, floor_snr, judge_bands, quality_waterfall, ztf_detected, ztf_forced)
 from Filtering.envelope import annotate_sigma
 
-PSF_STAR_SNR = (30.0, 500.0)      # catalog S/N plateaus near 45 brighter than ~18.5 mag (DAOPhot error ~ chi), so 30 keeps every bright star
-PSF_STAR_CHI, PSF_STAR_SHARP = 1.2, 0.1
-PSF_STAR_ISOLATION = 8.0          # arcsec; in_both has no isolation cut of its own
-PSF_STAR_NAN_DIST = 13.0          # px from a masked pixel: a clean 25 px stamp
-
-
-def psf_stars(src: pd.DataFrame, wf_in_both: 'Waterfall') -> Dict[str, np.ndarray]:
-    """Per band, the stars each image's ePSF is built from: in_both point sources still two-sided after the confident
-    checks, with S/N in PSF_STAR_SNR, inside the tight chi / sharp locus, isolated and clear of masked pixels."""
-    reach = wf_in_both.mask(wf_in_both.groups.index('population') - 1)            # the last confident step
-    point = src.point_source.values & (src.catalog.values == 0)
-    lo, hi = PSF_STAR_SNR
-    return {b: reach[b] & point & (src[f'{b}_ztf_snr'].values >= lo) & (src[f'{b}_ztf_snr'].values <= hi)
-               & (src[f'{b}_ztf_chi'].values <= PSF_STAR_CHI) & (np.abs(src[f'{b}_ztf_sharp'].values) <= PSF_STAR_SHARP)
-               & (src.nearest_other_arcsec.values > PSF_STAR_ISOLATION) & (src[f'{b}_ztf_nan_dist'].values > PSF_STAR_NAN_DIST)
-            for b in BANDS}
-
-
 def forced_targets(src: pd.DataFrame, rows: np.ndarray) -> Dict[str, np.ndarray]:
     """Per band, the `rows` where a forced ZTF fit can test the limit: PS1 compared against the ZTF limit and ZTF
     measured nothing. A point source is then judged on the forced magnitude; an extended object's forced detection

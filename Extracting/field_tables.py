@@ -7,10 +7,14 @@
   4. objects matched to PS1 at MATCH_ARCSEC, the culling-kept objects first (`match_ps1`);
   5. Kron photometry on the ZTF images, per quadrant and band (`kron_pass`); every radius is measured on the ZTF
      image, never taken from PS1;
-  6. the merged table: every ZTF object with its match, then every unmatched PS1 object (`merge_tables`).
+  6. the merged table: every ZTF object with its match, then every unmatched PS1 object (`merge_tables`), with PS1's
+     tessellation at each position (`ps1_skycells.position_columns`) and the bright-star masks it lies in
+     (`bright_stars.annotate_bright_stars`);
+  7. each reference image's ePSF, from the merged table's clean, isolated point sources (`epsf.build_epsfs`), and
+     from it the image's blend grid (`blend.build_blend_grids`).
 
-Files: ztf_objects.py (steps 1-2 and each image's mask, depth and coverage), ztf_kron.py (step 5), gaia.py (the
-bright stars that seed their own basins), this file (PS1, the merged table, the driver).
+Files: ztf_objects.py (steps 1-2 and each image's mask, depth and coverage), ztf_kron.py (step 5), bright_stars.py (the
+bright stars: they seed their own basins and mask the objects around them), this file (PS1, the merged table, the driver).
 """
 import argparse
 import os
@@ -21,8 +25,10 @@ import numpy as np
 import pandas as pd
 from scipy.spatial import cKDTree
 
-from . import ps1_stack
-from .gaia import bright_star_table
+from . import ps1_skycells, ps1_stack
+from .blend import build_blend_grids
+from .epsf import build_epsfs, psf_stars
+from .bright_stars import annotate_bright_stars, bright_star_table
 from .ps1_stack import BANDS
 from .utils import chord, chord_to_arcsec, sky_xyz
 from .ztf_objects import (DEPTH_COLS, MATCH_ARCSEC, field_band, field_dir, field_quadrants, merge_bands,
@@ -263,8 +269,8 @@ def match_ps1(bands: Dict[str, pd.DataFrame], obj: pd.DataFrame, ps1: pd.DataFra
 def build_field(field: int, quadrants: Sequence[Tuple[int, int]], data_dir: Optional[str] = None, overwrite: bool = False, n_jobs: int = 1):
     """Build one field's tables (the steps in the module docstring). Writes ztf_<b>.parquet, ztf.parquet, ps1.parquet
     and merged.parquet under the field directory; returns (bands, ztf, ps1, merged). Each table carries the row
-    indices of the tables it was made from (`{b}_idx` on ztf, `ztf_idx` / `ps1_idx` on merged). The Kron pass reads
-    the field's Gaia table."""
+    indices of the tables it was made from (`{b}_idx` on ztf, `ztf_idx` / `ps1_idx` on merged). Also saves each
+    image's ePSF and blend grid under `quadrants/`. The Kron pass and the bright-star masks read the field's Gaia table."""
     out = field_dir(field, data_dir)
     os.makedirs(out, exist_ok=True)
     bands = {b: field_band(field, quadrants, b, data_dir, n_jobs=n_jobs, overwrite=overwrite) for b in BANDS}
@@ -282,9 +288,14 @@ def build_field(field: int, quadrants: Sequence[Tuple[int, int]], data_dir: Opti
     for b, cat in bands.items():
         cat.to_parquet(os.path.join(out, f'ztf_{b}.parquet'))
     merged = merge_tables(bands, obj, ps1, matches, kept_obj, seeded)
+    for c, v in ps1_skycells.position_columns(merged.ra.values, merged.dec.values, merged.ps1_idx.values >= 0).items():
+        merged[c] = v
+    merged = annotate_bright_stars(merged, stars)
     obj.to_parquet(os.path.join(out, 'ztf.parquet'))
     ps1.to_parquet(os.path.join(out, 'ps1.parquet'))
     merged.to_parquet(os.path.join(out, 'merged.parquet'))
+    build_epsfs(field, merged, psf_stars(merged), data_dir, n_jobs, overwrite)       # after the tables: an image short of stars raises
+    build_blend_grids(field, merged, data_dir, n_jobs, overwrite)
     for stale in ('ztf_objects.parquet', 'matches.parquet'):                           # the layout before merged.parquet
         if os.path.exists(os.path.join(out, stale)):
             os.remove(os.path.join(out, stale))

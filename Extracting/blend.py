@@ -1,6 +1,6 @@
 """Whether ZTF could have shown a source as its own peak beside a brighter neighbour, from each image's ePSF.
 
-Per reference image, a grid (`blend_grid`, saved by `build_blend_grids`) of the separation inside which a neighbour of
+Per reference image, a grid (`blend_grid`, saved by `build_blend_grids` in the build) of the separation inside which a neighbour of
 one magnitude hides a source of another, the pair lying along a given direction in the image: `kron.cull_peaks`' rule
 applied to the pair as the image's ePSF (`epsf`), header zero point and segmentation-image noise predict it. A filter
 table's PS1-only bands are then judged against the grids of the images they lie on (`blend_columns`).
@@ -15,10 +15,11 @@ import pandas as pd
 from scipy.ndimage import gaussian_filter, map_coordinates
 from scipy.spatial import cKDTree
 
-from .epsf import BANDS, EPSF_ANGLES, EPSF_STAMP_PX, epsf_path, load_epsf
+from .epsf import EPSF_ANGLES, EPSF_STAMP_PX, epsf_path, load_epsf
 from .ztf_objects import field_dir, quadrant_name
 from .ztf_products import refimg_path
 from .images import load_refimg
+from .ps1_stack import BANDS
 from .kron import CULL_NSIGMA, SEG_SMOOTH_SIGMA_PSF, SEG_THRESH_SIGMA, prepare, segmentation_image
 from .utils import _digest, cached_npz, chord, chord_to_arcsec, get_data_path, images_of, row_images, run_jobs, sky_xyz
 

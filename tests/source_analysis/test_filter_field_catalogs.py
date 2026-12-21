@@ -5,7 +5,7 @@ import pytest
 from astropy.table import Table
 
 from Filtering import filter_field as ff, envelope, filters, forced, report
-from Extracting import gaia as gaia_tab, ps1_skycells, ps1_stack
+from Extracting import bright_stars, gaia as gaia_tab, ps1_skycells, ps1_stack
 
 BANDS = ps1_stack.BANDS
 OFF = filters.NO_CUTS                  # the pipeline with every optional cut off
@@ -20,9 +20,12 @@ PS1 = {'D': (1e-5, 1e-6, 0, 0, 1.0), 'L': (3e-6, 1e-6, 0, 0, 1.0), 'F': (-1e-6, 
        'Q': (1e-5, 1e-6, 0, 0, 0.8), '-': (np.nan, np.nan, 0, 0, np.nan)}
 
 
+POS_CELL = tuple(int(v[0]) for v in ps1_skycells.skycell_of([10.0], [20.0]))   # the skycell holding `object_row`'s position
+
+
 def object_row(ztf: str, ps1: str, n_stack_detections: int = 3) -> dict:
     """One object from three-letter g, r, i status codes per survey, in the columns of the merged table (`field_tables.merge_tables`, `load_merged`)."""
-    r = {'ra': 10.0, 'dec': 20.0, 'ccd': 1, 'qid': 1, **{f'{b}_{c}': v for b in BANDS for c, v in (('ccd', 1), ('qid', 1))}, 'ps1_qualityFlag': 0, 'ps1_catalog_missing': False, **{f'{b}_ps1_covered': True for b in BANDS}, **{f'{b}_ps1_{c}': 0 for b in BANDS for c in ('projcell', 'skycell')},
+    r = {'ra': 10.0, 'dec': 20.0, 'ccd': 1, 'qid': 1, **{f'{b}_{c}': v for b in BANDS for c, v in (('ccd', 1), ('qid', 1))}, 'ps1_qualityFlag': 0, 'ps1_catalog_missing': False, 'ps1_pos_projcell': POS_CELL[0], 'ps1_pos_skycell': POS_CELL[1], **{f'{b}_ps1_covered': True for b in BANDS}, **{f'{b}_ps1_{c}': 0 for b in BANDS for c in ('projcell', 'skycell')},
          'ps1_nStackDetections': n_stack_detections, 'ps1_n_primary_rows': 1,
          'ztf_idx': -1 if set(ztf) <= {'-', 'N'} else 0, 'ps1_idx': -1 if set(ps1) == {'-'} else 0,
          **{f'{b}_ps1_{c}': v for b in BANDS for c, v in (('idx', -1 if set(ps1) == {'-'} else 0), ('objid', -1 if set(ps1) == {'-'} else 1),   # every band from the one PS1 entry
@@ -168,12 +171,12 @@ def test_a_bright_star_mask_makes_the_ztf_side_unusable_only_when_the_mask_is_on
 
 
 def test_bright_star_distance_is_in_units_of_the_star_mask_radius():
-    R = float(gaia_tab.bright_star_radius(12.0))
+    R = float(bright_stars.bright_star_radius(12.0))
     dec0 = 30.0
     offsets = np.array([0.5, 2.0, 10.0]) * R / 3600                        # along declination, in degrees
     src = pd.DataFrame({'ra': np.full(3, 150.0), 'dec': dec0 + offsets})
     stars = pd.DataFrame({'ra': [150.0], 'dec': [dec0], 'phot_g_mean_mag': [12.0]})
-    d = ff.annotate_bright_stars(src, stars).bright_star_d_over_R.values
+    d = bright_stars.annotate_bright_stars(src, stars).bright_star_d_over_R.values
     assert d[:2] == pytest.approx([0.5, 2.0]) and np.isinf(d[2])
 
 
@@ -426,11 +429,11 @@ def test_a_band_whose_stack_never_reaches_the_completeness_is_uncovered_by_ps1(m
     assert list(out.r_ps1_status) == ['U', 'D', 'D'] and list(out.catalog) == [1, 0, 0]            # r and i still carry the first object
 
 
-def test_the_ps1_stack_is_the_band_rows_skycell_else_the_one_holding_the_position(monkeypatch):
+def test_the_ps1_stack_is_the_band_rows_skycell_else_the_one_holding_the_position():
     s = pd.DataFrame([object_row('DDD', 'DDD'), object_row('DDD', '---')])
     s.loc[0, ['g_ps1_projcell', 'g_ps1_skycell']] = [1234, 56]
     s.loc[1, ['g_ps1_projcell', 'g_ps1_skycell']] = [-1, -1]
-    monkeypatch.setattr(ps1_skycells, 'skycell_of', lambda ra, dec: (np.full(len(ra), 2000), np.full(len(ra), 3)))
+    s['ps1_pos_projcell'], s['ps1_pos_skycell'] = 2000, 3
     proj, cell = filters.ps1_stack_cell(s, 'g')
     assert list(proj) == [1234, 2000] and list(cell) == [56, 3]
 
@@ -481,17 +484,17 @@ def test_the_star_mask_uses_exact_angles_far_from_the_fields_median_declination(
     src = pd.DataFrame({'ra': [150.0, 150.0 + east(2.8), 10.0, 20.0, 30.0], 'dec': [dec0, dec0, 70.0, 70.0, 70.0],
                         'ztf_idx': [0, 1, 2, 3, 4], 'ps1_idx': -1, 'ps1_ra': np.nan, 'ps1_dec': np.nan})
     stars = pd.DataFrame({'ra': [150.0], 'dec': [dec0], 'phot_g_mean_mag': [14.0]})
-    R = float(gaia_tab.bright_star_radius(14.0))
+    R = float(bright_stars.bright_star_radius(14.0))
     obj = pd.DataFrame({'ra': [150.0 + east(1.5 * R), 150.0 + east(0.75 * R)], 'dec': [dec0, dec0]})
-    d = ff.annotate_bright_stars(pd.concat([obj, src[['ra', 'dec']].iloc[2:]], ignore_index=True), stars).bright_star_d_over_R.values
+    d = bright_stars.annotate_bright_stars(pd.concat([obj, src[['ra', 'dec']].iloc[2:]], ignore_index=True), stars).bright_star_d_over_R.values
     assert d[0] == pytest.approx(1.5, abs=0.01) and d[1] == pytest.approx(0.75, abs=0.01)
 
 
 def test_an_object_is_not_masked_by_its_own_star_entry():
-    R = float(gaia_tab.bright_star_radius(14.0))
+    R = float(bright_stars.bright_star_radius(14.0))
     src = pd.DataFrame({'ra': [150.0, 150.0], 'dec': [30.0, 30.0 + R / 3600]})
     stars = pd.DataFrame({'ra': [150.0], 'dec': [30.0], 'phot_g_mean_mag': [14.0]})      # the first object itself, as a PS1 point source
-    d = ff.annotate_bright_stars(src, stars).bright_star_d_over_R.values
+    d = bright_stars.annotate_bright_stars(src, stars).bright_star_d_over_R.values
     assert np.isinf(d[0]) and d[1] == pytest.approx(1.0, abs=0.01)                      # one mask radius away
 
 
@@ -569,8 +572,8 @@ def test_the_sharpness_check_can_be_limited_to_point_sources():
 
 
 def test_spike_strips_run_from_the_star_along_the_eight_angles_out_to_their_length_and_not_across():
-    G = 10.0; R = gaia_tab.bright_star_radius(G); L = float(gaia_tab.spike_length(G)); W = filters.SPIKE_WIDTH_ARCSEC
-    assert L == pytest.approx(gaia_tab.SPIKE_L16 * gaia_tab.SPIKE_GROWTH ** 6) and L > 2 * R
+    G = 10.0; R = bright_stars.bright_star_radius(G); L = float(bright_stars.spike_length(G)); W = bright_stars.SPIKE_WIDTH_ARCSEC
+    assert L == pytest.approx(bright_stars.SPIKE_L16 * bright_stars.SPIKE_GROWTH ** 6) and L > 2 * R
     dec0, cosd = 30.0, np.cos(np.radians(30.0))
     def at(d_arcsec, pa, across=0.0):                                               # a position d along PA with an offset across
         th = np.radians(pa); dx = d_arcsec * np.sin(th) + across * np.cos(th); dy = d_arcsec * np.cos(th) - across * np.sin(th)
@@ -579,21 +582,21 @@ def test_spike_strips_run_from_the_star_along_the_eight_angles_out_to_their_leng
            at(1.2 * L, 90), at(0.7 * L, 60), at(0.7 * L, 90, across=W)]                    # past the tip, between spikes, off to the side: not
     src = pd.DataFrame({'ra': [p[0] for p in pts], 'dec': [p[1] for p in pts]})
     stars = pd.DataFrame({'ra': [150.0], 'dec': [dec0], 'phot_g_mean_mag': [G]})
-    out = ff.annotate_bright_stars(src, stars)
+    out = bright_stars.annotate_bright_stars(src, stars)
     assert list(out.in_star_spike) == [True, True, True, True, False, False, False]
-    assert list(filters.bright_star_masked(out)) == [True, True, True, True, False, False, False]
+    assert list(bright_stars.bright_star_masked(out)) == [True, True, True, True, False, False, False]
     assert out.bright_star_d_over_R.iloc[0] == pytest.approx(0.7 * L / R, rel=1e-3) and 0.7 * L / R > 1   # along the spike but outside the circle: the strip did it
-    turned = ff.annotate_bright_stars(src, stars.assign(column_pa=60.0))           # detector turned 60 deg: strips along 60, 90, 150, 210, ...
+    turned = bright_stars.annotate_bright_stars(src, stars.assign(column_pa=60.0))           # detector turned 60 deg: strips along 60, 90, 150, 210, ...
     assert list(turned.in_star_spike) == [True, True, True, True, False, True, False]
 
 
 def test_the_bleed_trail_is_longer_and_only_on_its_side_of_the_column():
-    G = 10.0; L, trail = float(gaia_tab.spike_length(G)), float(gaia_tab.spike_length(G, bleed=True))
-    assert trail == pytest.approx(gaia_tab.BLEED_L16 * gaia_tab.BLEED_GROWTH ** 6) and trail > 2 * L
+    G = 10.0; L, trail = float(bright_stars.spike_length(G)), float(bright_stars.spike_length(G, bleed=True))
+    assert trail == pytest.approx(bright_stars.BLEED_L16 * bright_stars.BLEED_GROWTH ** 6) and trail > 2 * L
     d = 0.5 * (L + trail) / 3600                                                    # past a spike's tip, inside the trail's
     src = pd.DataFrame({'ra': [150.0, 150.0], 'dec': [30.0 + d, 30.0 - d]})          # north and south of the star
     stars = pd.DataFrame({'ra': [150.0], 'dec': [30.0], 'phot_g_mean_mag': [G]})
-    spikes = lambda **columns: list(ff.annotate_bright_stars(src, stars.assign(**columns)).in_star_spike)
+    spikes = lambda **columns: list(bright_stars.annotate_bright_stars(src, stars.assign(**columns)).in_star_spike)
     assert spikes() == [True, True]                                                 # side unknown: both column arms get the trail's length
     assert spikes(bleed_arm=0.0) == [True, False] and spikes(bleed_arm=180.0) == [False, True]
     assert spikes(bleed_arm=0.0, column_pa=180.0) == [False, True]                  # +y pointing south: the trail runs south
@@ -848,20 +851,20 @@ def test_a_band_with_a_measurement_brighter_than_the_envelopes_is_dropped_after_
 
 
 def test_bright_star_mask_radius_keeps_its_faint_end_and_grows_by_1p5_per_magnitude():
-    assert gaia_tab.bright_star_radius(16.0) == pytest.approx(850.0 * 1.4 ** -16)
-    assert gaia_tab.bright_star_radius(10.0) / gaia_tab.bright_star_radius(11.0) == pytest.approx(1.5)
+    assert bright_stars.bright_star_radius(16.0) == pytest.approx(850.0 * 1.4 ** -16)
+    assert bright_stars.bright_star_radius(10.0) / bright_stars.bright_star_radius(11.0) == pytest.approx(1.5)
 
 
 def test_bright_stars_are_moved_to_the_gaia_obs_epoch_by_their_proper_motion():
     dt = gaia_tab.GAIA_OBS_EPOCH - 2016.0
     gaia = pd.DataFrame({'ra': [150.0, 150.0, 150.0], 'dec': [60.0, 60.0, 60.0], 'phot_g_mean_mag': [8.0, 9.0, 15.0],
                          'pmra': [1000.0, np.nan, 0.0], 'pmdec': [-500.0, np.nan, 0.0], 'ref_epoch': [2016.0, 2016.0, 2016.0]})
-    st = gaia_tab.bright_stars(860, gaia=gaia)
+    st = bright_stars.bright_stars(860, gaia=gaia)
     assert len(st) == 2                                                    # G 15 is not a mask star
     assert (st.dec.values[0] - 60.0) * 3.6e6 == pytest.approx(-500.0 * dt)
     assert (st.ra.values[0] - 150.0) * 3.6e6 * np.cos(np.radians(60.0)) == pytest.approx(1000.0 * dt)
     assert (st.ra.values[1], st.dec.values[1]) == (150.0, 60.0)              # no proper motion: left in place
-    no_pm = gaia_tab.bright_stars(860, gaia=gaia[['ra', 'dec', 'phot_g_mean_mag']])
+    no_pm = bright_stars.bright_stars(860, gaia=gaia[['ra', 'dec', 'phot_g_mean_mag']])
     assert (no_pm.ra.values == 150.0).all()                                # a table without astrometry: unchanged
 
 

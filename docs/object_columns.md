@@ -13,8 +13,8 @@ Data/fields/<field>/
 │   ├── mask_c<cc>_q<q>_<b>.npz      its bad-pixel mask and distance-to-mask map
 │   ├── cull_c<cc>_q<q>_<b>.parquet  which detections the peak culling keeps
 │   ├── kron_c<cc>_q<q>_<b>.parquet  our Kron photometry on it
-│   ├── epsf_c<cc>_q<q>_<b>.npz      its ePSF (filter: blends, forced photometry)
-│   └── blend_c<cc>_q<q>_<b>.npz     its blend grid (filter)
+│   ├── epsf_c<cc>_q<q>_<b>.npz      its ePSF (build; read by the blend grids and the forced photometry)
+│   └── blend_c<cc>_q<q>_<b>.npz     its blend grid (build; read by the filter)
 ├── ztf_g.parquet                  ┐
 ├── ztf_r.parquet                  │ builder (Extracting.field_tables)
 ├── ztf_i.parquet                  │
@@ -171,6 +171,10 @@ values. An object matched in no band falls back to the PS1 rows with no g, r, i 
 | `{b}_ps1_sky` | N |
 | `{b}_ps1_infoFlag`, `{b}_ps1_infoFlag2`, `{b}_ps1_infoFlag3` | N (the band's row; infoFlag3 holds STACK_PRIMARY and STACK_PHOT_SRC) |
 | `{b}_ps1_projcell`, `{b}_ps1_skycell` | N (the band row's skycell) |
+| `ps1_pos_projcell`, `ps1_pos_skycell` | the skycell whose core holds the position (`ps1_skycells.position_columns`): the stack a band with no PS1 row is judged in; −1 south of the tessellation |
+| `ps1_catalog_missing` | N (no PS1 object, in a DR2 missing-data box (grown by 10″) or Dec < −30: `ps1_skycells.position_columns`) |
+| `bright_star_d_over_R` | to the nearest G < 13.5 star (`BRIGHT_STAR_G_MAX`), in its mask radii; inf beyond 3 radii of every star (`annotate_bright_stars`) |
+| `in_star_spike` | in one of its eight spike strips (`spike_length`; the bleed trail's is longer) |
 | `{b}_ps1_nFrames` | N (the object's own stack frames; NaN without a PS1 row, −999 where its row has no band b) |
 | `{b}_ps1_nframes_local` | median nFrames of the 5 nearest PS1 objects; used where the object has no frames of its own |
 | `{b}_ps1_covered` | PS1 measured something in b within 1′ |
@@ -191,9 +195,6 @@ Every `merged` column (errors and S/N with a 0.01 mag floor, `floor_err`), plus:
 | `gaia_parallax_over_error` | N (Gaia DR4) |
 | `gaia_g` | N (Gaia DR4 `phot_g_mean_mag`) |
 | `gaia_source_id`, `gaia_parallax`, `gaia_parallax_err`, `gaia_pmra_pmdec_corr`, `gaia_ruwe`, … | N: the rest of the matched Gaia DR4 row (`GAIA_EXTRA`) |
-| `ps1_catalog_missing` | no PS1 object, in a DR2 missing-data box (grown by 10″) or Dec < −30 (`annotate_skycells`) |
-| `bright_star_d_over_R` | to the nearest G < 13.5 star (`BRIGHT_STAR_G_MAX`), in its mask radii; inf beyond 3 radii of every star (`annotate_bright_stars`) |
-| `in_star_spike` | in one of its eight spike strips (`spike_length`; the bleed trail's is longer) |
 | `{b}_ztf_blend_arcsec`, `{b}_ztf_blend_dmag` | for a PS1 object ZTF's catalog does not have in b, the nearest neighbour ZTF would have merged it into: their separation, and how much brighter the neighbour is (the object's PS1 PSF − the neighbour's ZTF PSF). A neighbour is matched in both surveys and detected by ZTF in b; it hides the object when at least as bright and closer than `{b}_ztf_blend_limit_arcsec` (`annotate_blends`). NaN where nothing hides it. An in_pstarr band with a value is dropped (`Cuts.ztf_resolved`) |
 | `{b}_ztf_blend_limit_arcsec` | the separation inside which that neighbour hides the object: the image's blend grid at the two magnitudes and the pair's direction in the image (`Extracting.blend.blend_grid`, saved per image as `quadrants/blend_c<cc>_q<q>_<b>.npz`). The grid is the Kron culling rule (`kron.cull_peaks`) on the pair as the image's ePSF, zero point and segmentation-image noise predict it; an object fainter than the grid's limit (a 5σ peak in the segmentation image) is judged as one at the limit. NaN where nothing hides the object |
 | `{b}_ztf_rec75_limit` | ZTF's 75% point-source recovery limit of the image the band is judged in, from `{b}_ztf_mag_5sigma` and `{b}_ztf_gpctsig` / `{b}_ztf_medpunc` (`ztf_recovery_mag`, `completeness_limits`; the 75 follows `LIMIT_COMPLETENESS`, `limit_col`) |

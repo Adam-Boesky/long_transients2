@@ -2,13 +2,10 @@
 image flux <-> AB magnitude conversion and ECSV/HDF5 table loading."""
 import os
 import pathlib
-import subprocess
-import warnings
 from typing import Optional, Tuple, Union
 
 import numpy as np
 import pandas as pd
-from astropy.io import fits
 from astropy.table import MaskedColumn, Table
 
 
@@ -28,26 +25,6 @@ def chord_to_arcsec(c):
     """The angle in arcsec of a chord distance between `sky_xyz` unit vectors."""
     return np.degrees(2.0 * np.arcsin(np.clip(np.asarray(c, float), 0.0, 2.0) / 2.0)) * 3600.0
 
-
-def fitscheck_valid(fpath: str) -> bool:
-    """Return True if the FITS file passes fitscheck and is not truncated."""
-    result = subprocess.run(
-        ["fitscheck", "--ignore-missing", "--compliance", fpath],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-    )
-    if result.returncode != 0:
-        return False
-    # fitscheck doesn't catch partial downloads; opening with astropy fires a
-    # warning when the file is shorter than the size declared in the header.
-    with warnings.catch_warnings(record=True) as w:
-        warnings.simplefilter('always')
-        try:
-            with fits.open(fpath, memmap=True) as hdul:
-                _ = hdul[0].header
-        except Exception:
-            return False
-    return not any('truncated' in str(x.message).lower() for x in w)
 
 def get_credentials(fname: str) -> Union[Tuple[str, str], str]:
     """Retrieves credentials from a specified file in my ~/vault/directory."""
@@ -77,14 +54,6 @@ def img_flux_to_ab_mag(flux: np.ndarray, zero_point: float, fluxerr: Optional[np
         return mag, magerr
 
     return mag
-
-def img_ab_mag_to_flux(mag: np.ndarray, zero_point: np.ndarray, magerr: Optional[np.ndarray] = None) -> np.ndarray:
-    """Inverse of img_flux_to_ab_mag."""
-    flux = 10 ** ((mag - zero_point) / -2.5)
-    if magerr is not None:
-        fluxerr = (magerr * (np.log(10) * flux)) / 2.5
-        return flux, fluxerr
-    return flux
 
 def on_cluster() -> bool:
     """Check if the code is running on the cluster."""

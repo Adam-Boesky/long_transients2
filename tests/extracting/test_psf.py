@@ -138,4 +138,3 @@ def test_the_blend_boundary_interpolates_the_images_grid_and_clamps_at_its_edges
     assert at(25.0, 13.0, dang) == at(22.0, 13.0, dang) == pytest.approx(n_src)             # fainter than the limit: the limit's row
     assert at(5.0, 30.0, dang) == pytest.approx(1 + 0.1 * (n_nbr - 1))                       # beyond both other edges
     assert at(22.0, 13.0, 180 - dang / 2) == at(22.0, 13.0, -dang / 2) == pytest.approx(n_src + 0.005)   # period 180 deg
-

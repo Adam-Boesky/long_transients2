@@ -25,7 +25,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from Downloading import footprint  # noqa: E402
 from Extracting.utils import get_data_path  # noqa: E402
 from Extracting.ztf_products import product_dir  # noqa: E402
-from Extracting.gaia import BRIGHT_STAR_G_MAX, GAIA_PAD_DEG, field_box, gaia_field, gaia_path  # noqa: E402
+from Extracting.bright_stars import BRIGHT_STAR_G_MAX  # noqa: E402
+from Extracting.gaia import GAIA_PAD_DEG, field_box, gaia_field, gaia_path  # noqa: E402
 
 
 def footprint_corners(field: int, ztf_dir: str) -> pd.DataFrame:
