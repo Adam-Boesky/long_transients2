@@ -70,6 +70,9 @@ BAND_COLS = ['PSFMag', 'PSFMagErr', 'PSFFlux', 'PSFFluxErr', 'KronMag', 'KronMag
 FORCED = 4                              # infoFlag2 bit: measured at a position detected in other bands
 STACK_PRIMARY = 0x00010000              # infoFlag3 bit: this stack measurement is in the primary skycell
 STACK_PHOT_SRC = 0x00020000             # infoFlag3 bit: this measurement supplied the stack photometry
+DEFECT, PEAK_ON_SPIKE, SATSTAR = 2048, 1 << 29, 128                     # infoFlag bits
+ON_SPIKE, ON_STARCORE, ON_BURNTOOL, SATSTAR_PROFILE = 8, 16, 32, 4096   # infoFlag2 bits
+BAD_STACK, SUSPECT_STACK = 128, 64      # qualityFlag bits
 MISSING = -999                          # PSPS's no-value marker, in float and integer columns (see the module docstring)
 MAG_PER_INV_SNR = 2.5 / np.log(10)      # dm = 2.5/ln(10) sigma_F/F: a magnitude error per unit 1/(S/N) (`mag_err`)
 MERGE_ARCSEC = 0.5                      # PS1 objects this close are one source its database split in two (PS1 itself groups detections within 1"; stack seeing ~1.1"): field 860 has 2,342 such pairs, often one with the g, r, i stack photometry and one with none

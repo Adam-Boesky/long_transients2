@@ -112,8 +112,8 @@ Under this scheme they would become per band.
 The envelope is built from the S/N ≥ 5 population before this step; the step only selects among the candidates.
 
 **Order (implemented):** 1 quality → 2 confident → 3 detected → 4 population → 5 interesting → 6 best. Each
-waterfall step carries its group (`ff.GROUPS`, `Waterfall.groups`, the `group` column of `wf.stats`), and
-`Waterfall.flowchart` frames each group.
+step carries its group (`filters.GROUPS`, `Step.group`, the `group` column of `steps.csv`), and
+`report.catalog_flowchart` frames each group.
 
 # Band statuses, comparisons and catalogs (implemented)
 
@@ -133,7 +133,7 @@ Comparisons: **ZTF vs PS1** (D, D) · **ZTF vs PS1 limit** (D, L or D, U; PS1's 
 brighter) · **PS1 vs ZTF limit** (L, D or U, D; the sub-threshold ZTF detection where that is brighter) · every
 other pair: band dropped.
 
-**Limits, symmetric** (`completeness_limits`): each survey's limit per ZTF quadrant is the magnitude at which its
+**Limits, symmetric** (`annotate_limits`): each survey's limit per ZTF quadrant is the magnitude at which its
 recovery of the other survey's detections falls to 90% (recovered = a measurement in the band at the 1″ match: a ZTF detection at any S/N, a PS1 detection or forced flux > 0, what the pipeline uses in place of the limit), computed in PSF and
 in Kron magnitude so a band uses the kind it compares; never deeper than the survey's nominal depth (ZTF: MAGLIM;
 PS1: the nFrames stack depth). The reference is the other survey's detections that pass their own trust and real

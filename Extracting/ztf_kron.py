@@ -59,13 +59,13 @@ def _cull_job(args):
 
 
 def _kron_job(args):
-    """One quadrant and band: the segmentation (`kron.segment`) seeded at `seeds`, at the extra positions (objects with
-    no detection in this image) and at the stars, then Kron photometry and basin area of every detection not absorbed
-    into another's basin and of every extra position. A detection below SEED_SNR_MIN gets no basin and no Kron
-    (`zkron_culled`). Returns (catalog rows, extra rows); cached, keyed by its inputs."""
-    field, ccd, qid, band, data_dir, seeds, extra_ra, extra_dec, stars, overwrite = args
+    """One quadrant and band: the segmentation (`kron.segment`) seeded at `seeds`, at the undetected objects' positions
+    (objects with no detection in this image) and at the stars, then Kron photometry and basin area of every detection
+    not absorbed into another's basin and of every undetected object. A detection below SEED_SNR_MIN gets no basin and
+    no Kron (`kron_flag` FLAG_NOT_ATTEMPTED). Returns (catalog rows, undetected objects' rows); cached, keyed by its inputs."""
+    field, ccd, qid, band, data_dir, seeds, undetected_ra, undetected_dec, stars, overwrite = args
     path = _kron_cache(field, ccd, qid, band, data_dir, 'kron')
-    key = _digest(seeds, stars[['ra', 'dec', 'radius_arcsec']].values, extra_ra, extra_dec, np.array([SEED_SNR_MIN]), _KRON_RECIPE)
+    key = _digest(seeds, stars[['ra', 'dec', 'radius_arcsec']].values, undetected_ra, undetected_dec, np.array([SEED_SNR_MIN]), _KRON_RECIPE)
     if os.path.exists(path) and not overwrite:
         old = pd.read_parquet(path)
         if 'key' in old and old.key.iloc[0] == key and set(KRON_EXTRA) <= set(old.columns):
@@ -74,24 +74,24 @@ def _kron_job(args):
             return old.iloc[:n].reset_index(drop=True), old.iloc[n:].reset_index(drop=True)
     cat = band_catalog(field, ccd, qid, band, data_dir)
     im = load_refimg(refimg_path(os.path.join(data_dir or get_data_path(), 'ztf_data'), field, ccd, qid, band))
-    n, n_x = len(cat), len(extra_ra)
+    n, n_undetected = len(cat), len(undetected_ra)
     snr = np.nan_to_num(cat.snr.values, nan=0.0)
-    use = snr >= SEED_SNR_MIN                                                # the detections that are sources at all
-    fr = kron.prepare(im, np.r_[cat.ra.values[use], extra_ra], np.r_[cat.dec.values[use], extra_dec],
-                      seeds=np.r_[np.asarray(seeds, bool)[use], np.ones(n_x, bool)], stars=stars)
-    kron.moment_floor(fr, np.r_[snr[use], np.zeros(n_x)], blended=fr.culled)   # the floor from the detections only
-    res = kron.kron_photometry(fr)
-    got = pd.DataFrame({col: res[src].values for src, col in KRON_COLS.items()})
-    xi, yi = np.round(fr.x).astype(int), np.round(fr.y).astype(int); own = fr.inside & ~got.zkron_culled.values.astype(bool)
+    is_source = snr >= SEED_SNR_MIN                                                # the detections that are sources at all
+    fr = kron.prepare(im, np.r_[cat.ra.values[is_source], undetected_ra], np.r_[cat.dec.values[is_source], undetected_dec],
+                      seeds=np.r_[np.asarray(seeds, bool)[is_source], np.ones(n_undetected, bool)], stars=stars)
+    kron.moment_floor(fr, np.r_[snr[is_source], np.zeros(n_undetected)], blended=fr.culled)   # the floor from the detections only
+    phot = kron.kron_photometry(fr)
+    measured = pd.DataFrame({col: phot[src].values for src, col in KRON_COLS.items()})
+    xi, yi = np.round(fr.x).astype(int), np.round(fr.y).astype(int); own = fr.inside & ~phot['culled'].values.astype(bool)
     area = np.bincount(fr.segmap.ravel()).astype(float); area[0] = np.nan         # label 0 is no basin
-    got['zkron_basin_px'] = np.nan                                                # the basin at the detection's position
-    got.loc[own, 'zkron_basin_px'] = area[fr.segmap[yi[own], xi[own]]]
-    out = pd.DataFrame(np.nan, index=np.arange(n + n_x), columns=got.columns)  # every catalog row, then every extra position
-    at = np.r_[np.flatnonzero(use), n + np.arange(n_x)]
-    for c in got.columns:
-        out.loc[at, c] = got[c].values.astype(float)
-    out['zkron_culled'] = True; out.loc[at, 'zkron_culled'] = got.zkron_culled.values.astype(bool)
-    out['zkron_floor_arcsec'] = fr.r_min * im.pixel_scale
+    measured['kron_basin_px'] = np.nan                                                 # the basin at the detection's position
+    measured.loc[own, 'kron_basin_px'] = area[fr.segmap[yi[own], xi[own]]]
+    out = pd.DataFrame(np.nan, index=np.arange(n + n_undetected), columns=measured.columns)  # every catalog row, then every undetected object
+    measured_rows = np.r_[np.flatnonzero(is_source), n + np.arange(n_undetected)]
+    for c in measured.columns:
+        out.loc[measured_rows, c] = measured[c].values.astype(float)
+    out['kron_flag'] = out['kron_flag'].fillna(kron.FLAG_NOT_ATTEMPTED).astype(np.int32)   # the rows left out: below SEED_SNR_MIN
+    out['kron_floor_arcsec'] = fr.r_min * im.pixel_scale
     out.assign(key=key, n_cat=n).to_parquet(path + '.part'); os.replace(path + '.part', path)
     return out.iloc[:n].reset_index(drop=True), out.iloc[n:].reset_index(drop=True)
 
@@ -111,10 +111,10 @@ def _band_rows(bands: Dict[str, pd.DataFrame], images, rows, kept) -> Dict[str, 
     return out
 
 
-def kept_objects(obj: pd.DataFrame, kept: Dict[str, np.ndarray]) -> np.ndarray:
+def kept_objects(ztf: pd.DataFrame, kept: Dict[str, np.ndarray]) -> np.ndarray:
     """True for the objects the culling keeps: the peak survives in at least MIN_KEPT_BANDS bands (in its one band for a
     single-band object). `kept` is per band, by band-table row (`cull_detections`). Feeds `match_ps1`'s first round."""
-    idx = np.column_stack([obj[f'{b}_idx'].values for b in BANDS])
+    idx = np.column_stack([ztf[f'{b}_idx'].values for b in BANDS])
     n_kept = sum(((idx[:, k] >= 0) & kept[b][np.clip(idx[:, k], 0, None)]).astype(int) for k, b in enumerate(BANDS))
     return n_kept >= np.minimum(MIN_KEPT_BANDS, np.maximum((idx >= 0).sum(axis=1), 1))
 
@@ -129,53 +129,55 @@ def cull_detections(field: int, bands: Dict[str, pd.DataFrame], stars: pd.DataFr
     return _band_rows(bands, images, rows, kept), kept
 
 
-def kron_pass(field: int, bands: Dict[str, pd.DataFrame], obj: pd.DataFrame, matches: pd.DataFrame, stars: pd.DataFrame,
+def kron_pass(field: int, bands: Dict[str, pd.DataFrame], ztf: pd.DataFrame, matches: pd.DataFrame, stars: pd.DataFrame,
               kept: Dict[str, np.ndarray], kept_images: List[np.ndarray], data_dir: Optional[str] = None, n_jobs: int = 1,
               overwrite: bool = False) -> Tuple[Dict[str, pd.DataFrame], Dict[str, pd.DataFrame]]:
     """Kron photometry (KRON_COLS, KRON_EXTRA) for the band tables. Each image is segmented with seeds at the stars and
     at every detection of an object that matches PS1 or that the culling keeps (`kept_objects`); every other
-    detection is culled (`zkron_culled`). Each image's own catalog seeds it (`kept_images` for rows with no object).
+    detection is absorbed (`kron_flag` FLAG_ABSORBED). Each image's own catalog seeds it (`kept_images` for rows with no object).
 
     An object matched to PS1 with a detection at S/N >= SEED_SNR_MIN is also seeded in each band image that covers it
     but holds no detection of it. Returns (band tables with the Kron columns, per band the seeded objects' Kron rows
     indexed by object row)."""
-    seed_obj = kept_objects(obj, kept); seed_obj[matches.ztf_obj.values] = True
-    images, rows = _image_rows(field, bands, data_dir)
-    row_obj = {}
+    object_is_seed = kept_objects(ztf, kept); object_is_seed[matches.ztf_obj.values] = True
+    images, band_rows = _image_rows(field, bands, data_dir)
+    object_of_row = {}
     for b in BANDS:                                                          # band-table row -> object
-        ro = np.full(len(bands[b]), -1); has = obj[f'{b}_idx'].values >= 0
-        ro[obj[f'{b}_idx'].values[has]] = np.flatnonzero(has); row_obj[b] = ro
-    objs = [np.where(rows[im] >= 0, row_obj[im[0]][np.clip(rows[im], 0, None)], -1) for im in images]   # per image, each catalog row's object
-    seeds = [np.where(o >= 0, seed_obj[np.clip(o, 0, None)], k) for o, k in zip(objs, kept_images)]
-    matched = np.zeros(len(obj), bool); matched[matches.ztf_obj.values] = True
-    confident = np.zeros(len(obj), bool)                                    # a detection at S/N >= SEED_SNR_MIN in some band
+        idx = ztf[f'{b}_idx'].values; has = idx >= 0
+        object_of_row[b] = np.full(len(bands[b]), -1); object_of_row[b][idx[has]] = np.flatnonzero(has)
+    image_objects = [np.where(band_rows[im] >= 0, object_of_row[im[0]][np.clip(band_rows[im], 0, None)], -1) for im in images]   # per image, each catalog row's object
+    seeds = [np.where(o >= 0, object_is_seed[np.clip(o, 0, None)], k) for o, k in zip(image_objects, kept_images)]
+    matched = np.zeros(len(ztf), bool); matched[matches.ztf_obj.values] = True
+    confident = np.zeros(len(ztf), bool)                                    # a detection at S/N >= SEED_SNR_MIN in some band
     for b in BANDS:
-        i = obj[f'{b}_idx'].values; has = i >= 0
-        confident[has] |= np.nan_to_num(bands[b].snr.values[i[has]], nan=0.0) >= SEED_SNR_MIN
+        idx = ztf[f'{b}_idx'].values; has = idx >= 0
+        confident[has] |= np.nan_to_num(bands[b].snr.values[idx[has]], nan=0.0) >= SEED_SNR_MIN
     matched &= confident
-    extra = [np.flatnonzero(matched & (obj[f'{b}_idx'].values < 0) & (obj[f'{b}_ccd'].values == ccd) & (obj[f'{b}_qid'].values == qid))
-             for b, ccd, qid in images]                                     # per image, the matched objects it covers but did not detect
-    res = _pool_map(n_jobs)(_kron_job, [(field, ccd, qid, b, data_dir, s, obj.ra.values[e], obj.dec.values[e], stars, overwrite)
-                                        for (b, ccd, qid), s, e in zip(images, seeds, extra)])
+    undetected = [np.flatnonzero(matched & (ztf[f'{b}_idx'].values < 0) & (ztf[f'{b}_ccd'].values == ccd) & (ztf[f'{b}_qid'].values == qid))
+                  for b, ccd, qid in images]                                # per image, the matched objects it covers but did not detect
+    results = _pool_map(n_jobs)(_kron_job, [(field, ccd, qid, b, data_dir, seed_rows, ztf.ra.values[objects], ztf.dec.values[objects], stars, overwrite)
+                                            for (b, ccd, qid), seed_rows, objects in zip(images, seeds, undetected)])
     out, seeded = {}, {}
     for b in BANDS:
-        tab = bands[b].copy()
-        cols = {c: np.full(len(tab), np.nan) for c in [*KRON_COLS.values(), *KRON_EXTRA]}
-        cols['zkron_culled'] = np.zeros(len(tab), bool)
-        xs = []
-        for (bb, ccd, qid), (r, x), e in zip(images, res, extra):
-            if bb != b:
+        band_tab = bands[b].copy()
+        cols = {c: np.full(len(band_tab), np.nan) for c in [*KRON_COLS.values(), *KRON_EXTRA]}
+        seeded_parts = []
+        for (image_band, ccd, qid), (cat_kron, undetected_kron), objects in zip(images, results, undetected):
+            if image_band != b:
                 continue
-            q = rows[(b, ccd, qid)]
-            own = np.flatnonzero((q >= 0) & (tab.ccd.values[np.clip(q, 0, None)] == ccd) & (tab.qid.values[np.clip(q, 0, None)] == qid))
+            band_row = band_rows[(b, ccd, qid)]
+            at = np.clip(band_row, 0, None)
+            mine = np.flatnonzero((band_row >= 0) & (band_tab.ccd.values[at] == ccd) & (band_tab.qid.values[at] == qid))
             for c in cols:                                                   # only the rows this image kept in the band table
-                cols[c][q[own]] = r[c].values[own]
-            xs.append(x.set_axis(pd.Index(e, name='obj')))
+                cols[c][band_row[mine]] = cat_kron[c].values[mine]
+            seeded_parts.append(undetected_kron.set_axis(pd.Index(objects, name='obj')))
         for c, v in cols.items():
-            tab[c] = v
-        tab['zkron_flag'] = np.nan_to_num(tab['zkron_flag'], nan=-1).astype(int)
-        out[b] = tab
-        seeded[b] = pd.concat(xs) if xs else pd.DataFrame(columns=list(cols)).rename_axis('obj')
+            band_tab[c] = v
+        if band_tab['kron_flag'].isna().any():                               # every row belongs to one image, which fills it
+            raise ValueError(f"{int(band_tab['kron_flag'].isna().sum())} {b} detections got no Kron result from their image")
+        band_tab['kron_flag'] = band_tab['kron_flag'].astype(np.int32)
+        out[b] = band_tab
+        seeded[b] = pd.concat(seeded_parts) if seeded_parts else pd.DataFrame(columns=list(cols)).rename_axis('obj')
     return out, seeded
 
 

@@ -87,8 +87,9 @@ def test_the_field_epsfs_are_built_once_saved_and_read_by_the_forced_photometry(
     assert int(saved['n_stars']) == n - 2 and saved['widths'].shape == epsf_mod.EPSF_ANGLES.shape
     blend.build_blend_grids(860, src, str(tmp_path))
     g = blend.field_blend_grids(860, str(tmp_path))['r']
-    assert np.isnan(g.limit[5, 1]) and np.isnan(g.grid[5, 1]).all() and np.allclose(g.cd[5, 2], im.wcs.pixel_scale_matrix)
-    assert 18 < g.limit[5, 2] < 24 and g.grid[5, 2].min() == 0.5 and 3 < g.grid[5, 2].max() <= epsf_mod.EPSF_STAMP_PX // 2    # arcsec; 1" px
+    assert list(g) == [(5, 2)] and np.allclose(g[5, 2].cd, im.wcs.pixel_scale_matrix)
+    assert np.array_equal(g[5, 2].nbr_mags, blend.BLEND_NBR_MAGS) and np.array_equal(g[5, 2].angles, blend.BLEND_ANGLES)   # the axes are saved with the grid
+    assert 18 < g[5, 2].src_mags[-1] < 24 and g[5, 2].grid.min() == 0.5 and 3 < g[5, 2].grid.max() <= epsf_mod.EPSF_STAMP_PX // 2    # arcsec; 1" px
     monkeypatch.setattr(epsf_mod, 'build_epsf', lambda *a: pytest.fail('rebuilt a cached ePSF'))
     monkeypatch.setattr(blend, 'blend_grid', lambda *a: pytest.fail('rebuilt a cached blend grid'))
     epsf_mod.build_epsfs(860, src, stars, str(tmp_path))                              # the same stars: read from the cache
@@ -129,11 +130,9 @@ def test_the_blend_grid_is_the_culling_rule_on_two_scaled_psfs():
 def test_the_blend_boundary_interpolates_the_images_grid_and_clamps_at_its_edges():
     n_src, n_nbr, n_ang = blend.BLEND_N_SRC, len(blend.BLEND_NBR_MAGS), len(blend.BLEND_ANGLES)
     iu, iv, iw = np.meshgrid(np.arange(n_src), np.arange(n_nbr), np.arange(n_ang), indexing='ij')
-    limit = np.full((17, 5), np.nan); grid = np.full((17, 5, n_src, n_nbr, n_ang), np.nan)
-    limit[5, 2], grid[5, 2] = 22.0, 1 + iu + 0.1 * iv + 0.01 * (iw == 0)
-    grids = blend.BlendGrids(limit, grid, np.full((17, 5, 2, 2), np.nan))
-    at = lambda ms, mn, ang: grids.boundary(np.array([5]), np.array([2]), np.array([ms]), np.array([mn]), np.array([ang]))[0]
-    step = blend.BLEND_MAG_STEP; dang = 180 / n_ang
+    step = blend.BLEND_MAG_STEP; dang = 180 / (n_ang - 1)
+    image_grid = blend.BlendGrid(22.0 - step * np.arange(n_src)[::-1], blend.BLEND_NBR_MAGS, blend.BLEND_ANGLES, 1 + iu + 0.1 * iv + 0.01 * ((iw == 0) | (iw == n_ang - 1)), np.eye(2))
+    at = lambda ms, mn, ang: image_grid.boundary(np.array([ms]), np.array([mn]), np.array([ang]))[0]
     assert at(22.0 - 2.5 * step, 13.0 + 1.5 * step, dang) == pytest.approx(1 + (n_src - 3.5) + 0.15)
     assert at(25.0, 13.0, dang) == at(22.0, 13.0, dang) == pytest.approx(n_src)             # fainter than the limit: the limit's row
     assert at(5.0, 30.0, dang) == pytest.approx(1 + 0.1 * (n_nbr - 1))                       # beyond both other edges

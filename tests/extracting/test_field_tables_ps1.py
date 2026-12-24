@@ -123,23 +123,13 @@ def test_merge_bands_splits_a_component_with_two_rows_of_one_band_at_its_longest
     assert (three.g_idx, three.r_idx, three.i_idx) == (0, 0, 0)
 
 
-def test_ps1_neighbourhood_reports_coverage_and_the_median_frames_of_the_nearest_ps1_objects():
+def test_annotate_ps1_coverage_reports_whether_ps1_measured_an_object_in_the_band_nearby():
     s = 1 / 3600
     ps1 = pd.DataFrame({'ra': [10.0] * 5 + [12.0], 'dec': 20.0 + np.array([1, 2, 3, 4, 5, 0]) * s,
-                        **{f'{b}nFrames': [4, 6, 8, 10, 30, 2] for b in 'gri'},
-                        **{f'{b}PSFFlux': [1.0, 1.0, 1.0, 1.0, 1.0, 1.0] for b in 'gri'}, **{f'{b}PSFFluxErr': [0.1] * 6 for b in 'gri'}})
+                        **{f'{b}PSFFlux': [1.0] * 6 for b in 'gri'}, **{f'{b}PSFFluxErr': [0.1] * 6 for b in 'gri'}})
     ps1.loc[:4, 'gPSFFlux'] = np.nan                                           # nothing measured in g near (10, 20)
-    out = ft.ps1_neighbourhood(np.array([10.0, 50.0]), np.array([20.0, 0.0]), ps1)
-    assert out.r_ps1_nframes_local[0] == 8 and np.isnan(out.r_ps1_nframes_local[1])    # the far 2-frame object is no neighbour
+    out = ft.annotate_ps1_coverage(pd.DataFrame({'ra': [10.0, 50.0], 'dec': [20.0, 0.0]}), ps1)
     assert out.r_ps1_covered[0] and not out.r_ps1_covered[1] and not out.g_ps1_covered[0]
-
-
-def test_ps1_neighbourhood_ignores_a_neighbour_whose_frame_count_is_missing():
-    s = 1 / 3600
-    ps1 = pd.DataFrame({'ra': [10.0] * 3, 'dec': 20.0 + np.array([1, 2, 3]) * s,
-                        **{f'{b}nFrames': [10, 12, -999] for b in 'gri'},             # PS1's MISSING: that row has no band b
-                        **{f'{b}PSFFlux': [1.0] * 3 for b in 'gri'}, **{f'{b}PSFFluxErr': [0.1] * 3 for b in 'gri'}})
-    assert ft.ps1_neighbourhood(np.array([10.0]), np.array([20.0]), ps1).r_ps1_nframes_local[0] == 11
 
 
 A = 1 / 3600
@@ -250,11 +240,11 @@ def test_kron_pass_seeds_a_ps1_matched_object_in_the_bands_ztf_did_not_detect_it
     def fake_job(args):                                            # every catalog row Kron 20, every extra position 21
         field, ccd, qid, b, data_dir, seeds, xra, xdec, stars, overwrite = args
         seen[b] = list(xra)
-        row = lambda m, n: pd.DataFrame({**{c: np.full(n, m) for c in [*zo.KRON_COLS.values(), *zo.KRON_EXTRA]}, 'zkron_culled': np.zeros(n, bool)})
+        row = lambda m, n: pd.DataFrame({c: np.full(n, m) for c in [*zo.KRON_COLS.values(), *zo.KRON_EXTRA]})
         return row(20.0, len(seeds)), row(21.0, len(xra))
     monkeypatch.setattr(zk, '_kron_job', fake_job)
     out, seeded = zk.kron_pass(860, bands, obj, pd.DataFrame({'ztf_obj': [0, 2, 3]}), stars=None,
                                kept={b: np.ones(len(bands[b]), bool) for b in 'gri'}, kept_images=[np.ones(len(bands[b]), bool) for b, _, _ in images])
     assert seen == {'g': [], 'r': [1.0], 'i': [1.0]}               # only the matched object with a confident detection, only where it has none
-    assert list(seeded['r'].index) == [0] and seeded['r'].zkron.tolist() == [21.0] and len(seeded['g']) == 0
-    assert out['r'].zkron.tolist() == [20.0]                       # the detections keep their own Kron
+    assert list(seeded['r'].index) == [0] and seeded['r'].kron_mag.tolist() == [21.0] and len(seeded['g']) == 0
+    assert out['r'].kron_mag.tolist() == [20.0]                       # the detections keep their own Kron

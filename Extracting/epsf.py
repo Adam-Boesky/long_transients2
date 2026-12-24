@@ -31,7 +31,7 @@ EPSF_MAX_ITERS = 10
 MIN_PSF_STARS = 30           # an image with fewer has no ePSF: `build_epsfs` raises
 EPSF_ANGLES = np.arange(0.0, 180.0, 5.0)   # deg, from +x towards +y in image pixels: the directions the ePSF's width is measured along
 # the stars
-PSF_STAR_SNR = (15.0, 500.0)      # ZTF PSF S/N; it plateaus near 45 brighter than ~18.5 mag (DAOPhot error ~ chi)
+PSF_STAR_SNR_MIN = 30.0           # ZTF PSF S/N; it plateaus near 45 brighter than ~18.5 mag (DAOPhot error ~ chi), so 30 keeps every bright star
 PSF_STAR_MAG_MIN = 15.0           # brighter than this ZTF saturates
 PSF_STAR_CHI, PSF_STAR_SHARP = 1.2, 0.1
 PSF_STAR_NAN_DIST = 13.0          # px from a masked pixel: a clean 25 px stamp
@@ -56,13 +56,12 @@ def isolated(merged: pd.DataFrame, rows: np.ndarray) -> np.ndarray:
 
 def psf_stars(merged: pd.DataFrame) -> Dict[str, np.ndarray]:
     """Per band, the merged table's rows each image's ePSF is built from: ZTF detections matched to a PS1 object that
-    is point-like in the band, with S/N in PSF_STAR_SNR, inside the tight chi / sharp locus, clear of masked pixels and
+    is point-like in the band, with S/N >= PSF_STAR_SNR_MIN, inside the tight chi / sharp locus, clear of masked pixels and
     of bright stars' masks (`bright_star_masked`), and `isolated`. Depends on no filter cut."""
     base = (merged.ztf_idx.values >= 0) & (merged.ps1_idx.values >= 0) & ~bright_star_masked(merged)   # matched, unmasked
-    lo, hi = PSF_STAR_SNR
     col = lambda b, c: merged[f'{b}_{c}'].values
     with np.errstate(invalid='ignore'):
-        clean = {b: base & (col(b, 'ztf_snr') >= lo) & (col(b, 'ztf_snr') <= hi) & (col(b, 'ztf_psf') > PSF_STAR_MAG_MIN)
+        clean = {b: base & (col(b, 'ztf_snr') >= PSF_STAR_SNR_MIN) & (col(b, 'ztf_psf') > PSF_STAR_MAG_MIN)
                     & (col(b, 'ztf_chi') <= PSF_STAR_CHI) & (np.abs(col(b, 'ztf_sharp')) <= PSF_STAR_SHARP)
                     & (col(b, 'ztf_nan_dist') > PSF_STAR_NAN_DIST) & (col(b, 'ps1_psf') - col(b, 'ps1_kron') < PSF_STAR_PSF_KRON_MAX)
                  for b in BANDS}

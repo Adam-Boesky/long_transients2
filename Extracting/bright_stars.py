@@ -11,7 +11,7 @@ from scipy.spatial import cKDTree
 
 from .gaia import GAIA_OBS_EPOCH, field_box, gaia_field, gaia_positions
 from .utils import chord, sky_xyz
-from .ztf_objects import ztf_columns
+from .ztf_objects import detector_orientation
 
 BRIGHT_STAR_G_MAX = 13.5        # Gaia stars brighter than this are masked (ZTF saturates at ~12.5-13.2 mag)
 STAR_R16, STAR_R_GROWTH = 850.0 * 1.4 ** -16, 1.5   # mask radius (arcsec) = STAR_R16 * STAR_R_GROWTH ** (16 - G): 3.90 at G = 16
@@ -36,10 +36,10 @@ def bright_stars(field_id: int, data_dir: Optional[str] = None, box: Optional[Tu
 
 def bright_star_table(field: int, ref: pd.DataFrame, data_dir: Optional[str] = None) -> pd.DataFrame:
     """The field's bright stars (`bright_stars`) with their mask radii (the seeds of the stars' basins, `kron.segment`)
-    and the detector columns' orientation at each (`column_pa`, `bleed_arm`: `ztf_columns`), for their spike strips."""
+    and the detector columns' orientation at each (`column_pa`, `bleed_arm`: `detector_orientation`), for their spike strips."""
     gaia = gaia_field(field, data_dir, box=field_box(ref))
     stars = bright_stars(field, data_dir, gaia=gaia)
-    column_pa, bleed_arm = ztf_columns(field, stars.ra.values, stars.dec.values, data_dir)
+    column_pa, bleed_arm = detector_orientation(field, stars.ra.values, stars.dec.values, data_dir)
     return stars.assign(radius_arcsec=bright_star_radius(stars.phot_g_mean_mag.values), column_pa=column_pa, bleed_arm=bleed_arm)
 
 
@@ -64,13 +64,12 @@ def spike_length(mag: np.ndarray, bleed: bool = False) -> np.ndarray:
 def annotate_bright_stars(src: pd.DataFrame, stars: pd.DataFrame, out_to: float = 3.0) -> pd.DataFrame:
     """Adds `bright_star_d_over_R` (distance to the nearest bright star in units of its mask radius; inf beyond `out_to`
     radii) and `in_star_spike` (inside one of a star's eight spike strips, oriented along the detector columns at the
-    star, `ztf_columns`; the bleed arm gets its longer length). A star within SELF_ARCSEC is the object itself."""
+    star, `detector_orientation`; the bleed arm gets its longer length). A star within SELF_ARCSEC is the object itself."""
     from astropy.coordinates import angular_separation, position_angle
     tree = cKDTree(sky_xyz(src.ra.values, src.dec.values))
     G = stars.phot_g_mean_mag.values
     R = bright_star_radius(G); L = spike_length(G); L_bleed = spike_length(G, bleed=True)
-    cpa = stars.column_pa.values if 'column_pa' in stars else np.zeros(len(stars))
-    bleed_arm = stars.bleed_arm.values if 'bleed_arm' in stars else np.full(len(stars), np.nan)
+    cpa, bleed_arm = stars.column_pa.values, stars.bleed_arm.values
     best = np.full(len(src), np.inf); spike = np.zeros(len(src), bool)
     reach = chord(np.maximum.reduce([1.1 * out_to * R, 1.05 * L, 1.05 * L_bleed]))
     ra_r, dec_r = np.radians(src.ra.values), np.radians(src.dec.values)

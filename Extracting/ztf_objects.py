@@ -4,7 +4,6 @@
 """
 import glob
 import os
-import warnings
 from typing import Dict, Iterable, Optional, Tuple
 
 import numpy as np
@@ -32,9 +31,9 @@ M5_SNR = (4.5, 5.5)                # the catalog's 5-sigma depth: median mag of 
                                    # reference pipeline's own MAGLIM medians over 3.0-5.5 and lands ~0.35 mag fainter)
 DEPTH_COLS = ('maglim_header', 'gpctsig', 'medpunc', 'mag_5sigma')   # per image: header MAGLIM, GPCTSIG, MEDPUNC, and the catalog's 5-sigma depth
 PSF_COLS = {'ra': 'ra', 'dec': 'dec', 'xpos': 'x', 'ypos': 'y', 'mag': 'mag', 'sigmag': 'magerr', 'snr': 'snr', 'chi': 'chi', 'sharp': 'sharp', 'flags': 'flags'}
-KRON_COLS = {'mag': 'zkron', 'magerr': 'zkron_err', 'r1': 'zkron_r1', 'r_ap': 'zkron_rap', 'sky_radius': 'zkron_sky', 'flag': 'zkron_flag', 'masked_frac': 'zkron_masked',
-             'culled': 'zkron_culled'}
-KRON_EXTRA = ('zkron_floor_arcsec', 'zkron_basin_px')   # per detection: the Kron moment floor and its basin's area (px)
+KRON_COLS = {'mag': 'kron_mag', 'magerr': 'kron_magerr', 'r1': 'kron_radius_arcsec', 'r_ap': 'kron_aperture_arcsec', 'sky_radius': 'kron_sky_radius_arcsec',
+             'masked_frac': 'kron_masked_frac', 'flag': 'kron_flag'}   # `kron.kron_photometry`'s columns -> the band tables'
+KRON_EXTRA = ('kron_floor_arcsec', 'kron_basin_px')   # per detection: the Kron moment floor and its basin's area (px)
 
 
 def field_dir(field: int, data_dir: Optional[str] = None) -> str:
@@ -285,7 +284,7 @@ def mask_path(field: int, ccd: int, qid: int, band: str, data_dir: Optional[str]
 
 def _pack_dist(dist: np.ndarray) -> np.ndarray:
     """A distance map in DIST_STEP_PX steps, rounded up and capped at DIST_CAP_PX, as uint8: ceil keeps every
-    `distance > n` for whole-pixel n (NAN_RADIUS_PX, CLEAN_PX) exactly as the unquantised map would decide it."""
+    `distance > n` for whole-pixel n (`Cuts.nan_radius_px`, CLEAN_PX) exactly as the unquantised map would decide it."""
     return np.minimum(np.ceil(dist / DIST_STEP_PX), 255).astype(np.uint8)
 
 
@@ -432,10 +431,10 @@ def _quadrant_sky_grid(field: int, ccd: int, qid: int, data_dir: Optional[str], 
     return np.asarray(ra), np.asarray(dec)
 
 
-def ztf_columns(field_id: int, ra: np.ndarray, dec: np.ndarray, data_dir: Optional[str] = None) -> Tuple[np.ndarray, np.ndarray]:
+def detector_orientation(field_id: int, ra: np.ndarray, dec: np.ndarray, data_dir: Optional[str] = None) -> Tuple[np.ndarray, np.ndarray]:
     """(column_pa, bleed_arm) at each position, from the reference quadrant it lies deepest inside. `column_pa`:
     position angle (deg, N through E) of the detector columns. `bleed_arm`: the SPIKE_PA arm a bleed trail runs along
-    (0 on quadrants 1-2, 180 on 3-4). Zeros and NaN, with a warning, without reference images."""
+    (0 on quadrants 1-2, 180 on 3-4). Raises without reference images."""
     from astropy.coordinates import position_angle
     from astropy.io import fits
     from astropy.wcs import WCS
@@ -443,10 +442,10 @@ def ztf_columns(field_id: int, ra: np.ndarray, dec: np.ndarray, data_dir: Option
     files = {}
     for path in sorted(glob.glob(os.path.join(data_dir or get_data_path(), 'ztf_data', f'field{int(field_id):06d}', '*_refimg.fits'))):
         files.setdefault(tuple(os.path.basename(path).split('_')[3:5]), path)        # one band per (ccd, quadrant)
-    if not files or not len(ra):
-        if not files:
-            warnings.warn(f'field {field_id}: no ZTF reference images, spike strips left at sky position angles')
-        return np.zeros(len(ra)), np.full(len(ra), np.nan)
+    if not files:
+        raise FileNotFoundError(f'field {field_id}: no ZTF reference images to orient the spike strips')
+    if not len(ra):
+        return np.zeros(0), np.zeros(0)
     wcs = [WCS(fits.getheader(p)) for p in files.values()]
     bleed = np.array([0.0 if quadrant in ('q1', 'q2') else 180.0 for _, quadrant in files])
     depth = np.empty((len(wcs), len(ra)))

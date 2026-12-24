@@ -3,32 +3,35 @@
 Input: the field tables from `Extracting.field_tables`, one row per ZTF object with its PS1 match, or per unmatched
 PS1 object. Each band of each object goes through these steps in order:
 
-  1. quality      each survey's side passes its checks or is unusable, X (`ztf_checks`, `ps1_checks`);
+  1. quality      each survey's side passes its checks or is unusable, X (`ztf_checks`, `ps1_checks`,
+                  `quality_filters`);
   2. detection    a usable side is D (S/N >= SNR_MIN), L (measured below it) or U (nothing measured: the survey's
                   limit stands in) (`detection_status`);
   3. sorting      the (ZTF, PS1) pair sets what the band compares (`COMPARISON`), and the bands set the object's
                   catalog: in_both, in_ztf, in_pstarr or not comparable (`object_catalog`). A limit is the magnitude
-                  at which a survey recovers LIMIT_COMPLETENESS of point sources (`completeness_limits`);
+                  at which a survey recovers LIMIT_COMPLETENESS of point sources (`annotate_limits`);
   4. confident    per-catalog checks that the object is real (`real_checks`, `branch_band_checks`);
-  5. population   no Gaia proper motion or parallax at GAIA_NSIGMA (`population_checks`);
+  5. population   no Gaia proper motion or parallax at `gaia_nsigma` (`population_checks`);
   6. envelopes    per band and morphology, a KDE of dmag = ZTF - PS1 over magnitude, from the two-sided bands that
                   pass step 4 (`kde_envelopes`);
-  7. interesting  |sigma| > SIGMA_BOUNDARY against the envelope in >= 2 bands of the same sign (`judge_bands`);
+  7. interesting  |sigma| > SIGMA_BOUNDARY against the envelope in >= 2 bands of the same sign (`interesting_filters`);
   8. forced       each in_pstarr candidate is PSF-fit on the ZTF image and judged again (`rejudge_forced`).
 
-A dropped band stays dropped, and an object leaves once fewer than two bands remain. Morphology is one decision per
-object (`point_source`): point sources are judged on PSF magnitudes, extended objects on Kron. Each object's record
-is `{b}_dropped_by` and `outcome` (`annotate_outcomes`); `explain` reads them back by position.
+A dropped band stays dropped, and an object leaves once fewer than two bands remain (`Tally`). Morphology is one
+decision per object (`point_source`): point sources are judged on PSF magnitudes, extended objects on Kron. Each
+object's record is `{b}_dropped_by` and `outcome` (`Tally.annotate`); `explain` reads them back by position. The
+counts after every step are `steps.csv` (`Tally.table`).
 
-Files: filter_field.py (the run), filters.py (`Cuts`, the constants, every rule), envelope.py (envelopes and sigma),
-forced.py (step 8), report.py (tables and flowcharts). The Gaia table comes from `Extracting.gaia`, the bright-star mask
-columns from the build (`Extracting.bright_stars.annotate_bright_stars`).
+Files: filter_field.py (the run), filters.py (`Cuts`, the constants, every rule), tally.py (where everything
+leaves), envelope.py (envelopes and sigma), forced.py (step 8), report.py (tables and flowcharts). The Gaia table
+comes from `Extracting.gaia`, the bright-star mask columns from the build
+(`Extracting.bright_stars.annotate_bright_stars`).
 
     python -m Filtering.filter_field run <field>
     python -m Filtering.filter_field explain <field> <ra> <dec>
 """
 import os
-from typing import Optional
+from typing import Dict, Optional
 
 import numpy as np
 import pandas as pd
@@ -38,14 +41,15 @@ from scipy.spatial import cKDTree
 
 from Extracting.gaia import GAIA_OBS_EPOCH, field_box, gaia_field, gaia_positions
 from Extracting.ps1_stack import BANDS
-from Extracting.utils import chord_to_arcsec, get_data_path, sky_xyz
+from Extracting.utils import attach_columns, chord_to_arcsec, get_data_path, sky_xyz
 from Extracting.ztf_objects import field_dir
-from Filtering.filters import (CATALOG, GAIA_CANDIDATES, GAIA_MATCH_ARCSEC, MORPHOLOGIES, NOT_COMPARABLE, PS1_EPOCH,
-    annotate_outcomes, assign_catalogs, _attach, band_photometry, cut_bands,
-    Cuts, floor_err, floor_flux_err, floor_snr, judge_bands, morphology, quality_waterfall)
-from Filtering.envelope import annotate_sigma, clip_envelope_sample, envelope_tables, kde_envelopes
-from Filtering.forced import rejudge_forced
-from Filtering.report import SURVEY_CHECKS, catalog_table, quality_table, sort_table
+from Filtering.filters import (CATALOG, NOT_COMPARABLE, Cuts, annotate_limits, annotate_morphology, assign_catalogs,
+    band_photometry, best_filters, compared_filters, confident_filters, floor_err, floor_flux_err, floor_snr, forced_filters,
+    interesting_filters, measured_filters, passes_all, population_filters, quality_filters)
+from Filtering.envelope import annotate_sigma, fit_envelopes
+from Filtering.forced import FORCED_COLS, apply_forced, forced_targets
+from Filtering.tally import Tally
+from Filtering.report import SURVEY_CHECKS, quality_table, sort_table
 
 # ----------------------------------------------------------------------------------------------- loading
 
@@ -67,10 +71,14 @@ def load_merged(field_id: int, data_dir: Optional[str] = None) -> pd.DataFrame:
         meas = np.isfinite(flux) & (raw_err > 0)                      # the catalog's own error: the floor makes every error positive
         cols[f'{b}_ps1_meas'] = meas
         cols[f'{b}_ps1_snr'] = np.where(meas, flux / np.where(err > 0, err, 1.0), np.nan)
-    return _attach(src, cols)
+    return attach_columns(src, cols)
 
 
 # ----------------------------------------------------------------------------------------------- Gaia
+
+GAIA_MATCH_ARCSEC = 1.5         # match radius, the site's (source_db.constants.MATCH_RADIUS_ARCSEC)
+GAIA_CANDIDATES = 4             # Gaia sources tried, at its own epoch, for each PS1-only object
+PS1_EPOCH = 2012.5              # epoch of a PS1 position without a stack epoch of its own
 
 # (Gaia DR4 column, output column, dtype) carried onto each matched object
 GAIA_EXTRA = [('source_id', 'gaia_source_id', 'Int64'), ('parallax', 'gaia_parallax', 'float32'),
@@ -89,7 +97,7 @@ GAIA_EXTRA = [('source_id', 'gaia_source_id', 'Int64'), ('parallax', 'gaia_paral
 def position_epoch(src: pd.DataFrame) -> np.ndarray:
     """The epoch (Julian year) of each object's position: GAIA_OBS_EPOCH for a ZTF object; for a PS1-only object its
     stack epoch (`ps1_epoch`, from the builder), PS1_EPOCH where it has none."""
-    ps1 = src.ps1_epoch.values.astype(float) if 'ps1_epoch' in src else np.full(len(src), np.nan)
+    ps1 = src.ps1_epoch.values.astype(float)
     return np.where(src.ztf_idx.values >= 0, GAIA_OBS_EPOCH, np.where(np.isfinite(ps1), ps1, PS1_EPOCH))
 
 
@@ -120,7 +128,7 @@ def annotate_gaia(src: pd.DataFrame, gaia: pd.DataFrame, max_arcsec: float = GAI
         out = pd.array(gaia[col].values[idx], dtype=dtype)
         out[~ok] = pd.NA
         return out
-    return _attach(src, {'gaia_sep_arcsec': np.where(ok, sep, np.nan).astype(np.float32),
+    return attach_columns(src, {'gaia_sep_arcsec': np.where(ok, sep, np.nan).astype(np.float32),
                          'gaia_g': take('phot_g_mean_mag'),
                          'gaia_pm': take('pm'), 'gaia_pmra': take('pmra'), 'gaia_pmdec': take('pmdec'),
                          'gaia_pmra_err': take('pmra_error'), 'gaia_pmdec_err': take('pmdec_error'),
@@ -128,90 +136,135 @@ def annotate_gaia(src: pd.DataFrame, gaia: pd.DataFrame, max_arcsec: float = GAI
                          **{out: take(col, dtype) for col, out, dtype in GAIA_EXTRA}})
 
 
-# ----------------------------------------------------------------------------------------------- blends, bright stars
-
-
-def annotate_blends(src: pd.DataFrame, grids) -> pd.DataFrame:
-    """Per band, for every PS1 object ZTF's catalog does not have in it and a brighter matched neighbour hides in ZTF,
-    that neighbour: `{b}_ztf_blend_arcsec`, `{b}_ztf_blend_dmag` and `{b}_ztf_blend_limit_arcsec`; NaN where nothing
-    hides it (`Extracting.blend.blend_columns`, with the field's `grids`: `Extracting.blend.field_blend_grids`)."""
-    from Extracting.blend import blend_columns
-    return _attach(src, blend_columns(src, grids))
-
-
 # ----------------------------------------------------------------------------------------------- the run
 
-
 def prepare_field(field_id: int, data_dir: Optional[str] = None) -> pd.DataFrame:
-    """Everything that does not depend on the cuts: the merged table (bright-star distances and spikes included, from
-    the build) with its Gaia match, and the brighter neighbour ZTF would have merged each object into
-    (`annotate_blends`, with the build's blend grids)."""
-    from Extracting.blend import field_blend_grids
+    """The field's table with everything that does not depend on the cuts: the merged table with its error floors
+    (`load_merged`), its Gaia match (`annotate_gaia`) and the neighbours that hide PS1 objects from ZTF
+    (`Extracting.blend.annotate_blends`)."""
+    from Extracting.blend import annotate_blends, field_blend_grids     # deferred: pulls in the Kron code
     data_dir = data_dir or get_data_path()
-    base = load_merged(field_id, data_dir)
-    gaia = gaia_field(field_id, data_dir, box=field_box(base))
-    base = annotate_gaia(base, gaia)
-    return annotate_blends(base, field_blend_grids(field_id, data_dir))
+    src = load_merged(field_id, data_dir)
+    src = annotate_gaia(src, gaia_field(field_id, data_dir, box=field_box(src)))
+    src = annotate_blends(src, field_blend_grids(field_id, data_dir))
+    return src
 
 
-def filter_prepared(base: pd.DataFrame, cuts: Cuts = Cuts(), verbose: bool = True):
-    """The filter on a `prepare_field` table (left unmodified): catalogs, the quality stage, each catalog's chain up to
-    the |sigma| cut, the envelopes (from the two-sided bands that pass the confident checks, before the Gaia checks),
-    then sigma and the |sigma| rule. Returns (src, envelopes, candidates, waterfalls); `waterfalls['all']` is the
-    shared quality stage."""
-    src = assign_catalogs(base, cuts)
-    waterfalls = {'all': quality_waterfall(src, cuts)}
-    cut = {c: cut_bands(src, c, cuts) for c in CATALOG}
-    pre_gaia = [cut_bands(src, c, cuts, population=False)[1] for c in CATALOG]
-    reach_any = {b: np.logical_or.reduce([reach[b] for reach in pre_gaia]) for b in BANDS}
-    envelopes = {}
-    morph = morphology(src)
-    for m in MORPHOLOGIES:                                                 # each population's own sample, clipped on its own
-        use = {b: reach_any[b] & (morph == m) for b in BANDS}
-        if cuts.envelope_clip_mad is not None:
-            use = clip_envelope_sample(src, use, cuts.envelope_clip_mad)
-        envelopes[m] = kde_envelopes(envelope_tables(src, use))
+def filter_prepared(base: pd.DataFrame, cuts: Cuts = Cuts(), verbose: bool = True, envelopes: Optional[dict] = None,
+                    point: Optional[np.ndarray] = None):
+    """The filter on a `prepare_field` table (left unmodified), every step in order: limits and morphology, the
+    quality filters, the sort into catalogs (`assign_catalogs`), then each catalog's filters. Run twice per field.
+    The first pass, over every object, fits the envelopes to the bands left after the confident filters. The forced
+    pass (`rejudge_forced`), over the objects re-measured by forced ZTF photometry, is given the field's `envelopes`
+    and each object's morphology (`point`), and adds the forced filter.
+
+    Returns (src, envelopes, candidates, steps): `src` with every object's record, the candidates by catalog name,
+    and the step table (`Tally.table`)."""
+    forced_pass = envelopes is not None
+    if verbose: print(f'Filtering {len(base):,} objects')
+    src = annotate_morphology(annotate_limits(base), point)
+    tally = Tally(len(src))
+
+    ztf_quality, ps1_quality = quality_filters(src, 'ztf', cuts), quality_filters(src, 'ps1', cuts)
+    tally.apply(measured_filters(src) + ztf_quality + ps1_quality)
+
+    src = assign_catalogs(src, passes_all(ztf_quality), passes_all(ps1_quality))   # the sides that passed are sorted
+    tally.catalog = src.catalog.values
+    tally.apply(compared_filters(src))
+    for catalog in CATALOG:
+        tally.apply(confident_filters(src, catalog, cuts), catalog)
+
+    if not forced_pass:
+        envelopes = fit_envelopes(src, tally.bands, cuts)
     src = annotate_sigma(src, envelopes)
-    candidates = {}
-    for c, (wf, reach) in cut.items():
-        if verbose: print(f'Filtering {wf.catalog}')
-        candidates[wf.catalog] = judge_bands(src, wf, reach, cuts)
-        waterfalls[wf.catalog] = wf
-    src = annotate_outcomes(src, waterfalls, candidates)
-    for name, cand in candidates.items():                  # the record rides with the candidates (what the site gets)
-        for c in [f'{b}_dropped_by' for b in BANDS] + ['outcome']:
-            cand[c] = src[c].values[src.index.get_indexer(cand.index)]
-    return src, envelopes, candidates, waterfalls
+
+    population = population_filters(src, cuts)
+    for catalog in CATALOG:
+        if forced_pass:
+            tally.apply(forced_filters(src), catalog)
+        tally.apply(population, catalog)
+        tally.apply(interesting_filters(src, tally.bands), catalog)
+        tally.apply(best_filters(src, tally.bands, cuts), catalog)
+
+    src = tally.annotate(src)
+    return src, envelopes, tally.candidates(src), tally.table()
+
+
+def rejudge_forced(field_id: int, src: pd.DataFrame, candidates: Dict[str, pd.DataFrame], envelopes,
+                   cuts: Cuts = Cuts(), data_dir: Optional[str] = None, n_jobs: Optional[int] = None):
+    """Step 8: forced ZTF photometry of the in_pstarr candidates (`Extracting.psf.forced_ztf`), each then sorted
+    (`assign_catalogs`) and filtered again (`filter_prepared`) with the field's envelopes and its morphology unchanged.
+    Returns (src, candidates, phot, steps): `src` with the fit columns and the re-judged rows' new catalog and record
+    (`outcome` prefixed 'forced ZTF: '); `candidates` with the in_pstarr rows replaced by the survivors; `steps`, the
+    second pass's step table (`Tally.table`)."""
+    from Extracting.psf import forced_ztf
+    rows = np.zeros(len(src), bool); rows[src.index.get_indexer(candidates['in_pstarr'].index)] = True
+    phot = forced_ztf(field_id, src, forced_targets(src, rows), data_dir, n_jobs)
+    cols = {}
+    for b in BANDS:
+        p = phot[phot.band == b].reindex(src.index)
+        for c in FORCED_COLS:
+            cols[f'{b}_ztf_forced_{c}'] = p[c].values
+    src = attach_columns(src, cols)
+
+    # the second pass, over the re-measured rows only: a forced PSF magnitude must not change the morphology
+    sub, _, survivors, steps = filter_prepared(apply_forced(src[rows], phot), cuts, verbose=False, envelopes=envelopes,
+                                               point=src.point_source.values[rows])
+    sub['outcome'] = pd.Categorical('forced ZTF: ' + sub.outcome.astype(str))
+
+    # written back into the field's table and its candidates
+    src = src.copy()
+    for c in [c for c in sub.columns if c in src.columns]:
+        if isinstance(src[c].dtype, pd.CategoricalDtype):                  # widen before writing the new labels in
+            src[c] = src[c].astype(object)
+        src.loc[sub.index, c] = sub[c].values
+    for b in BANDS:
+        src[f'{b}_ztf_forced'] = False
+        src.loc[sub.index, f'{b}_ztf_forced'] = sub[f'{b}_ztf_forced'].values
+    for c in [f'{b}_dropped_by' for b in BANDS] + ['outcome']:
+        src[c] = pd.Categorical(src[c])
+    out = {}
+    for name in candidates:                                                # every candidate table carries the forced columns
+        first_pass = candidates[name].iloc[:0] if name == 'in_pstarr' else candidates[name]
+        both = pd.concat([first_pass.n_big_dmag_bands, survivors[name].n_big_dmag_bands])
+        out[name] = src.loc[both.index].assign(catalog=name, n_big_dmag_bands=both.values)
+    return src, out, phot, steps
+
+
+STAGES = ('first pass', 'forced ZTF')       # `steps.csv`: the filter over every object, then over the re-measured in_pstarr candidates
 
 
 def filter_field(field_id: int, data_dir: Optional[str] = None, cuts: Cuts = Cuts(), save: bool = True, verbose: bool = True,
                  n_jobs: Optional[int] = None):
-    """Everything above for one field. Returns (src, envelopes, candidates, waterfalls), the last two keyed by catalog
-    name; with `save`, writes them under `<data>/fields/<field>/filter/`."""
+    """Everything above for one field, then the forced ZTF step (`rejudge_forced`). Returns (src, envelopes,
+    candidates, steps); with `save`, writes them under `<data>/fields/<field>/filter/`. `steps` has one row per
+    (stage, catalog, step): the objects and the bands of each kind left after it."""
     data_dir = data_dir or get_data_path()
-    src, envelopes, candidates, waterfalls = filter_prepared(prepare_field(field_id, data_dir), cuts, verbose=verbose)
+    src, envelopes, candidates, steps = filter_prepared(prepare_field(field_id, data_dir), cuts, verbose=verbose)
+    steps = {STAGES[0]: steps}
     if cuts.ztf_forced and len(candidates['in_pstarr']):
         if verbose: print(f"Forced ZTF photometry of {len(candidates['in_pstarr'])} in_pstarr candidates")
         n_before = {k: len(v) for k, v in candidates.items()}
-        src, candidates, phot = rejudge_forced(field_id, src, candidates, envelopes, cuts, data_dir, n_jobs)
+        src, candidates, phot, steps[STAGES[1]] = rejudge_forced(field_id, src, candidates, envelopes, cuts, data_dir, n_jobs)
         if verbose: print(f'  candidates {n_before} -> {dict((k, len(v)) for k, v in candidates.items())}')
+    steps = pd.concat(steps, names=['stage']).reset_index(level='stage').reset_index(drop=True)
     if save:
         out = os.path.join(field_dir(field_id, data_dir), 'filter')
         os.makedirs(out, exist_ok=True)
         src.to_parquet(os.path.join(out, 'objects.parquet'))
         for cname, cand in candidates.items():
             cand.to_parquet(os.path.join(out, f'{cname}_candidates.parquet'))
-        for old in [f'{name}_stats.csv' for name in ['all', *CATALOG.values()]]:   # the previous layout's tables
+        for old in ['catalogs.csv'] + [f'{name}_stats.csv' for name in ['all', *CATALOG.values()]]:   # earlier layouts' tables
             if os.path.exists(os.path.join(out, old)):
                 os.remove(os.path.join(out, old))
+        steps.to_csv(os.path.join(out, 'steps.csv'), index=False)
         for survey in SURVEY_CHECKS:
             quality_table(src, survey, cuts).to_csv(os.path.join(out, f'quality_{survey}.csv'))
         sort_table(src).to_csv(os.path.join(out, 'sort.csv'))
-        catalog_table(src, cuts).to_csv(os.path.join(out, 'catalogs.csv'))
         for m, per_band in envelopes.items():
             for b, env in per_band.items():
                 np.savez(os.path.join(out, f'envelope_{m}_{b}.npz'), mag_grid=env.mag_grid, dmag_grid=env.dmag_grid, kde_ys=env.kde_ys)
-    return src, envelopes, candidates, waterfalls
+    return src, envelopes, candidates, steps
 
 
 EXPLAIN_COLS = (['ra', 'dec', 'ztf_idx', 'ps1_idx', 'catalog', 'catalog_reason', 'outcome', 'point_source']
@@ -250,7 +303,7 @@ if __name__ == '__main__':
     import argparse
     ap = argparse.ArgumentParser(description='Filter a field, or explain what the last run did with one object.')
     sub = ap.add_subparsers(dest='cmd', required=True)
-    r = sub.add_parser('run', help='filter one field; writes objects, candidates, the check tables and envelopes under <data>/fields/<field>/filter/')
+    r = sub.add_parser('run', help='filter one field; writes objects, candidates, the step and check tables and envelopes under <data>/fields/<field>/filter/')
     r.add_argument('field', type=int); r.add_argument('--data-dir', default=None)
     r.add_argument('--snr-keep', type=float, default=None, help='also apply the measured-sides S/N step at this value')
     r.add_argument('--n-jobs', type=int, default=None, help='processes for the forced ZTF photometry (default: SLURM_CPUS_PER_TASK, else 1)')
@@ -259,7 +312,7 @@ if __name__ == '__main__':
     e.add_argument('--data-dir', default=None); e.add_argument('--max-arcsec', type=float, default=2.0)
     a = ap.parse_args()
     if a.cmd == 'run':
-        _src, _env, _cands, _wfs = filter_field(a.field, a.data_dir, Cuts(snr_keep=a.snr_keep), save=True, verbose=True, n_jobs=a.n_jobs)
+        _src, _env, _cands, _steps = filter_field(a.field, a.data_dir, Cuts(snr_keep=a.snr_keep), save=True, verbose=True, n_jobs=a.n_jobs)
         print('candidates:', {k: len(v) for k, v in _cands.items()}, flush=True)
     else:
         explain(a.field, a.ra, a.dec, a.data_dir, a.max_arcsec)

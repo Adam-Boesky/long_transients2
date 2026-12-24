@@ -10,9 +10,30 @@ import astropy.units as u
 from scipy.stats import norm
 
 from Extracting.ps1_stack import BANDS
+from Extracting.utils import attach_columns
 from source_db.constants import SIGMA_CAP
-from Filtering.filters import (ENVELOPE_HALF_WINDOW, ENVELOPE_MAG_GRID, ENVELOPE_MIN_PER_ROW, ENVELOPE_MONOTONE_FROM,
-    MORPHOLOGIES, _attach, compared_magnitudes, morphology)
+from Filtering.filters import BRIGHT_MAG_MIN, MORPHOLOGIES, Cuts, band_photometry, limit_col, morphology
+
+ENVELOPE_MAG_GRID = np.arange(BRIGHT_MAG_MIN, 24, 0.25)   # envelope rows (mean magnitude)
+ENVELOPE_HALF_WINDOW = 0.5      # mag: a row's sample is every object within this of its magnitude
+ENVELOPE_MONOTONE_FROM = 20.0   # fainter than this, an envelope edge never narrows
+ENVELOPE_MIN_PER_ROW = 50       # a row with fewer objects takes the nearest measured row
+
+
+def compared_magnitudes(src: pd.DataFrame, b: str) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """(ZTF magnitude, error, PS1 magnitude, error) that band b compares, in the morphology's photometry. A limit side
+    uses the survey's own sub-threshold measurement where brighter than the limit (`{b}_ztf_use_meas`,
+    `{b}_ps1_use_forced`), else the limit with zero error."""
+    cat = src[f'{b}_cat'].values
+    z, z_err, _, _ = band_photometry(src, b, 'ztf'); p, p_err, _, _ = band_photometry(src, b, 'ps1')
+    z_lim, p_lim = src[limit_col('ztf', b)].values, src[limit_col('ps1', b)].values
+    z_meas, forced = src[f'{b}_ztf_use_meas'].values, src[f'{b}_ps1_use_forced'].values
+    z_out = np.where(cat == 2, np.where(z_meas, z, z_lim), z)
+    z_err_out = np.where(cat == 2, np.where(z_meas, z_err, 0.0), z_err)
+    p_out = np.where(cat == 1, np.where(forced, p, p_lim), p)
+    p_err_out = np.where(cat == 1, np.where(forced, p_err, 0.0), p_err)
+    return z_out, z_err_out, p_out, p_err_out
+
 
 def envelope_tables(src: pd.DataFrame, use: Optional[Dict[str, np.ndarray]] = None) -> Dict[str, Table]:
     """The two-sided bands per band in the old column schema, magnitudes already chosen by morphology; with `use`
@@ -175,40 +196,56 @@ def kde_envelopes(tabs: Dict[str, Table], mag_grid: np.ndarray = ENVELOPE_MAG_GR
     """Rolling KDE envelopes per band: at each grid magnitude, the sources within +-`half_bin_width`, each a Gaussian in
     dmag of width its combined error (floored at `min_dmagerr`). A row with fewer than `min_per_row` objects takes the
     nearest measured row; fainter than `monotone_from`, rows are widened (`widen_faint_rows`)."""
-    step = mag_grid[1] - mag_grid[0]
-    per_window = int(round(2 * half_bin_width / step))                    # sub-bins per window (4 for 0.5 / 0.25)
-    edge0 = mag_grid[0] - half_bin_width
-    n_sub = len(mag_grid) + per_window - 1
-    dg = dmag_grid[1] - dmag_grid[0]
+    # the magnitude axis is cut into slices one grid step wide; a row's window is the slices within half_bin_width of it
+    mag_step, dmag_step = mag_grid[1] - mag_grid[0], dmag_grid[1] - dmag_grid[0]
+    slices_per_window = int(round(2 * half_bin_width / mag_step))         # 4 for 0.5 / 0.25
+    first_edge = mag_grid[0] - half_bin_width
+    n_slices, n_dmag = len(mag_grid) + slices_per_window - 1, len(dmag_grid)
     envelopes = {}
     for band, tab in tabs.items():
-        zm, ze = np.asarray(tab[f'ZTF_{band}PSFMag'], float), np.asarray(tab[f'ZTF_{band}PSFMagErr'], float)
-        pm, pe = np.asarray(tab[f'PSTARR_{band}PSFMag'], float), np.asarray(tab[f'PSTARR_{band}PSFMagErr'], float)
-        mag, d = (zm + pm) / 2, zm - pm
-        sig = np.maximum(np.sqrt(pe ** 2 + ze ** 2), min_dmagerr)
-        ok = np.isfinite(mag) & np.isfinite(d) & np.isfinite(sig) & (sig < 100.0)
-        sub = np.floor((mag - edge0) / step).astype(int)
-        ok &= (sub >= 0) & (sub < n_sub)
-        mag, d, sig, sub = mag[ok], d[ok], sig[ok], sub[ok]
-        acc = np.zeros(n_sub * len(dmag_grid))
-        for c0 in range(0, len(d), chunk):
-            dd, ss, bb = d[c0:c0 + chunk], sig[c0:c0 + chunk], sub[c0:c0 + chunk]
-            lo = np.clip(np.ceil((dd - n_sigma * ss - dmag_grid[0]) / dg).astype(int), 0, len(dmag_grid))
-            hi = np.clip(np.floor((dd + n_sigma * ss - dmag_grid[0]) / dg).astype(int) + 1, 0, len(dmag_grid))
-            n = np.maximum(hi - lo, 0)
-            src_i = np.repeat(np.arange(len(dd)), n)
-            gi = np.arange(n.sum()) - np.repeat(np.cumsum(n) - n, n) + lo[src_i]
-            z = (dmag_grid[gi] - dd[src_i]) / ss[src_i]
-            w = np.exp(-0.5 * z * z) / ss[src_i]
-            acc += np.bincount(bb[src_i] * len(dmag_grid) + gi, weights=w, minlength=acc.size)
-        acc = acc.reshape(n_sub, len(dmag_grid))
-        counts = np.bincount(sub, minlength=n_sub)
-        kde_ys = np.array([acc[i:i + per_window].sum(axis=0) for i in range(len(mag_grid))])
-        n_win = np.array([counts[i:i + per_window].sum() for i in range(len(mag_grid))])
-        kde_ys[n_win < min_per_row] = np.nan
+        ztf_mag, ztf_err = np.asarray(tab[f'ZTF_{band}PSFMag'], float), np.asarray(tab[f'ZTF_{band}PSFMagErr'], float)
+        ps1_mag, ps1_err = np.asarray(tab[f'PSTARR_{band}PSFMag'], float), np.asarray(tab[f'PSTARR_{band}PSFMagErr'], float)
+        mean_mag, dmag = (ztf_mag + ps1_mag) / 2, ztf_mag - ps1_mag
+        dmag_err = np.maximum(np.sqrt(ps1_err ** 2 + ztf_err ** 2), min_dmagerr)
+        mag_slice = np.floor((mean_mag - first_edge) / mag_step).astype(int)
+        ok = np.isfinite(mean_mag) & np.isfinite(dmag) & np.isfinite(dmag_err) & (dmag_err < 100.0) & (mag_slice >= 0) & (mag_slice < n_slices)
+        dmag, dmag_err, mag_slice = dmag[ok], dmag_err[ok], mag_slice[ok]
+
+        # each source's Gaussian, on the dmag grid points within n_sigma of it, summed into its magnitude slice
+        slice_density = np.zeros(n_slices * n_dmag)
+        for start in range(0, len(dmag), chunk):
+            centre, width, slice_ = dmag[start:start + chunk], dmag_err[start:start + chunk], mag_slice[start:start + chunk]
+            first = np.clip(np.ceil((centre - n_sigma * width - dmag_grid[0]) / dmag_step).astype(int), 0, n_dmag)
+            last = np.clip(np.floor((centre + n_sigma * width - dmag_grid[0]) / dmag_step).astype(int) + 1, 0, n_dmag)
+            n_points = np.maximum(last - first, 0)
+            source = np.repeat(np.arange(len(centre)), n_points)            # one entry per (source, grid point)
+            grid_point = np.arange(n_points.sum()) - np.repeat(np.cumsum(n_points) - n_points, n_points) + first[source]
+            offset = (dmag_grid[grid_point] - centre[source]) / width[source]
+            gaussian = np.exp(-0.5 * offset * offset) / width[source]
+            slice_density += np.bincount(slice_[source] * n_dmag + grid_point, weights=gaussian, minlength=slice_density.size)
+        slice_density = slice_density.reshape(n_slices, n_dmag)
+        slice_counts = np.bincount(mag_slice, minlength=n_slices)
+
+        # a row is the sum of its window's slices
+        kde_ys = np.array([slice_density[i:i + slices_per_window].sum(axis=0) for i in range(len(mag_grid))])
+        row_counts = np.array([slice_counts[i:i + slices_per_window].sum() for i in range(len(mag_grid))])
+        kde_ys[row_counts < min_per_row] = np.nan
         if monotone_from is not None:
             kde_ys = widen_faint_rows(kde_ys, mag_grid, dmag_grid, monotone_from)
         envelopes[band] = Envelope_KDE(mag_grid, dmag_grid, kde_ys)
+    return envelopes
+
+
+def fit_envelopes(src: pd.DataFrame, bands: Dict[str, np.ndarray], cuts: Cuts = Cuts()) -> Dict[str, Dict[str, Envelope_KDE]]:
+    """The envelopes per morphology and band, fit to the rows of `bands` per band: each morphology's own sample,
+    clipped on its own (`envelope_clip_mad`)."""
+    object_morphology = morphology(src)
+    envelopes = {}
+    for m in MORPHOLOGIES:
+        sample = {b: bands[b] & (object_morphology == m) for b in BANDS}
+        if cuts.envelope_clip_mad is not None:
+            sample = clip_envelope_sample(src, sample, cuts.envelope_clip_mad)
+        envelopes[m] = kde_envelopes(envelope_tables(src, sample))
     return envelopes
 
 
@@ -231,4 +268,4 @@ def annotate_sigma(src: pd.DataFrame, envelopes: Dict[str, Dict[str, Envelope_KD
         sigma = np.where(against_ps1_limit, np.minimum(sigma, 0.0), np.where(against_ztf_limit, np.maximum(sigma, 0.0), sigma))   # NaN stays NaN
         sigma[cat < 0] = np.nan
         cols.update({f'{b}_dmag': dmag, f'{b}_sigma': sigma})
-    return _attach(src, cols)
+    return attach_columns(src, cols)

@@ -49,7 +49,7 @@ def test_the_compiled_loop_reproduces_the_reference_functions(frame):
 def test_kron_photometry_runs_a_subset_and_reports_the_rest_unmeasured(frame):
     which = np.zeros(len(frame.x), bool); which[:5] = True
     out = kron.kron_photometry(frame, which)
-    assert len(out) == len(frame.x) and np.isfinite(out['mag'].values[:5]).any() and out['flag'].values[5:].tolist() == [-1] * (len(frame.x) - 5)
+    assert len(out) == len(frame.x) and np.isfinite(out['mag'].values[:5]).any() and (out['flag'].values[5:] & kron.FLAG_NOT_ATTEMPTED > 0).all() and not (out['flag'].values[:5] & kron.FLAG_NOT_ATTEMPTED).any()
     assert np.isnan(out['mag'].values[5:]).all()
 
 
@@ -87,6 +87,20 @@ def test_the_segmentation_absorbs_non_seeds_and_kron_skips_them(galaxy_and_peaks
     kron.moment_floor(fr, np.full(3, 100.0), blended=fr.culled)
     out = kron.kron_photometry(fr)
     assert np.isfinite(out.mag[0]) and np.isfinite(out.mag[2]) and np.isnan(out.mag[1]) and list(out.culled) == [False, True, False]
+    assert out.flag[1] == kron.FLAG_ABSORBED and not out.flag[0] & kron.FLAG_NO_KRON and not out.flag[2] & kron.FLAG_NO_KRON
+    assert not (out.flag.values & (kron.FLAG_STAR_BASIN | kron.FLAG_SHARED_BASIN | kron.FLAG_NO_BASIN | kron.FLAG_OFF_IMAGE)).any()
+
+
+def test_the_flag_says_what_each_source_is_on_the_image(galaxy_and_peaks):
+    im, ra, dec = galaxy_and_peaks
+    w = im.wcs                                                     # the galaxy twice (one pixel), the star, blank sky, off the image
+    xra, xdec = w.pixel_to_world_values(np.array([100.0, 100.0, 40.0, 160.0, 500.0]), np.array([100.0, 100.0, 40.0, 30.0, 500.0]))
+    fr = kron.prepare(im, xra, xdec, seeds=np.array([True, True, True, False, False]))
+    kron.moment_floor(fr, np.array([100.0, 100.0, 100.0, 0.0, 0.0]))
+    flag = kron.kron_photometry(fr).flag.values
+    special = kron.FLAG_NOT_ATTEMPTED | kron.FLAG_ABSORBED | kron.FLAG_STAR_BASIN | kron.FLAG_SHARED_BASIN | kron.FLAG_NO_BASIN | kron.FLAG_OFF_IMAGE
+    assert (flag & special).tolist() == [kron.FLAG_SHARED_BASIN, kron.FLAG_SHARED_BASIN, 0, kron.FLAG_NO_BASIN, kron.FLAG_OFF_IMAGE]
+    assert kron.flag_names(flag[4]) == ['FLAG_OFF_IMAGE'] and all(getattr(kron, name) == bit for bit, (name, _) in kron.FLAG_MEANINGS.items())
 
 
 def test_a_bright_star_core_seeds_its_own_basin(galaxy_and_peaks):
@@ -96,6 +110,9 @@ def test_a_bright_star_core_seeds_its_own_basin(galaxy_and_peaks):
     fr = kron.prepare(_image(data, im.wcs), ra, dec, seeds=np.array([False, False, True]), stars=star)
     x, y = int(round(fr.x[1])), int(round(fr.y[1]))
     assert fr.segmap[y, x] == len(ra) + 1 and fr.culled[1]                  # the bump drains into the star's basin
+    kron.moment_floor(fr, np.array([0.0, 0.0, 100.0]))
+    flag = kron.kron_photometry(fr).flag.values
+    assert flag[1] == kron.FLAG_ABSORBED | kron.FLAG_STAR_BASIN and not flag[2] & (kron.FLAG_STAR_BASIN | kron.FLAG_NO_KRON)
 
 
 def test_the_window_limit_factor_scales_with_the_pixel_from_the_ps1_stack_value():

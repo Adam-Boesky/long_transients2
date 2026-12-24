@@ -1,14 +1,14 @@
-"""Forced ZTF photometry of the in_pstarr candidates and their re-judging (`rejudge_forced`).
+"""Forced ZTF photometry of the in_pstarr candidates: which bands are fit (`forced_targets`) and how a fit enters the
+table (`apply_forced`). The step itself is `Filtering.filter_field.rejudge_forced`.
 """
-from typing import Dict, Optional
+from typing import Dict
 
 import numpy as np
 import pandas as pd
 
 from Extracting.ps1_stack import BANDS
-from Filtering.filters import (CATALOG, SIGMA_BOUNDARY, annotate_outcomes, assign_catalogs, _attach, cut_bands, Cuts,
-    floor_err, floor_snr, judge_bands, quality_waterfall, ztf_detected, ztf_forced)
-from Filtering.envelope import annotate_sigma
+from Filtering.filters import floor_err, floor_snr, ztf_detected
+
 
 def forced_targets(src: pd.DataFrame, rows: np.ndarray) -> Dict[str, np.ndarray]:
     """Per band, the `rows` where a forced ZTF fit can test the limit: PS1 compared against the ZTF limit and ZTF
@@ -32,61 +32,4 @@ def apply_forced(src: pd.DataFrame, phot: pd.DataFrame) -> pd.DataFrame:
     return src
 
 
-FORCED_BRIGHTER_STEP = f'forced ZTF flux not brighter than PS1 by > {SIGMA_BOUNDARY:.0f}σ'
-
-
-def forced_brighter(src: pd.DataFrame) -> np.ndarray:
-    """Objects a forced ZTF flux makes brighter than PS1 by more than SIGMA_BOUNDARY in some band, at any S/N. ZTF's
-    catalog has nothing there, so the flux is a neighbour's light and not a brightening: the object is dropped."""
-    return np.logical_or.reduce([ztf_forced(src, b) & (src[f'{b}_sigma'].values < -SIGMA_BOUNDARY) for b in BANDS])
-
-
 FORCED_COLS = ('flux', 'flux_err', 'snr', 'chi', 'nearest_arcsec', 'corr')     # of `forced_ztf`, stored as `{b}_ztf_forced_<name>`; the magnitude goes in `{b}_ztf_psf` (`apply_forced`)
-
-
-def rejudge_forced(field_id: int, src: pd.DataFrame, candidates: Dict[str, pd.DataFrame], envelopes,
-                   cuts: Cuts = Cuts(), data_dir: Optional[str] = None, n_jobs: Optional[int] = None):
-    """Step 8: forced ZTF photometry of the in_pstarr candidates (`Extracting.psf.forced_ztf`), each then re-sorted
-    (`assign_catalogs`) and re-judged (`cut_bands`, `judge_bands`) with the field's envelopes and morphology unchanged.
-    Returns (src, candidates, phot): `src` with the fit columns and the re-judged rows' new catalog and `outcome`
-    (prefixed 'forced ZTF: '); `candidates` with the in_pstarr rows replaced by the survivors."""
-    from Extracting.psf import forced_ztf
-    rows = np.zeros(len(src), bool); rows[src.index.get_indexer(candidates['in_pstarr'].index)] = True
-    targets = forced_targets(src, rows)
-    phot = forced_ztf(field_id, src, targets, data_dir, n_jobs)
-    cols = {}
-    for b in BANDS:
-        p = phot[phot.band == b].reindex(src.index)
-        for c in FORCED_COLS:
-            cols[f'{b}_ztf_forced_{c}'] = p[c].values
-    src = _attach(src, cols)
-    sub = apply_forced(src[rows], phot)
-    sub = annotate_sigma(assign_catalogs(sub, cuts, point=sub.point_source.values), envelopes)   # a forced PSF magnitude must not change the morphology
-    wfs = {'all': quality_waterfall(sub, cuts)}
-    new = {}
-    for c in CATALOG:
-        wf, reach = cut_bands(sub, c, cuts)
-        reach = {b: reach[b] & ~forced_brighter(sub) for b in BANDS}
-        wf.add(FORCED_BRIGHTER_STEP, reach, 'confident')
-        new[wf.catalog] = judge_bands(sub, wf, reach, cuts); wfs[wf.catalog] = wf
-    sub = annotate_outcomes(sub, wfs, new)
-    sub['outcome'] = pd.Categorical('forced ZTF: ' + sub.outcome.astype(str))
-    keep = [c for c in sub.columns if c in src.columns]
-    src = src.copy()
-    for c in keep:                                                         # categoricals: widen before writing the new labels in
-        if isinstance(src[c].dtype, pd.CategoricalDtype):
-            src[c] = src[c].astype(object)
-        src.loc[sub.index, c] = sub[c].values
-    for b in BANDS:
-        src[f'{b}_ztf_forced'] = False
-        src.loc[sub.index, f'{b}_ztf_forced'] = sub[f'{b}_ztf_forced'].values
-    for c in [f'{b}_dropped_by' for b in BANDS] + ['outcome']:
-        src[c] = pd.Categorical(src[c])
-    out = {name: cand for name, cand in candidates.items()}
-    out['in_pstarr'] = candidates['in_pstarr'].iloc[:0]
-    for name, cand in new.items():
-        cand = src.loc[cand.index].assign(catalog=name, n_big_dmag_bands=cand.n_big_dmag_bands.values)
-        out[name] = pd.concat([out[name], cand]) if len(cand) else out[name]
-    for name in out:                                                       # every candidate table carries the forced columns
-        out[name] = src.loc[out[name].index].assign(catalog=name, n_big_dmag_bands=out[name].n_big_dmag_bands.values)
-    return src, out, phot

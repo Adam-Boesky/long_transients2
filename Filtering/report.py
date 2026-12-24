@@ -1,5 +1,5 @@
-"""What a run did, as per-check count tables (`quality_table`, `sort_table`, `catalog_table`,
-`significant_bands_table`) and flowcharts.
+"""What a run did, as count tables (`quality_table`, `sort_table`, `significant_bands_table`) and flowcharts; the
+counts after every step of the filter are `Filtering.tally.Tally.table`.
 """
 from typing import Dict, List, Optional, Tuple
 
@@ -9,9 +9,8 @@ from matplotlib.font_manager import FontProperties
 from matplotlib.textpath import TextPath
 
 from Extracting.ps1_stack import BANDS
-from Filtering.filters import (CATALOG, KEPT, NOT_COMPARABLE, SNR_MIN, branch_band_checks, comparison, Cuts,
-    interesting_checks, population_checks, ps1_checks, real_checks, ztf_checks, ztf_forced)
-from Filtering.forced import FORCED_BRIGHTER_STEP, forced_brighter
+from Filtering.filters import CATALOG, NOT_COMPARABLE, SNR_MIN, comparison, Cuts, ps1_checks, ztf_checks
+from Filtering.tally import KEPT
 
 SURVEY_CHECKS = {'ztf': lambda src, b, cuts: ztf_checks(src, b, src.point_source.values, cuts),
                  'ps1': lambda src, b, cuts: ps1_checks(src, b, src.point_source.values, cuts)}
@@ -38,30 +37,6 @@ def quality_table(src: pd.DataFrame, survey: str, cuts: Cuts = Cuts()) -> pd.Dat
     on its own; indexed by (band, check)."""
     start = np.ones(len(src), bool)
     return pd.concat({b: check_table(SURVEY_CHECKS[survey](src, b, cuts), start) for b in BANDS}, names=['band', 'check'])
-
-
-def catalog_checks(src: pd.DataFrame, catalog: int, cuts: Cuts = Cuts()) -> List[Tuple[str, np.ndarray]]:
-    """A catalog's chain after the sort as object-wide (label, passes) checks, in pipeline order: `real_checks`, each of
-    `branch_band_checks` as '>= 2 compared bands still pass', `population_checks`, FORCED_BRIGHTER_STEP (once forced
-    fits exist) and `interesting_checks`. Passing all of them is being a candidate."""
-    checks = real_checks(src, catalog, cuts)
-    m = {b: src[f'{b}_cat'].values >= 0 for b in BANDS}
-    for label, ok in branch_band_checks(src, catalog, cuts):
-        m = {b: m[b] & ok[b] for b in BANDS}
-        checks.append((label, sum(m[b].astype(int) for b in BANDS) >= 2))
-    checks += population_checks(src)
-    if not all(f'{b}_sigma' in src for b in BANDS):
-        return checks
-    if any(ztf_forced(src, b).any() for b in BANDS):
-        checks.append((FORCED_BRIGHTER_STEP, ~forced_brighter(src)))
-    return checks + interesting_checks(src, m)
-
-
-def catalog_table(src: pd.DataFrame, cuts: Cuts = Cuts()) -> pd.DataFrame:
-    """`check_table` of `catalog_checks` per catalog over the objects sorted into it; indexed by (catalog, check). The
-    optional `snr_keep` step is not included."""
-    return pd.concat({name: check_table(catalog_checks(src, k, cuts), src.catalog.values == k) for k, name in CATALOG.items()},
-                     names=['catalog', 'check'])
 
 
 def sort_table(src: pd.DataFrame) -> pd.DataFrame:
@@ -159,24 +134,24 @@ def quality_flowchart(src: pd.DataFrame, survey: str, cuts: Cuts = Cuts(), table
     return _flowchart(f'{SURVEY_NAME[survey]} quality\nobjects {n:,}', steps, (f'SNR >= {SNR_MIN:g}', '\n'.join(det)))
 
 
-def catalog_flowchart(src: pd.DataFrame, cuts: Cuts = Cuts(), table: Optional[pd.DataFrame] = None):
-    """The catalogs' object-wide checks after the sort as one flowchart: the objects sorted into each catalog, then
-    each check with in_both, in_ztf, in_pstarr (Pass: passing it and every earlier check; Fraction: of the
-    objects sorted into the catalog; a dash where the catalog has no such check)."""
-    table = catalog_table(src, cuts) if table is None else table
+def catalog_flowchart(steps: pd.DataFrame):
+    """The catalogs' steps after the sort as one flowchart, from a step table (`Tally.table`, or `steps.csv` summed
+    over fields): the objects sorted into each catalog, then each step with in_both, in_ztf, in_pstarr (Pass: the
+    objects left after it; Fraction: of the objects sorted into the catalog; a dash where the catalog has no such
+    step)."""
     names = list(CATALOG.values())
-    start = {name: int((src.catalog.values == k).sum()) for k, name in CATALOG.items()}
-    order: List[str] = []                                   # every catalog's checks, in chain order
+    left = {name: steps[steps.catalog == name].set_index('step').objects for name in names}      # step -> objects left, in chain order
+    start = {name: int(left[name].iloc[0]) for name in names}                                     # the 'sorted into' row
+    order: List[str] = []                                   # every catalog's steps, in chain order
     for name in names:
-        own = list(table.loc[name].index)
-        for i, c in enumerate(own):
-            if c not in order:
-                prev = [x for x in own[:i] if x in order]
-                order.insert(order.index(prev[-1]) + 1 if prev else 0, c)
-    def row(name, c):
-        if c not in table.loc[name].index:
+        own = list(left[name].index[1:])
+        for i, step in enumerate(own):
+            if step not in order:
+                earlier = [x for x in own[:i] if x in order]
+                order.insert(order.index(earlier[-1]) + 1 if earlier else 0, step)
+    def row(name, step):
+        if step not in left[name].index:
             return (name, None, None)
-        after = int(table.loc[(name, c), 'after'])
-        return (name, after, after / max(start[name], 1))
-    steps = [(c, _rows_text([row(name, c) for name in names])) for c in order]
-    return _flowchart('sorted into catalogs\n' + _rows_text([(name, start[name], 1.0) for name in names]), steps)
+        return (name, int(left[name][step]), left[name][step] / max(start[name], 1))
+    boxes = [(step, _rows_text([row(name, step) for name in names])) for step in order]
+    return _flowchart('sorted into catalogs\n' + _rows_text([(name, start[name], 1.0) for name in names]), boxes)

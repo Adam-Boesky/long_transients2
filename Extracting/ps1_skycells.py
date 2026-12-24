@@ -227,9 +227,10 @@ def catalog_missing(ra: np.ndarray, dec: np.ndarray) -> np.ndarray:
     return out
 
 
-def position_columns(ra: np.ndarray, dec: np.ndarray, has_ps1: np.ndarray) -> dict:
-    """PS1's tessellation at each position, for the merged table: `ps1_pos_projcell`, `ps1_pos_skycell` (`skycell_of`: the
+def annotate_skycells(merged):
+    """Adds PS1's tessellation at each row of the merged table: `ps1_pos_projcell`, `ps1_pos_skycell` (`skycell_of`: the
     stack a band with no PS1 row is judged in) and `ps1_catalog_missing` (no PS1 object, and DR2 has no catalog there
     at all: `catalog_missing`, so the absence says nothing)."""
+    ra, dec = merged.ra.values, merged.dec.values
     proj, cell = skycell_of(ra, dec)
-    return {'ps1_pos_projcell': proj, 'ps1_pos_skycell': cell, 'ps1_catalog_missing': ~np.asarray(has_ps1, bool) & catalog_missing(ra, dec)}
+    return merged.assign(ps1_pos_projcell=proj, ps1_pos_skycell=cell, ps1_catalog_missing=(merged.ps1_idx.values < 0) & catalog_missing(ra, dec))

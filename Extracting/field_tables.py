@@ -3,12 +3,13 @@
   1. per band: each quadrant's DAOPhot catalog, concatenated and deduplicated in the overlaps (`field_band`);
   2. the bands merged into ZTF objects by mutual nearest neighbour at MATCH_ARCSEC (`merge_bands`), the detections
      the peak culling keeps first (`cull_detections`);
-  3. the PS1 stack catalog over the field (`ps1_field`) and PS1's coverage around every object (`ps1_neighbourhood`);
+  3. the PS1 stack catalog over the field (`ps1_field`) and PS1's coverage around every object (`annotate_ps1_coverage`);
   4. objects matched to PS1 at MATCH_ARCSEC, the culling-kept objects first (`match_ps1`);
   5. Kron photometry on the ZTF images, per quadrant and band (`kron_pass`); every radius is measured on the ZTF
      image, never taken from PS1;
-  6. the merged table: every ZTF object with its match, then every unmatched PS1 object (`merge_tables`), with PS1's
-     tessellation at each position (`ps1_skycells.position_columns`) and the bright-star masks it lies in
+  6. the merged table (`merge_tables`): one row per ZTF object, carrying its PS1 match's columns if it has one, then
+     one row per unmatched PS1 object. Two lookups at every row's position are added as columns: the PS1 skycell it
+     falls on (`ps1_skycells.annotate_skycells`) and whether it lies in a bright star's mask
      (`bright_stars.annotate_bright_stars`);
   7. each reference image's ePSF, from the merged table's clean, isolated point sources (`epsf.build_epsfs`), and
      from it the image's blend grid (`blend.build_blend_grids`).
@@ -18,7 +19,6 @@ bright stars: they seed their own basins and mask the objects around them), this
 """
 import argparse
 import os
-import warnings
 from typing import Dict, Iterable, Optional, Sequence, Tuple
 
 import numpy as np
@@ -30,42 +30,26 @@ from .blend import build_blend_grids
 from .epsf import build_epsfs, psf_stars
 from .bright_stars import annotate_bright_stars, bright_star_table
 from .ps1_stack import BANDS
-from .utils import chord, chord_to_arcsec, sky_xyz
+from .utils import attach_columns, chord, chord_to_arcsec, sky_xyz
 from .ztf_objects import (DEPTH_COLS, MATCH_ARCSEC, field_band, field_dir, field_quadrants, merge_bands,
     mutual_nearest, _quadrant_sky_grid, ztf_coverage)
 from .ztf_kron import cull_detections, kept_objects, kron_pass
 
 PS1_COVERAGE_ARCMIN = 1.0          # PS1's band-b stack reaches a position if it measured some object in b this close (the old pipeline's 1' rule)
-NFRAMES_NEIGHBOURS, NFRAMES_MAX_ARCSEC = 5, 60.0   # PS1 stack frames at a position: median nFrames of its nearest PS1 objects
 
 
 # ----------------------------------------------------------------------------------------------- PS1
 
-def ps1_neighbourhood(ra: np.ndarray, dec: np.ndarray, ps1: pd.DataFrame) -> pd.DataFrame:
-    """PS1's coverage at each position, per band: `{b}_ps1_covered` (a PS1 object measured in b within
-    PS1_COVERAGE_ARCMIN) and `{b}_ps1_nframes_local` (median `{b}nFrames` of the NFRAMES_NEIGHBOURS nearest PS1
-    objects with a frame, within NFRAMES_MAX_ARCSEC; NaN if none). Pass the untrimmed partition catalog, so positions
-    at the field's edge see their neighbours."""
-    pos = sky_xyz(ra, dec)
+def annotate_ps1_coverage(ztf: pd.DataFrame, ps1: pd.DataFrame) -> pd.DataFrame:
+    """Adds PS1's coverage at each ZTF object, per band: `{b}_ps1_covered` (a PS1 object measured in b within
+    PS1_COVERAGE_ARCMIN). Pass the untrimmed partition catalog, so objects at the field's edge see their neighbours."""
+    pos, p = sky_xyz(ztf.ra.values, ztf.dec.values), sky_xyz(ps1.ra.values, ps1.dec.values)
     out = {}
     for b in BANDS:
-        flux, err, frames = ps1[f'{b}PSFFlux'].values, ps1[f'{b}PSFFluxErr'].values, ps1_stack.count(ps1[f'{b}nFrames'].values)
-        meas = np.isfinite(flux) & (err > 0)
-        p = sky_xyz(ps1.ra.values, ps1.dec.values)
+        meas = np.isfinite(ps1[f'{b}PSFFlux'].values) & (ps1[f'{b}PSFFluxErr'].values > 0)
         out[f'{b}_ps1_covered'] = (np.isfinite(cKDTree(p[meas]).query(pos, k=1, distance_upper_bound=chord(PS1_COVERAGE_ARCMIN * 60))[0])
                                    if meas.any() else np.zeros(len(pos), bool))
-        ok = frames >= 1
-        local = np.full(len(pos), np.nan)
-        if ok.any():
-            k = min(NFRAMES_NEIGHBOURS, int(ok.sum()))
-            d, i = cKDTree(p[ok]).query(pos, k=k, distance_upper_bound=chord(NFRAMES_MAX_ARCSEC))
-            d, i = d.reshape(len(pos), -1), i.reshape(len(pos), -1)
-            vals = np.where(np.isfinite(d), frames[ok][np.clip(i, 0, ok.sum() - 1)], np.nan)
-            with warnings.catch_warnings():                                     # a position with no neighbour is an all-NaN row
-                warnings.simplefilter('ignore', RuntimeWarning)
-                local = np.nanmedian(vals, axis=1)
-        out[f'{b}_ps1_nframes_local'] = local.astype(np.float32)
-    return pd.DataFrame(out)
+    return attach_columns(ztf, out)
 
 
 def ps1_partitions(field: int, quadrants: Iterable[Tuple[int, int]], data_dir: Optional[str] = None, stack: Optional[str] = None) -> pd.DataFrame:
@@ -79,16 +63,14 @@ def ps1_field(field: int, quadrants: Iterable[Tuple[int, int]], data_dir: Option
               stack: Optional[str] = None, n_jobs: int = 1, full: Optional[pd.DataFrame] = None,
               cov: Optional[pd.DataFrame] = None) -> Tuple[pd.DataFrame, pd.DataFrame]:
     """The field's PS1 objects: the cleaned stack catalog of its partitions (`ps1_partitions`, or `full`), restricted to
-    objects inside some image, with `ztf_coverage` (`cov`, if already computed) and `{b}_nframes_local`. Objects on
+    objects inside some image, with `ztf_coverage` (`cov`, if already computed). Objects on
     masked pixels stay, as possible counterparts. Returns (the field's objects, the untrimmed partition catalog)."""
     quadrants = list(quadrants)
     if full is None:
         full = ps1_partitions(field, quadrants, data_dir, stack)
     if cov is None:
         cov = ztf_coverage(full.ra.to_numpy(), full.dec.to_numpy(), field, quadrants, data_dir, n_jobs)
-    near = ps1_neighbourhood(full.ra.to_numpy(), full.dec.to_numpy(), full)
-    near = near[[f'{b}_ps1_nframes_local' for b in BANDS]].rename(columns=lambda c: c.replace('_ps1_', '_'))
-    cat = pd.concat([full, cov.drop(columns='on_image'), near], axis=1)
+    cat = pd.concat([full, cov.drop(columns='on_image')], axis=1)
     return cat[cov.on_image.values].sort_values('PanSTARR_ID').reset_index(drop=True), full
 
 
@@ -101,7 +83,7 @@ def _julian_year(mjd: np.ndarray) -> np.ndarray:
 PS1_ENTRY_COLS = ('ra', 'dec', 'objid', 'qualityFlag', 'nStackDetections', 'nDetections', 'n_primary_rows', 'epoch')   # carried as ps1_{c} and {b}_ps1_{c}
 
 
-def merge_tables(bands: Dict[str, pd.DataFrame], obj: pd.DataFrame, ps1: pd.DataFrame, matches: pd.DataFrame,
+def merge_tables(bands: Dict[str, pd.DataFrame], ztf: pd.DataFrame, ps1: pd.DataFrame, matches: pd.DataFrame,
                  kept: np.ndarray, seeded: Optional[Dict[str, pd.DataFrame]] = None) -> pd.DataFrame:
     """One row per object: every ZTF object with its PS1 match, then every PS1 object no ZTF object draws on. Values are
     as measured (no error floor). Columns: docs/object_columns.md.
@@ -116,13 +98,13 @@ def merge_tables(bands: Dict[str, pd.DataFrame], obj: pd.DataFrame, ps1: pd.Data
     Missing: -1 / NaN / 0; PS1's integer columns keep PS1's MISSING (read with `ps1_stack.flag_set` /
     `ps1_stack.count`). `ztf_own_peak`: the object matches PS1 or the culling kept it (`kept`). `ps1_epoch`: Julian
     year of the PS1 position."""
-    obj_ps1 = np.full(len(obj), -1); obj_ps1[matches.ztf_obj.values] = matches.ps1.values
-    sep = np.full(len(obj), np.nan); sep[matches.ztf_obj.values] = matches.sep_arcsec.values
+    obj_ps1 = np.full(len(ztf), -1); obj_ps1[matches.ztf_obj.values] = matches.ps1.values
+    sep = np.full(len(ztf), np.nan); sep[matches.ztf_obj.values] = matches.sep_arcsec.values
     used = np.zeros(len(ps1), bool); used[matches.ps1.values] = True
     for b in BANDS:
         used[matches[f'{b}_ps1'].values[matches[f'{b}_ps1'].values >= 0]] = True
     ps1_only = np.flatnonzero(~used)
-    n_z, n_p = len(obj), len(ps1_only)
+    n_z, n_p = len(ztf), len(ps1_only)
     ps1_idx = np.concatenate([obj_ps1, ps1_only])
     has_ps1 = ps1_idx >= 0
     pi = np.where(has_ps1, ps1_idx, 0)
@@ -138,8 +120,8 @@ def merge_tables(bands: Dict[str, pd.DataFrame], obj: pd.DataFrame, ps1: pd.Data
     }
     assert tuple(entry) == PS1_ENTRY_COLS
     cols = {
-        'ra': np.concatenate([obj.ra.values, ps1.ra.values[ps1_only]]),
-        'dec': np.concatenate([obj.dec.values, ps1.dec.values[ps1_only]]),
+        'ra': np.concatenate([ztf.ra.values, ps1.ra.values[ps1_only]]),
+        'dec': np.concatenate([ztf.dec.values, ps1.dec.values[ps1_only]]),
         'ztf_idx': np.concatenate([np.arange(n_z), np.full(n_p, -1)]),
         'ps1_idx': ps1_idx,
         'match_sep_arcsec': np.concatenate([sep, np.full(n_p, np.nan)]).astype(np.float32),
@@ -148,28 +130,28 @@ def merge_tables(bands: Dict[str, pd.DataFrame], obj: pd.DataFrame, ps1: pd.Data
     }
     nan_p = np.full(n_p, np.nan)
     for b in BANDS:
-        cat = bands[b]; zi = obj[f'{b}_idx'].values; det = zi >= 0
+        cat = bands[b]; zi = ztf[f'{b}_idx'].values; det = zi >= 0
         take = lambda col: np.concatenate([np.where(det, cat[col].values[np.clip(zi, 0, None)], np.nan), nan_p])
-        sk = {c: np.full(n_z, np.nan) for c in ('zkron', 'zkron_err', 'zkron_masked', 'zkron_rap', 'zkron_basin_px')}   # the seeded Kron, by object
+        sk = {c: np.full(n_z, np.nan) for c in ('kron_mag', 'kron_magerr', 'kron_masked_frac', 'kron_aperture_arcsec', 'kron_basin_px')}   # the seeded Kron, by object
         if seeded is not None and len(seeded.get(b, ())):
             for c in sk:
                 sk[c][seeded[b].index.values] = seeded[b][c].values.astype(float)
         kron_col = lambda col: np.concatenate([np.where(det, cat[col].values[np.clip(zi, 0, None)], sk[col]), nan_p])
         image = lambda col, obj_col, dtype: np.concatenate([
-            np.where(det, cat[col].values[np.clip(zi, 0, None)], obj[obj_col].values), ps1[obj_col].values[ps1_only]]).astype(dtype)
+            np.where(det, cat[col].values[np.clip(zi, 0, None)], ztf[obj_col].values), ps1[obj_col].values[ps1_only]]).astype(dtype)
         cols.update({
             f'{b}_ccd': image('ccd', f'{b}_ccd', np.int16), f'{b}_qid': image('qid', f'{b}_qid', np.int8),
-            f'{b}_ztf_covered': np.concatenate([obj[f'{b}_covered'].values, ps1[f'{b}_covered'].values[ps1_only]]),
+            f'{b}_ztf_covered': np.concatenate([ztf[f'{b}_covered'].values, ps1[f'{b}_covered'].values[ps1_only]]),
             f'{b}_ztf_nan_dist': image('nan_dist_px', f'{b}_nan_dist_px', np.float32),
             **{f'{b}_ztf_{c}': image(c, f'{b}_{c}', np.float32) for c in DEPTH_COLS},
             f'{b}_ztf_psf': take('mag'), f'{b}_ztf_psf_err': take('magerr'), f'{b}_ztf_snr': take('snr'),
             f'{b}_ztf_sharp': take('sharp').astype(np.float32), f'{b}_ztf_chi': take('chi').astype(np.float32),
             f'{b}_ztf_sky': take('sky').astype(np.float32),
             f'{b}_ztf_flags': np.nan_to_num(take('flags'), nan=0).astype(np.int16),
-            f'{b}_ztf_kron': kron_col('zkron'), f'{b}_ztf_kron_err': kron_col('zkron_err'),
-            f'{b}_ztf_kron_masked': kron_col('zkron_masked').astype(np.float32), f'{b}_ztf_kron_rap': kron_col('zkron_rap').astype(np.float32),
-            f'{b}_ztf_basin_px': kron_col('zkron_basin_px').astype(np.float32),
-            f'{b}_ztf_kron_seeded': np.concatenate([~det & np.isfinite(sk['zkron']), np.zeros(n_p, bool)]),
+            f'{b}_ztf_kron': kron_col('kron_mag'), f'{b}_ztf_kron_err': kron_col('kron_magerr'),
+            f'{b}_ztf_kron_masked': kron_col('kron_masked_frac').astype(np.float32), f'{b}_ztf_kron_rap': kron_col('kron_aperture_arcsec').astype(np.float32),
+            f'{b}_ztf_basin_px': kron_col('kron_basin_px').astype(np.float32),
+            f'{b}_ztf_kron_seeded': np.concatenate([~det & np.isfinite(sk['kron_mag']), np.zeros(n_p, bool)]),
         })
         band_ps1 = np.full(n_z, -1); band_ps1[matches.ztf_obj.values] = matches[f'{b}_ps1'].values
         pb = np.concatenate([band_ps1, ps1_only])                         # the PS1 row band b comes from; a PS1-only object: its own
@@ -190,8 +172,7 @@ def merge_tables(bands: Dict[str, pd.DataFrame], obj: pd.DataFrame, ps1: pd.Data
         cols[f'{b}_ps1_projcell'] = from_ps1(ps1[f'{b}_projcell'].fillna(-1).values.astype(np.int32), -1)
         cols[f'{b}_ps1_skycell'] = from_ps1(ps1[f'{b}_skycell'].fillna(-1).values.astype(np.int16), -1)
         cols[f'{b}_ps1_nFrames'] = from_ps1(ps1[f'{b}nFrames'].values.astype(float), np.nan).astype(np.float32)
-        cols[f'{b}_ps1_nframes_local'] = np.concatenate([obj[f'{b}_ps1_nframes_local'].values, ps1[f'{b}_nframes_local'].values[ps1_only]]).astype(np.float32)
-        cols[f'{b}_ps1_covered'] = np.concatenate([obj[f'{b}_ps1_covered'].values, np.ones(n_p, bool)])   # a PS1 object: PS1 reaches it
+        cols[f'{b}_ps1_covered'] = np.concatenate([ztf[f'{b}_ps1_covered'].values, np.ones(n_p, bool)])   # a PS1 object: PS1 reaches it
     cols['nearest_other_arcsec'] = nearest_other(pd.DataFrame({c: cols[c] for c in ('ra', 'dec', 'ztf_idx', 'ps1_idx', 'ps1_ra', 'ps1_dec')}))
     return pd.DataFrame(cols, copy=False)
 
@@ -224,7 +205,7 @@ def _match_rounds(ra, dec, rounds, pra, pdec, radius_arcsec: float) -> Tuple[np.
     return idx, sep
 
 
-def match_ps1(bands: Dict[str, pd.DataFrame], obj: pd.DataFrame, ps1: pd.DataFrame, radius_arcsec: float = MATCH_ARCSEC,
+def match_ps1(bands: Dict[str, pd.DataFrame], ztf: pd.DataFrame, ps1: pd.DataFrame, radius_arcsec: float = MATCH_ARCSEC,
               kept: Optional[np.ndarray] = None) -> pd.DataFrame:
     """The ZTF-PS1 match, one row per matched ZTF object: `ztf_obj`, `ps1` (its PS1 row), `sep_arcsec`, and `{b}_ps1`
     (the PS1 row band b's values come from, -1 if none).
@@ -236,12 +217,12 @@ def match_ps1(bands: Dict[str, pd.DataFrame], obj: pd.DataFrame, ps1: pd.DataFra
     The object's PS1 row is the one matched in the most bands (nearest on a tie). A band with no match takes that
     row's values, unless the row's detection there is matched to another ZTF object. An object matched in no band
     falls back to the PS1 rows with no g, r, i detection."""
-    n = len(obj); kept = np.ones(n, bool) if kept is None else np.asarray(kept, bool)
+    n = len(ztf); kept = np.ones(n, bool) if kept is None else np.asarray(kept, bool)
     detected = {b: ps1[f'{b}_detected'].values.astype(bool) for b in BANDS}
     row = np.full((n, len(BANDS)), -1); sep = np.full((n, len(BANDS)), np.nan)
     for k, b in enumerate(BANDS):
-        zi = obj[f'{b}_idx'].values; has = zi >= 0
-        ra, dec = obj.ra.values.copy(), obj.dec.values.copy()
+        zi = ztf[f'{b}_idx'].values; has = zi >= 0
+        ra, dec = ztf.ra.values.copy(), ztf.dec.values.copy()
         ra[has], dec[has] = bands[b].ra.values[zi[has]], bands[b].dec.values[zi[has]]
         det = np.flatnonzero(detected[b])
         rounds = [np.flatnonzero(m) for m in (has & kept, has & ~kept, ~has & kept, ~has & ~kept)]
@@ -252,7 +233,7 @@ def match_ps1(bands: Dict[str, pd.DataFrame], obj: pd.DataFrame, ps1: pd.DataFra
     main, main_sep = row[np.arange(n), best].copy(), sep[np.arange(n), best].copy()   # -1 where no band matched
     forced_only = np.flatnonzero(~np.logical_or.reduce(list(detected.values())))
     none = main < 0
-    j, s = _match_rounds(obj.ra.values, obj.dec.values, [np.flatnonzero(none & kept), np.flatnonzero(none & ~kept)],
+    j, s = _match_rounds(ztf.ra.values, ztf.dec.values, [np.flatnonzero(none & kept), np.flatnonzero(none & ~kept)],
                          ps1.ra.values[forced_only], ps1.dec.values[forced_only], radius_arcsec)
     main[j >= 0] = forced_only[j[j >= 0]]; main_sep[j >= 0] = s[j >= 0]
     for k in range(len(BANDS)):                                # an unmatched band: the object's PS1 row, if no other object holds its detection
@@ -276,22 +257,21 @@ def build_field(field: int, quadrants: Sequence[Tuple[int, int]], data_dir: Opti
     bands = {b: field_band(field, quadrants, b, data_dir, n_jobs=n_jobs, overwrite=overwrite) for b in BANDS}
     stars = bright_star_table(field, pd.concat([bands[b][['ra', 'dec']] for b in BANDS]), data_dir)
     kept, kept_images = cull_detections(field, bands, stars, data_dir, n_jobs=n_jobs, overwrite=overwrite)
-    obj = merge_bands(bands, kept=kept)
-    full = ps1_partitions(field, quadrants, data_dir)
-    cov = ztf_coverage(np.r_[obj.ra.values, full.ra.values], np.r_[obj.dec.values, full.dec.values], field, quadrants, data_dir, n_jobs)   # one sweep over the images for both
-    obj = pd.concat([obj.reset_index(drop=True), cov.iloc[:len(obj)].drop(columns='on_image').reset_index(drop=True)], axis=1)
-    ps1, ps1_full = ps1_field(field, quadrants, data_dir, n_jobs=n_jobs, full=full, cov=cov.iloc[len(obj):].reset_index(drop=True))
-    obj = pd.concat([obj, ps1_neighbourhood(obj.ra.values, obj.dec.values, ps1_full)], axis=1)   # what PS1 has at each ZTF object
-    kept_obj = kept_objects(obj, kept)
-    matches = match_ps1(bands, obj, ps1, kept=kept_obj)
-    bands, seeded = kron_pass(field, bands, obj, matches, stars, kept, kept_images, data_dir, n_jobs=n_jobs, overwrite=overwrite)
+    ztf = merge_bands(bands, kept=kept)
+    ps1_full = ps1_partitions(field, quadrants, data_dir)
+    cov = ztf_coverage(np.r_[ztf.ra.values, ps1_full.ra.values], np.r_[ztf.dec.values, ps1_full.dec.values], field, quadrants, data_dir, n_jobs)   # one sweep over the images for both
+    ztf = pd.concat([ztf.reset_index(drop=True), cov.iloc[:len(ztf)].drop(columns='on_image').reset_index(drop=True)], axis=1)
+    ps1, _ = ps1_field(field, quadrants, data_dir, n_jobs=n_jobs, full=ps1_full, cov=cov.iloc[len(ztf):].reset_index(drop=True))
+    ztf = annotate_ps1_coverage(ztf, ps1_full)
+    kept_ztf = kept_objects(ztf, kept)
+    matches = match_ps1(bands, ztf, ps1, kept=kept_ztf)
+    bands, seeded = kron_pass(field, bands, ztf, matches, stars, kept, kept_images, data_dir, n_jobs=n_jobs, overwrite=overwrite)
     for b, cat in bands.items():
         cat.to_parquet(os.path.join(out, f'ztf_{b}.parquet'))
-    merged = merge_tables(bands, obj, ps1, matches, kept_obj, seeded)
-    for c, v in ps1_skycells.position_columns(merged.ra.values, merged.dec.values, merged.ps1_idx.values >= 0).items():
-        merged[c] = v
+    merged = merge_tables(bands, ztf, ps1, matches, kept_ztf, seeded)
+    merged = ps1_skycells.annotate_skycells(merged)
     merged = annotate_bright_stars(merged, stars)
-    obj.to_parquet(os.path.join(out, 'ztf.parquet'))
+    ztf.to_parquet(os.path.join(out, 'ztf.parquet'))
     ps1.to_parquet(os.path.join(out, 'ps1.parquet'))
     merged.to_parquet(os.path.join(out, 'merged.parquet'))
     build_epsfs(field, merged, psf_stars(merged), data_dir, n_jobs, overwrite)       # after the tables: an image short of stars raises
@@ -299,7 +279,7 @@ def build_field(field: int, quadrants: Sequence[Tuple[int, int]], data_dir: Opti
     for stale in ('ztf_objects.parquet', 'matches.parquet'):                           # the layout before merged.parquet
         if os.path.exists(os.path.join(out, stale)):
             os.remove(os.path.join(out, stale))
-    return bands, obj, ps1, merged
+    return bands, ztf, ps1, merged
 
 
 if __name__ == '__main__':                                 # python -m Extracting.field_tables 860 --n-jobs 8
@@ -311,6 +291,6 @@ if __name__ == '__main__':                                 # python -m Extractin
     a = ap.parse_args()
     quads = field_quadrants(a.field, a.data_dir)
     print(f'field {a.field}: {len(quads)} quadrants', flush=True)
-    bands, obj, ps1, merged = build_field(a.field, quads, a.data_dir, overwrite=a.overwrite, n_jobs=a.n_jobs)
-    print(f'done: ' + ', '.join(f'{b} {len(c):,}' for b, c in bands.items()) + f'; ZTF objects {len(obj):,}; PS1 {len(ps1):,}; '
+    bands, ztf, ps1, merged = build_field(a.field, quads, a.data_dir, overwrite=a.overwrite, n_jobs=a.n_jobs)
+    print(f'done: ' + ', '.join(f'{b} {len(c):,}' for b, c in bands.items()) + f'; ZTF objects {len(ztf):,}; PS1 {len(ps1):,}; '
           f'matched {int(((merged.ztf_idx >= 0) & (merged.ps1_idx >= 0)).sum()):,}; merged rows {len(merged):,}', flush=True)

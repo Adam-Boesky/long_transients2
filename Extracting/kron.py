@@ -91,7 +91,28 @@ SKY_NSTEP = 25              # sky-radius profile: log-spaced annuli from 4 sigma
 SKY_MIN_DR_ARCSEC = 0.5     # minimum annulus width (psphotRadialProfileWings.c MIN_DR = 2 PS1 px)
 SKY_NSIGMA = 1.0            # profile has reached the sky when its annular median is within this many sigma of zero (NSIGMA = 1.0)
 MAX_RADIUS_ARCSEC = 15.0    # cap on the windows and apertures measured here (psphot's stack recipe: EXT_FIT_MAX_RADIUS = 50 px = 12.5")
-FLAG_NO_RADIUS, FLAG_AT_FLOOR, FLAG_FAINT_CAP, FLAG_TRUNCATED, FLAG_NEGATIVE = 1, 2, 4, 8, 16   # NO_RADIUS: moment undefined, no Kron
+# `flag` bits: 1-16 say how the measurement went (`measure`), 32-1024 what the source is on this image (`kron_photometry`)
+FLAG_NO_RADIUS, FLAG_AT_FLOOR, FLAG_FAINT_CAP, FLAG_TRUNCATED, FLAG_NEGATIVE = 1, 2, 4, 8, 16
+FLAG_NOT_ATTEMPTED, FLAG_ABSORBED, FLAG_STAR_BASIN, FLAG_SHARED_BASIN, FLAG_NO_BASIN, FLAG_OFF_IMAGE = 32, 64, 128, 256, 512, 1024
+FLAG_NO_KRON = FLAG_NO_RADIUS | FLAG_NEGATIVE | FLAG_NOT_ATTEMPTED | FLAG_ABSORBED | FLAG_OFF_IMAGE   # any of these: no Kron magnitude
+FLAG_MEANINGS = {   # bit -> (name, meaning)
+    FLAG_NO_RADIUS: ('FLAG_NO_RADIUS', 'the first moment is undefined: no Kron'),
+    FLAG_AT_FLOOR: ('FLAG_AT_FLOOR', "radius raised to the image's floor (`moment_floor`)"),
+    FLAG_FAINT_CAP: ('FLAG_FAINT_CAP', 'faint peak: radius capped at the window'),
+    FLAG_TRUNCATED: ('FLAG_TRUNCATED', 'aperture cut at MAX_RADIUS_ARCSEC'),
+    FLAG_NEGATIVE: ('FLAG_NEGATIVE', 'flux <= 0: no magnitude'),
+    FLAG_NOT_ATTEMPTED: ('FLAG_NOT_ATTEMPTED', 'the caller did not ask for it (in the band tables: PSF S/N < SEED_SNR_MIN): no Kron'),
+    FLAG_ABSORBED: ('FLAG_ABSORBED', "not a seed, and inside another source's basin: no Kron"),
+    FLAG_STAR_BASIN: ('FLAG_STAR_BASIN', "the basin at its position is a bright star's core"),
+    FLAG_SHARED_BASIN: ('FLAG_SHARED_BASIN', "measured in a basin it owns with another source (a seed on the same pixel, or a star's core)"),
+    FLAG_NO_BASIN: ('FLAG_NO_BASIN', 'measured, but below the segmentation threshold: no basin of its own'),
+    FLAG_OFF_IMAGE: ('FLAG_OFF_IMAGE', 'position outside the image: no Kron'),
+}
+
+
+def flag_names(flag: int) -> list:
+    """The names of the bits set in a `flag` value, e.g. 192 -> ['FLAG_ABSORBED', 'FLAG_STAR_BASIN']."""
+    return [name for bit, (name, _) in FLAG_MEANINGS.items() if int(flag) & bit]
 
 
 def sb_min_factor(pixel_scale: float) -> float:
@@ -510,23 +531,23 @@ def _aperture_sum_px(sub, var, bad, seg, k, xc, yc, radius):
 @njit(cache=True)
 def _measure_all(sub, sm, var, bad, seg, x, y, inside, idx, r_min_floor, sigma_psf, sigma_sky, sigma_smooth, slope_min, pixel_scale,
                  max_radius_arcsec, min_window_sigma, kron_factor, window_factor, sb_min_factor, faint_peak_snr, sky_nstep, sky_min_dr_arcsec, sky_nsigma):
-    """`measure` for the sources `idx`: columns sky_radius, window, r1, r_ap (px), flux, fluxerr, masked_frac, peak_snr; and flags."""
-    out = np.full((len(idx), 8), np.nan)
-    flags = np.zeros(len(idx), np.int64)
+    """`measure` for the sources `idx`: (sky_radius, window, r1, r_ap [px], flux, fluxerr, masked_frac, peak_snr, flag), an array each."""
+    n = len(idx)
+    sky_radius = np.full(n, np.nan); windows = np.full(n, np.nan); r1s = np.full(n, np.nan); r_aps = np.full(n, np.nan)
+    fluxes = np.full(n, np.nan); fluxerrs = np.full(n, np.nan); masked_fracs = np.full(n, np.nan); peak_snrs = np.full(n, np.nan)
+    flags = np.zeros(n, np.int64)
     r_max = max_radius_arcsec / pixel_scale
     w_min = min_window_sigma * sigma_psf
     min_dr = sky_min_dr_arcsec / pixel_scale
     buf = np.empty((2 * (int(np.ceil(r_max)) + 1) + 1) ** 2)
-    for j in range(len(idx)):
+    for j in range(n):
         k = idx[j]
         if not inside[k]:
             continue
         xc, yc = x[k], y[k]
         skyr = _sky_radius_px(sub, var, bad, seg, k, xc, yc, w_min, r_max, sky_nstep, min_dr, slope_min, sky_nsigma, buf)
-        out[j, 0] = skyr
         window = min(max(skyr, w_min), r_max)                      # pass 1: skyRadius, never below PSF_MOMENTS_RADIUS
-        r1 = np.nan; flux = np.nan; fluxerr = np.nan; mfrac = np.nan; r_ap = np.nan; peak = np.nan; flag = 0
-        failed = False
+        r1 = np.nan; r_ap = np.nan; flux = np.nan; fluxerr = np.nan; mfrac = np.nan; peak = np.nan; flag = 0
         for it in range(KRON_ITERATIONS):
             if it > 0:                                             # pass 2: min(6 Mrf, Rmax)
                 window = window_factor * r1
@@ -534,8 +555,9 @@ def _measure_all(sub, sm, var, bad, seg, x, y, inside, idx, r_min_floor, sigma_p
                     window = min(window, np.sqrt(flux) / np.sqrt(np.pi * sb_min_factor * sigma_sky))
                 window = min(max(window, w_min), r_max)
             r1_try, peak = _kron_radius_px(sm, bad, seg, k, xc, yc, window, sigma_smooth)
-            if not np.isfinite(r1_try):
-                flag |= FLAG_NO_RADIUS; out[j, 1] = window; out[j, 7] = peak; failed = True
+            if not np.isfinite(r1_try):                            # no Kron for this source: only the window and the peak stand
+                flag |= FLAG_NO_RADIUS
+                r1 = np.nan; r_ap = np.nan; flux = np.nan; fluxerr = np.nan; mfrac = np.nan
                 break
             r1 = max(r1_try, r_min_floor)
             if r1 > r1_try:
@@ -546,38 +568,38 @@ def _measure_all(sub, sm, var, bad, seg, x, y, inside, idx, r_min_floor, sigma_p
             if r_ap > r_max:
                 r_ap = r_max; flag |= FLAG_TRUNCATED
             flux, fluxerr, mfrac = _aperture_sum_px(sub, var, bad, seg, k, xc, yc, r_ap)
-        if not failed:
-            out[j, 1] = window; out[j, 2] = r1; out[j, 3] = r_ap; out[j, 4] = flux; out[j, 5] = fluxerr; out[j, 6] = mfrac; out[j, 7] = peak
-            if not flux > 0:
-                flag |= FLAG_NEGATIVE
-        flags[j] = flag
-    return out, flags
+        if not flag & FLAG_NO_RADIUS and not flux > 0:
+            flag |= FLAG_NEGATIVE
+        sky_radius[j] = skyr; windows[j] = window; r1s[j] = r1; r_aps[j] = r_ap
+        fluxes[j] = flux; fluxerrs[j] = fluxerr; masked_fracs[j] = mfrac; peak_snrs[j] = peak; flags[j] = flag
+    return sky_radius, windows, r1s, r_aps, fluxes, fluxerrs, masked_fracs, peak_snrs, flags
+
+
+MEASURE_COLS = ('sky_radius', 'window', 'r1', 'r_ap', 'flux', 'fluxerr', 'masked_frac', 'peak_snr', 'flag')   # what `_measure_all` returns, in order
 
 
 def measure_all(frame: KronFrame, idx: np.ndarray) -> pd.DataFrame:
     """`measure` for the sources `idx` through the compiled loop; the same columns, radii in px."""
     f64 = lambda a: np.ascontiguousarray(a, dtype=np.float64)
-    out, flags = _measure_all(f64(frame.sub), f64(frame.smooth), f64(frame.var), frame.bad, frame.segmap, f64(frame.x), f64(frame.y), frame.inside,
-                              np.asarray(idx, np.int64), frame.r_min, frame.sigma_psf, frame.sigma_sky, frame.sigma_smooth, frame.sky_slope_min,
-                              frame.image.pixel_scale, MAX_RADIUS_ARCSEC, MIN_WINDOW_SIGMA, KRON_FACTOR, KRON_WINDOW_FACTOR, sb_min_factor(frame.image.pixel_scale),
-                              FAINT_PEAK_SNR, SKY_NSTEP, SKY_MIN_DR_ARCSEC, SKY_NSIGMA)
-    cols = ('sky_radius', 'window', 'r1', 'r_ap', 'flux', 'fluxerr', 'masked_frac', 'peak_snr')
-    res = pd.DataFrame(out, columns=cols, index=idx)
-    res['flag'] = flags
-    return res
+    arrays = _measure_all(f64(frame.sub), f64(frame.smooth), f64(frame.var), frame.bad, frame.segmap, f64(frame.x), f64(frame.y), frame.inside,
+                          np.asarray(idx, np.int64), frame.r_min, frame.sigma_psf, frame.sigma_sky, frame.sigma_smooth, frame.sky_slope_min,
+                          frame.image.pixel_scale, MAX_RADIUS_ARCSEC, MIN_WINDOW_SIGMA, KRON_FACTOR, KRON_WINDOW_FACTOR, sb_min_factor(frame.image.pixel_scale),
+                          FAINT_PEAK_SNR, SKY_NSTEP, SKY_MIN_DR_ARCSEC, SKY_NSIGMA)
+    return pd.DataFrame(dict(zip(MEASURE_COLS, arrays)), index=idx)
 
 
 def kron_photometry(frame: KronFrame, which: Optional[np.ndarray] = None) -> pd.DataFrame:
     """`measure` for every source (or those in the boolean `which`) not culled by the segmentation, through the
     compiled loop (`measure_all`), with magnitudes. Radii and windows in arcsec. A source owns the basin at its
     position: its own seed's, or, where it shares one (a seed hidden under another at the same pixel, a star's core),
-    that basin, measured in turn with each owner's neighbours masked."""
+    that basin, measured in turn with each owner's neighbours masked. `flag` carries `measure`'s bits and, for every
+    source, what it is on this image (FLAG_NOT_ATTEMPTED ... FLAG_OFF_IMAGE)."""
     if not np.isfinite(frame.r_min):
         raise ValueError('call moment_floor(frame, snr) first')
     n = len(frame.x)
-    want = np.ones(n, bool) if which is None else np.asarray(which, bool).copy()
-    if frame.culled is not None:
-        want &= ~frame.culled
+    asked = np.ones(n, bool) if which is None else np.asarray(which, bool)
+    culled = frame.culled if frame.culled is not None else np.zeros(n, bool)
+    want = asked & ~culled
     idx = np.flatnonzero(want)
     xi, yi = _pixel(frame)
     at = np.zeros(len(idx), np.int64); ok = frame.inside[idx]; at[ok] = frame.segmap[yi[idx[ok]], xi[idx[ok]]]
@@ -595,13 +617,23 @@ def kron_photometry(frame: KronFrame, which: Optional[np.ndarray] = None) -> pd.
             parts.append(measure_all(_with_segmap(frame, lut[frame.segmap]), g.k.values))
         res = pd.concat(parts)
     out = res.reindex(np.arange(n))
-    out['flag'] = out['flag'].fillna(-1).astype(int)
+    label = np.zeros(n, np.int64); label[frame.inside] = frame.segmap[yi[frame.inside], xi[frame.inside]]   # the basin at each position
+    measured = want & frame.inside
+    owners = np.bincount(label[measured & (label > 0)], minlength=int(label.max()) + 1)
+    flag = out['flag'].fillna(0).astype(int).values
+    flag[~asked] |= FLAG_NOT_ATTEMPTED
+    flag[culled] |= FLAG_ABSORBED
+    flag[label > n] |= FLAG_STAR_BASIN
+    flag[measured & (label > 0) & ((label != np.arange(n) + 1) | (owners[label] > 1))] |= FLAG_SHARED_BASIN
+    flag[measured & (label == 0)] |= FLAG_NO_BASIN
+    flag[~frame.inside] |= FLAG_OFF_IMAGE
+    out['flag'] = flag
     for c in ('sky_radius', 'window', 'r1', 'r_ap'):
         out[c] *= frame.image.pixel_scale
     mag, magerr = img_flux_to_ab_mag(out['flux'].values, frame.image.zero_point, fluxerr=out['fluxerr'].values)
     out['mag'] = np.where(out['flux'].values > 0, mag, np.nan)
     out['magerr'] = np.where(out['flux'].values > 0, magerr, np.nan)
-    out['culled'] = frame.culled if frame.culled is not None else np.zeros(n, bool)
+    out['culled'] = culled
     return out
 
 

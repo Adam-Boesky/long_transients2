@@ -28,7 +28,7 @@ Data/fields/<field>/
 │   ├── in_pstarr_candidates.parquet
 │   ├── quality_ztf.csv, quality_ps1.csv   each survey's quality checks, per band (`quality_table`)
 │   ├── sort.csv                     compared bands against catalog (`sort_table`)
-│   ├── catalogs.csv                 each catalog's chain of checks down to its candidates (`catalog_table`)
+│   ├── steps.csv                    objects and bands left after every step, per stage and catalog (`Tally.table`)
 │   └── envelope_<point|extended>_<b>.npz
 └── review/                        notebooks only
 ```
@@ -55,19 +55,34 @@ Data/fields/<field>/
 | `qid` | quadrant measured in |
 | `nan_dist_px` | px to the nearest masked pixel |
 | `sky` | residual sky at the source, Jy/arcsec²: our 64″ background model there minus its median over the image (`residual_sky`) |
-| `zkron` | our Kron magnitude |
-| `zkron_err` | its error |
-| `zkron_r1` | Kron radius R1, arcsec |
-| `zkron_rap` | Kron aperture 2.5 R1, arcsec |
-| `zkron_sky` | sky radius, arcsec |
-| `zkron_flag` | bits: 1 no radius, 2 floor, 4 faint cap, 8 truncated, 16 flux ≤ 0; −1 not measured |
-| `zkron_masked` | masked fraction of the Kron aperture |
-| `zkron_culled` | absorbed into another seed's basin by the Kron deblending: no Kron |
-| `zkron_floor_arcsec` | the quadrant's R1 floor |
-| `zkron_basin_px` | area of the segmentation basin at the detection, pixels (NaN: culled, or in no basin) |
+| `kron_mag` | our Kron magnitude on the ZTF image |
+| `kron_magerr` | its error |
+| `kron_radius_arcsec` | Kron radius R1, arcsec |
+| `kron_aperture_arcsec` | Kron aperture radius 2.5 R1, arcsec |
+| `kron_sky_radius_arcsec` | sky radius, arcsec |
+| `kron_masked_frac` | masked fraction of the Kron aperture |
+| `kron_flag` | bits (`Extracting.kron.FLAG_*`), below; any of 1, 16, 32, 64, 1024 (`FLAG_NO_KRON`): no Kron magnitude |
+| `kron_floor_arcsec` | the quadrant's R1 floor |
+| `kron_basin_px` | area of the segmentation basin at the detection, pixels (NaN: absorbed, or in no basin) |
 | `n_duplicates_dropped` | overlap duplicates dropped from the table |
 
-## `ztf`: one row per ZTF object (`merge_bands`, `ztf_coverage`, `ps1_neighbourhood`)
+`kron_flag` bits (`Extracting.kron.FLAG_MEANINGS`; `kron.flag_names(value)` lists the bits set in a value):
+
+| bit | name | meaning |
+|---|---|---|
+| 1 | `FLAG_NO_RADIUS` | the first moment is undefined: no Kron |
+| 2 | `FLAG_AT_FLOOR` | radius raised to the image's floor |
+| 4 | `FLAG_FAINT_CAP` | faint peak: radius capped at the window |
+| 8 | `FLAG_TRUNCATED` | aperture cut at the maximum radius |
+| 16 | `FLAG_NEGATIVE` | flux ≤ 0: no magnitude |
+| 32 | `FLAG_NOT_ATTEMPTED` | PSF S/N < 5 (`SEED_SNR_MIN`): not measured |
+| 64 | `FLAG_ABSORBED` | not a seed, and inside another source's basin: not measured |
+| 128 | `FLAG_STAR_BASIN` | the basin at its position is a bright star's core |
+| 256 | `FLAG_SHARED_BASIN` | measured in a basin it owns with another source (a seed on the same pixel, or a star's core) |
+| 512 | `FLAG_NO_BASIN` | measured, but below the segmentation threshold: no basin of its own |
+| 1024 | `FLAG_OFF_IMAGE` | position outside the image: not measured |
+
+## `ztf`: one row per ZTF object (`merge_bands`, `ztf_coverage`, `annotate_ps1_coverage`)
 
 | column | meaning |
 |---|---|
@@ -79,7 +94,6 @@ Data/fields/<field>/
 | `{b}_nan_dist_px` | that image's px to a mask, in quarter-pixel steps rounded up, capped at 63.75 |
 | `{b}_maglim_header`, `{b}_gpctsig`, `{b}_medpunc`, `{b}_mag_5sigma` | that image's depth, as in `ztf_{b}` |
 | `{b}_ps1_covered` | a PS1 object measured in b within 1′ |
-| `{b}_ps1_nframes_local` | median nFrames of the 5 nearest PS1 objects with a frame within 60″ |
 
 ## `ps1`: one row per PS1 stack object in the field (`ps1_stack.clean`, `ps1_field`)
 
@@ -113,7 +127,6 @@ flags and counts carried from them below) keep −999 as PS1 wrote it. Read thos
 | `{b}_n_stack_det` | the object's stack rows (all objIDs merged into it) that detected it in b (`{b}_detected`) |
 | `{b}_n_single` | its single-exposure detections in b: `n{b}` summed over the objIDs merged into it (MISSING as 0); `nStackDetections`, `nDetections`, `n{b}` above are the best row's objID's alone |
 | `{b}_covered`, `{b}_ccd`, `{b}_qid`, `{b}_nan_dist_px`, `{b}_maglim_header`, `{b}_gpctsig`, `{b}_medpunc`, `{b}_mag_5sigma` | ZTF at the PS1 position, as in `ztf` |
-| `{b}_nframes_local` | median nFrames of the 5 nearest PS1 objects with a frame within 60″, itself included |
 
 ## `merged`: one row per object (`match_ps1`; `merge_tables`; `nearest_other`)
 
@@ -171,12 +184,11 @@ values. An object matched in no band falls back to the PS1 rows with no g, r, i 
 | `{b}_ps1_sky` | N |
 | `{b}_ps1_infoFlag`, `{b}_ps1_infoFlag2`, `{b}_ps1_infoFlag3` | N (the band's row; infoFlag3 holds STACK_PRIMARY and STACK_PHOT_SRC) |
 | `{b}_ps1_projcell`, `{b}_ps1_skycell` | N (the band row's skycell) |
-| `ps1_pos_projcell`, `ps1_pos_skycell` | the skycell whose core holds the position (`ps1_skycells.position_columns`): the stack a band with no PS1 row is judged in; −1 south of the tessellation |
-| `ps1_catalog_missing` | N (no PS1 object, in a DR2 missing-data box (grown by 10″) or Dec < −30: `ps1_skycells.position_columns`) |
+| `ps1_pos_projcell`, `ps1_pos_skycell` | the skycell whose core holds the position (`ps1_skycells.annotate_skycells`): the stack a band with no PS1 row is judged in; −1 south of the tessellation |
+| `ps1_catalog_missing` | N (no PS1 object, in a DR2 missing-data box (grown by 10″) or Dec < −30: `ps1_skycells.annotate_skycells`) |
 | `bright_star_d_over_R` | to the nearest G < 13.5 star (`BRIGHT_STAR_G_MAX`), in its mask radii; inf beyond 3 radii of every star (`annotate_bright_stars`) |
 | `in_star_spike` | in one of its eight spike strips (`spike_length`; the bleed trail's is longer) |
 | `{b}_ps1_nFrames` | N (the object's own stack frames; NaN without a PS1 row, −999 where its row has no band b) |
-| `{b}_ps1_nframes_local` | median nFrames of the 5 nearest PS1 objects; used where the object has no frames of its own |
 | `{b}_ps1_covered` | PS1 measured something in b within 1′ |
 | `nearest_other_arcsec` | exact angle to the nearest other ZTF or PS1 entry, matched or not, before any filtering; the row's own entries skipped; NaN beyond 60″ (`nearest_other`) |
 
@@ -197,7 +209,7 @@ Every `merged` column (errors and S/N with a 0.01 mag floor, `floor_err`), plus:
 | `gaia_source_id`, `gaia_parallax`, `gaia_parallax_err`, `gaia_pmra_pmdec_corr`, `gaia_ruwe`, … | N: the rest of the matched Gaia DR4 row (`GAIA_EXTRA`) |
 | `{b}_ztf_blend_arcsec`, `{b}_ztf_blend_dmag` | for a PS1 object ZTF's catalog does not have in b, the nearest neighbour ZTF would have merged it into: their separation, and how much brighter the neighbour is (the object's PS1 PSF − the neighbour's ZTF PSF). A neighbour is matched in both surveys and detected by ZTF in b; it hides the object when at least as bright and closer than `{b}_ztf_blend_limit_arcsec` (`annotate_blends`). NaN where nothing hides it. An in_pstarr band with a value is dropped (`Cuts.ztf_resolved`) |
 | `{b}_ztf_blend_limit_arcsec` | the separation inside which that neighbour hides the object: the image's blend grid at the two magnitudes and the pair's direction in the image (`Extracting.blend.blend_grid`, saved per image as `quadrants/blend_c<cc>_q<q>_<b>.npz`). The grid is the Kron culling rule (`kron.cull_peaks`) on the pair as the image's ePSF, zero point and segmentation-image noise predict it; an object fainter than the grid's limit (a 5σ peak in the segmentation image) is judged as one at the limit. NaN where nothing hides the object |
-| `{b}_ztf_rec75_limit` | ZTF's 75% point-source recovery limit of the image the band is judged in, from `{b}_ztf_mag_5sigma` and `{b}_ztf_gpctsig` / `{b}_ztf_medpunc` (`ztf_recovery_mag`, `completeness_limits`; the 75 follows `LIMIT_COMPLETENESS`, `limit_col`) |
+| `{b}_ztf_rec75_limit` | ZTF's 75% point-source recovery limit of the image the band is judged in, from `{b}_ztf_mag_5sigma` and `{b}_ztf_gpctsig` / `{b}_ztf_medpunc` (`ztf_recovery_mag`, `annotate_limits`; the 75 follows `LIMIT_COMPLETENESS`, `limit_col`) |
 | `{b}_ps1_rec75_limit` | PS1's, from the stack's injection test; NaN where the band has no stack or it never reaches 75 % (the band is uncovered, `ps1_checks`) |
 | `{b}_ztf_status`, `{b}_ps1_status` | D (S/N ≥ 5), L (below), U (nothing measured), X (fails quality) (`assign_catalogs`) |
 | `{b}_cat` | 0 ZTF vs PS1, 1 ZTF vs PS1 limit, 2 PS1 vs ZTF limit, −1 none |
@@ -209,8 +221,8 @@ Every `merged` column (errors and S/N with a 0.01 mag floor, `floor_err`), plus:
 | `{b}_ps1_use_forced` | PS1's limit side uses its own forced / sub-threshold measurement |
 | `{b}_dmag` | ZTF − PS1 of the compared magnitudes (`annotate_sigma`) |
 | `{b}_sigma` | σ against the band's envelope for the object's morphology (point or extended); against a limit, clipped at 0 on the side the limit cannot test; NaN where nothing is compared |
-| `{b}_dropped_by` | first step that dropped the band, or `kept` (`annotate_outcomes`). When an object falls below two bands at a step, its remaining bands are recorded as dropped by that step too. A candidate's `kept` bands are the ones with \|σ\| > 3 |
-| `outcome` | `candidate`, `not comparable: <reason>`, or `dropped: <step>`. Every object that was an in_pstarr candidate before the forced photometry is re-judged and carries the prefix `forced ZTF: ` (so an in_pstarr candidate reads `forced ZTF: candidate`) |
+| `{b}_dropped_by` | the step that dropped the band, or `kept` (`Tally.annotate`). When an object falls below two bands at a step, its remaining bands are recorded as dropped by that step too. A candidate's `kept` bands are the ones with \|σ\| > 3 |
+| `outcome` | `candidate`, or `dropped: <step>`, the step at which the object fell below two bands. Every object that was an in_pstarr candidate before the forced photometry is re-judged and carries the prefix `forced ZTF: ` (so an in_pstarr candidate reads `forced ZTF: candidate`) |
 | `{b}_ztf_forced` | the band's ZTF side is a forced PSF fit at the PS1 position (`rejudge_forced`, `apply_forced`): `{b}_ztf_psf`, `_psf_err` and `_snr` hold it, with flags 0 and chi, sharp NaN. Absent if no forced fit ran |
 | `{b}_ztf_forced_flux`, `_flux_err`, `_snr`, `_chi`, `_nearest_arcsec`, `_corr` | the fit's own result (`Extracting.psf.forced_ztf`; no error floor), NaN where not fit |
 

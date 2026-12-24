@@ -1,5 +1,61 @@
 # long_transients
 
+Long-duration transients: ZTF deep reference images against the PS1 DR2 stack catalog, one ZTF field at a time.
+
+## Structure
+
+| | |
+|---|---|
+| `Downloading/` | the footprint and the bulk mirrors (Gaia DR4, CasJobs) |
+| `Extracting/` | **build**: a field's tables, ePSFs and blend grids (`field_tables.py` is the driver) |
+| `Filtering/` | **filter**: a field's tables into candidates (`filter_field.py` is the driver) |
+| `jobs/` | one Slurm script per entry point (`jobs/README.md`) |
+| `tools/`, `experiments/` | fetchers and catalog builders; one-off studies |
+| `Source_Analysis/`, `ztf_fp_query/` | per-source analysis: catalogs, light curves, forced photometry |
+| `source_db/`, `api/`, `web/`, `deploy/`, `lt` | the vetting website: database build, API, frontend (`./lt`) |
+| `docs/`, `Notebooks/`, `tests/` | `docs/object_columns.md` lists every column |
+
+## Running a field
+
+```
+python tools/fetch_ztf_products.py ...             # ZTF reference images + PSF catalogs  (jobs/fetch_ztf_products.sh)
+python -m Extracting.field_tables FIELD            # build                                (jobs/build_field_tables.sh)
+python -m Filtering.filter_field run FIELD         # filter                               (jobs/filter_field.sh)
+python -m Filtering.filter_field explain FIELD RA DEC
+```
+
+Both write under `<data>/fields/<field>/` (`<data>`: `Data/` locally, `$LT_DATA` on Cannon):
+
+```
+000669
+├── ztf_g.parquet                    # build: each band's DAOPhot detections, quadrants merged
+├── ztf_r.parquet
+├── ztf_i.parquet
+├── ztf.parquet                      # the bands merged into ZTF objects
+├── ps1.parquet                      # the PS1 stack catalog over the field, one row per object
+├── merged.parquet                   # every ZTF object with its PS1 match, then every unmatched PS1 object
+├── quadrants                        # one of each per reference image (CCD, quadrant, band)
+│   ├── ztf_c01_q1_g.parquet         # DAOPhot catalog
+│   ├── mask_c01_q1_g.npz            # mask, depth and coverage
+│   ├── cull_c01_q1_g.parquet        # peak culling
+│   ├── kron_c01_q1_g.parquet        # Kron photometry
+│   ├── epsf_c01_q1_g.npz            # empirical PSF
+│   ├── blend_c01_q1_g.npz           # blend grid
+│   └── ...
+└── filter                           # filter
+    ├── objects.parquet              # every object, with what happened to it
+    ├── in_both_candidates.parquet
+    ├── in_ztf_candidates.parquet
+    ├── in_pstarr_candidates.parquet
+    ├── quality_ztf.csv              # per-check counts
+    ├── quality_ps1.csv
+    ├── sort.csv
+    ├── steps.csv                    # objects and bands left after every step
+    ├── envelope_point_g.npz         # Δmag envelopes, per morphology and band
+    ├── envelope_extended_g.npz
+    └── ...
+```
+
 ## The filtering pipeline at a glance
 
 ```mermaid
@@ -47,59 +103,7 @@ The quality checks (step 1), each answering "is the data at this position sound?
 | | a stack row from the primary skycell of the band's PS1 entry (infoFlag3 STACK_PRIMARY; not seen only in a neighbour's overlap) |
 | | a PS1 detection measured on the primary stack (the band's own infoFlag3 STACK_PRIMARY; not only on another stack image of the same sky) |
 
-Code: `Filtering/` (`filter_field.py`, `filters.py`, `envelope.py`, `forced.py`, `report.py`) (`usable_sides`, `detection_status`, `COMPARISON`, `object_catalog`, `real_checks`, `completeness_limits`, `kde_envelopes`,
-`judge_bands`); every object's record of what happened to it is in `objects.parquet` (`{b}_dropped_by`, `outcome`; `python -m Filtering.filter_field explain FIELD RA DEC`).
+Code: `Filtering/` (`filter_field.py`, `filters.py`, `tally.py`, `envelope.py`, `forced.py`, `report.py`) (`quality_filters`, `detection_status`, `COMPARISON`, `object_catalog`, `real_checks`, `annotate_limits`, `kde_envelopes`,
+`filter_prepared`); every object's record of what happened to it is in `objects.parquet` (`{b}_dropped_by`, `outcome`; `python -m Filtering.filter_field explain FIELD RA DEC`).
 Every column of the field tables and the object table, native or ours: `docs/object_columns.md`.
 Walkthrough with field 860: `Notebooks/pipeline_review_860.ipynb`.
-
-## Workflow Overview
-### 1. Extract
-This step extracts sources from ZTF deep stack reference images and the Pan-STARRS source catalog, and stores them.
-- Run `run_extraction.py` with the option of the bash script `run_extraction.sh`.
-- Ensure that directories populate into the `path/to/Data/catalog_results/field_results` directory with names like `<field_id>_<ccd_id>_<q_id>` (e.g. `000245_15_4`) that contain the following files:
-    - EPSFs/
-        - ZTF_g_EPSF.npy
-        - ZTF_r_EPSF.npy
-        - ZTF_i_EPSF.npy
-    - nan_masks/
-        - ZTF_g_nan_mask.npy
-        - ZTF_r_nan_mask.npy
-        - ZTF_i_nan_mask.npy 
-    - WCSs/
-        - ZTF_g_wcs.pkl
-        - ZTF_r_wcs.pkl
-        - ZTF_i_wcs.pkl
-    - PSTARR.ecsv
-    - ZTF_g.ecsv  
-    - ZTF_r.ecsv
-    - ZTF_i.ecsv
-
-
-### 2. Match sources between ZTF and Pan-STARRS
-This step will associate the sources stored in the ZTF and Pan-STARRS `.ecsv` files that were stored in step 1.
-- Run `cross_match.py -aq -mf` with the option of the bash script `cross_match.sh`.
-    - If you don't want to associate quadrants and merge fields, consider removing the kwargs.
-- Ensure that files populate into the `path/to/Data/catalog_results/field_results` directory with names like `<field_id>_<band>.ecsv`. Note that you'll also find files like `<band>_associated.ecsv` in the `<field_id>_<ccd_id>_<q_id>` directories created in step 1.
-It is important to realize that sources may have non-detections in Pan-STARRS or ZTF!
-
-### 3. Filter sources
-This step sorts each field's objects into in_both, in_ztf and in_pstarr and applies the cuts (`Filtering/`; the module docstring of `Filtering/filter_field.py` lists the steps).
-- Run `python -m Filtering.filter_field run <field>`, or one field per array task with `jobs/filter_field.sh`.
-- The objects, candidates, stats and envelopes are written under `<data>/fields/<field>/filter/`.
-
-### 4. Combine filtration results into one table
-This step takes the filtration results and combines them into a single table.
-- Run `combined_filtered_tabs.py` with the option of the bash script `combined_filtered_tabs.sh`.
-- Ensure that a new folder `combined/` appears in the `filter_results/` directory with files `0.ecsv`, `1.ecsv`, and `2.ecsv` and the corresponding flowcharts and stats. These files have all the candidates for each of the three catalogs!
-
-### 5. Make (and sort) analysis pages
-Make analysis pages for each source by running `store_src_plots.py` which does something like:
-```
-import matplotlib.pyplot as plt
-from Source_Analysis.Sources import Sources
-
-coords = Sources.from_file('path/to/file.ecsv')
-for c in coords:
-    c.plot_everything()
-    plt.show()
-```

@@ -2,7 +2,7 @@
 image flux <-> AB magnitude conversion and ECSV/HDF5 table loading."""
 import os
 import pathlib
-from typing import Optional, Tuple, Union
+from typing import Dict, Optional, Tuple, Union
 
 import numpy as np
 import pandas as pd
@@ -31,13 +31,13 @@ def get_credentials(fname: str) -> Union[Tuple[str, str], str]:
     key_location = os.path.join(pathlib.Path.home(), f'vault/{fname}')
     return np.genfromtxt(key_location, dtype = 'str')
 
-def img_flux_to_ab_mag(flux: np.ndarray, zero_point: float, fluxerr: Optional[np.ndarray] = None) -> np.ndarray:
+def img_flux_to_ab_mag(flux: np.ndarray, zero_point: Union[float, np.ndarray], fluxerr: Optional[np.ndarray] = None) -> np.ndarray:
     """
     Convert image flux to AB magnitude.
 
     Parameters:
     flux (np.ndarray): The flux values of the image.
-    zero_point (float): The zero point for the magnitude calculation.
+    zero_point (float or np.ndarray): The zero point for the magnitude calculation; one value, or one per flux.
     fluxerr (Optional[np.ndarray]): The flux error values of the image, by default None.
 
     Returns:
@@ -46,7 +46,7 @@ def img_flux_to_ab_mag(flux: np.ndarray, zero_point: float, fluxerr: Optional[np
     """
     mag = np.full_like(flux, np.nan, dtype=np.float64)
     positive_flux = flux > 0
-    mag[positive_flux] = -2.5 * np.log10(flux[positive_flux]) + zero_point
+    mag[positive_flux] = -2.5 * np.log10(flux[positive_flux]) + np.broadcast_to(zero_point, np.shape(flux))[positive_flux]
 
     if fluxerr is not None:
         magerr = np.full_like(flux, np.nan, dtype=np.float64)
@@ -112,6 +112,16 @@ def load_ecsv(fpath: str, careful_load: bool = True) -> Table:
     if careful_load:
         return Table.read(fpath, format='ascii.ecsv')
     return Table.from_pandas(pd.read_csv(fpath, comment='#', delimiter=' '))
+
+
+# ----------------------------------------------------------------------------------------------- tables
+
+def attach_columns(src: pd.DataFrame, cols: Dict[str, np.ndarray]) -> pd.DataFrame:
+    """Add many columns in one concat (column-by-column inserts fragment a frame of millions of rows)."""
+    old = [c for c in cols if c in src.columns]
+    if old:
+        src = src.drop(columns=old)
+    return pd.concat([src, pd.DataFrame(cols, index=src.index, copy=False)], axis=1, copy=False)
 
 
 # ----------------------------------------------------------------------------------------------- per-image jobs and caches
