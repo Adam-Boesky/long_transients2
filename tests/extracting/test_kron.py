@@ -115,11 +115,6 @@ def test_a_bright_star_core_seeds_its_own_basin(galaxy_and_peaks):
     assert flag[1] == kron.FLAG_ABSORBED | kron.FLAG_STAR_BASIN and not flag[2] & (kron.FLAG_STAR_BASIN | kron.FLAG_NO_KRON)
 
 
-def test_the_window_limit_factor_scales_with_the_pixel_from_the_ps1_stack_value():
-    assert kron.sb_min_factor(0.25) == kron.KRON_SB_MIN_FACTOR
-    assert kron.sb_min_factor(1.0) == 4 * kron.KRON_SB_MIN_FACTOR
-
-
 def test_the_radius_floor_raises_when_no_source_is_bright_enough_to_set_it(frame):
     with pytest.raises(ValueError, match='no Kron radius floor'):
         kron.moment_floor(frame, np.zeros(len(frame.x)))                   # nothing at S/N >= FLOOR_SNR

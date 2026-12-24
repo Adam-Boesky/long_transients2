@@ -9,7 +9,7 @@ get basins in a second pass. Which positions to keep is the caller's choice; `cu
 inside a 4 sigma_PSF window, of every source with S/N >= 2 PSF_SN_LIM. Per source, twice:
   window W   = the sky radius (log-spaced annuli, robust median profile, stop where the slope flattens below the sky
                model's sigma or the profile reaches the sky) on the first pass, then
-               min(6 R1, sqrt(F_Kron / (pi * sb_min_factor * sigma_sky))); never below 4 sigma_PSF;
+               min(6 R1, sqrt(F_Kron / (pi * KRON_SB_MIN_FACTOR * sigma_sky))); never below 4 sigma_PSF;
   radius R1  = sum sign(f1) sqrt(|f1 f2|) r / sum (f1 + f2)/2 over unmasked mirror-pixel pairs inside W on the
                smoothed image; undefined (no Kron) if either sum is not positive; floored at the stars' R1 and, for
                faint peaks, capped at W;
@@ -33,8 +33,7 @@ References
   Neubert & Protzel 2014, ICPR, 996: the compact watershed (skimage `compactness`).
   IPP:psModules/src/objects/pmFootprintCullPeaks.c and psphot/src/psphotCullPeaks.c: the peak culling (`cull_peaks`).
 Differences from psphot that remain: neighbours are masked by segment rather than removed by subtracting their fitted
-models; the faint cap and floor are evaluated in this image's own units, the surface-brightness window per PS1 stack
-pixel of sky (`sb_min_factor`).
+models, and the surface-brightness window, faint cap and floor are evaluated in this image's own units.
 """
 from dataclasses import dataclass
 from typing import Optional, Tuple
@@ -75,8 +74,7 @@ def noise(image: Image, bkg: sep.Background) -> Tuple[np.ndarray, float]:
 KRON_FACTOR = 2.5           # aperture radius in units of R1 (Kron 1980; psphotKronFluxMeasure: radKron = 2.5 Mrf)
 KRON_ITERATIONS = 2         # psphot.config KRON_ITERATIONS
 KRON_WINDOW_FACTOR = 6.0    # second-pass window in units of the first-pass R1 (psphotKronIterateReadout: 6.0 * Mrf)
-KRON_SB_MIN_FACTOR = 2.0    # psphot.config KRON_SB_MIN_FACTOR: window limited where mean surface brightness < factor * sigma_sky, per PS1 stack pixel
-PS1_STACK_PIXEL_ARCSEC = 0.25   # the pixel that factor is defined on (`sb_min_factor`)
+KRON_SB_MIN_FACTOR = 2.0    # psphot.config KRON_SB_MIN_FACTOR: window limited where mean surface brightness < factor * sigma_sky (per pixel of the image measured)
 MIN_WINDOW_SIGMA = 4.0      # window never below this many PSF sigma (psphotSourceStats.c: PSF_MOMENTS_RADIUS = 4 Sigma)
 SMOOTH_SIGMA_PSF = 0.9      # smoothing sigma in units of sigma_PSF (psphot.config KRON_SMOOTH_SIGMA 1.7 px on a ~1.9 px PSF)
 SMOOTH_TRUNCATE = 2.0       # kernel truncated at this many sigma (psphot.config KRON_SMOOTH_NSIGMA)
@@ -113,12 +111,6 @@ FLAG_MEANINGS = {   # bit -> (name, meaning)
 def flag_names(flag: int) -> list:
     """The names of the bits set in a `flag` value, e.g. 192 -> ['FLAG_ABSORBED', 'FLAG_STAR_BASIN']."""
     return [name for bit, (name, _) in FLAG_MEANINGS.items() if int(flag) & bit]
-
-
-def sb_min_factor(pixel_scale: float) -> float:
-    """KRON_SB_MIN_FACTOR for an image of this pixel scale (arcsec): the same surface brightness against the noise in
-    equal sky area as on a PS1 stack pixel. Per-pixel noise grows as the pixel's side, flux per pixel as its area."""
-    return KRON_SB_MIN_FACTOR * pixel_scale / PS1_STACK_PIXEL_ARCSEC
 
 
 @dataclass
@@ -411,10 +403,10 @@ def measure(frame: KronFrame, k: int) -> dict:
     r1 = flux = np.nan
     for it in range(KRON_ITERATIONS):
         if it > 0:
-            # pass 2: min(6 Mrf, Rmax) with Rmax = sqrt(KronFlux) / sqrt(pi * KRON_SB_MIN_FACTOR * SKY_STDEV), the factor per `sb_min_factor`
+            # pass 2: min(6 Mrf, Rmax) with Rmax = sqrt(KronFlux) / sqrt(pi * KRON_SB_MIN_FACTOR * SKY_STDEV)
             window = KRON_WINDOW_FACTOR * r1
             if flux > 0:
-                window = min(window, np.sqrt(flux) / np.sqrt(np.pi * sb_min_factor(im.pixel_scale) * frame.sigma_sky))
+                window = min(window, np.sqrt(flux) / np.sqrt(np.pi * KRON_SB_MIN_FACTOR * frame.sigma_sky))
             window = min(max(window, w_min), r_max)
         r1_try, peak_snr = kron_radius(frame, k, window)
         out['peak_snr'] = peak_snr
@@ -583,7 +575,7 @@ def measure_all(frame: KronFrame, idx: np.ndarray) -> pd.DataFrame:
     f64 = lambda a: np.ascontiguousarray(a, dtype=np.float64)
     arrays = _measure_all(f64(frame.sub), f64(frame.smooth), f64(frame.var), frame.bad, frame.segmap, f64(frame.x), f64(frame.y), frame.inside,
                           np.asarray(idx, np.int64), frame.r_min, frame.sigma_psf, frame.sigma_sky, frame.sigma_smooth, frame.sky_slope_min,
-                          frame.image.pixel_scale, MAX_RADIUS_ARCSEC, MIN_WINDOW_SIGMA, KRON_FACTOR, KRON_WINDOW_FACTOR, sb_min_factor(frame.image.pixel_scale),
+                          frame.image.pixel_scale, MAX_RADIUS_ARCSEC, MIN_WINDOW_SIGMA, KRON_FACTOR, KRON_WINDOW_FACTOR, KRON_SB_MIN_FACTOR,
                           FAINT_PEAK_SNR, SKY_NSTEP, SKY_MIN_DR_ARCSEC, SKY_NSIGMA)
     return pd.DataFrame(dict(zip(MEASURE_COLS, arrays)), index=idx)
 
