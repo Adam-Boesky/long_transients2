@@ -9,6 +9,11 @@ import pandas as pd
 from astropy.table import MaskedColumn, Table
 
 
+def at(values: np.ndarray, idx: np.ndarray) -> np.ndarray:
+    """`values[idx]`, with idx < 0 (masked by every caller) read as row 0; zeros from an empty `values`."""
+    return values[np.clip(idx, 0, None)] if len(values) else np.zeros(len(idx), values.dtype)
+
+
 def sky_xyz(ra: np.ndarray, dec: np.ndarray) -> np.ndarray:
     """Unit vectors (N, 3) of positions in degrees, as astropy's `SkyCoord.cartesian`: KD-trees on these give exact
     angular neighbours at any declination."""

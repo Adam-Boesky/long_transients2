@@ -111,6 +111,12 @@ def test_merge_bands_links_every_pair_without_a_band_order_and_averages_position
         assert set(zip(o.g_idx, o.r_idx, o.i_idx)) == {(0, 0, 0), (-1, 1, -1), (-1, -1, 1)}
 
 
+def test_merge_bands_takes_a_band_with_no_rows():
+    s = 1 / 3600                                                              # a field ZTF never observed in i: `empty_band`
+    o = zo.merge_bands({'g': _band([10.0], [20.0], [50.0]), 'r': _band([10.0 + 0.2 * s], [20.0], [100.0]), 'i': zo.empty_band()})
+    assert len(o) == 1 and (o.g_idx[0], o.r_idx[0], o.i_idx[0]) == (0, 0, -1) and np.isnan(o.i_sep[0])
+
+
 def test_merge_bands_splits_a_component_with_two_rows_of_one_band_at_its_longest_edge():
     s = 1 / 3600
     g = _band([10.0], [20.0], [10.0])

@@ -16,7 +16,7 @@ from scipy.spatial import cKDTree
 from . import kron
 from .images import load_refimg
 from .ps1_stack import BANDS
-from .utils import chord, get_data_path, sky_xyz
+from .utils import at, chord, get_data_path, sky_xyz
 from .ztf_products import product_dir, refimg_path
 
 MATCH_ARCSEC = 1.5                 # band-to-band and ZTF-PS1 match radius; 1" split sources whose centroids differ by 1-1.5"
@@ -180,12 +180,19 @@ def _band_catalog_job(args):
     return band_catalog(field, ccd, qid, band, data_dir, **kw)
 
 
+def empty_band() -> pd.DataFrame:
+    """A band catalog with no rows, in `band_catalog`'s columns."""
+    dtypes = {**{c: float for c in (*PSF_COLS.values(), 'magzp', 'nan_dist_px', *DEPTH_COLS)},
+              'flags': int, 'ccd': int, 'qid': int, 'qrow': int, 'sky': np.float32, 'n_duplicates_dropped': int}
+    return pd.DataFrame({c: pd.Series(dtype=t) for c, t in dtypes.items()})
+
+
 def field_band(field: int, quadrants: Iterable[Tuple[int, int]], band: str, data_dir: Optional[str] = None, n_jobs: int = 1, **kw) -> pd.DataFrame:
     """The deduplicated per-band catalog of a field; the per-quadrant catalogs are built in `n_jobs` processes.
-    Quadrants without this band's products (bands do not share a footprint) are skipped."""
+    Quadrants without this band's products (bands do not share a footprint) are skipped; with none, the catalog is empty."""
     jobs = [(field, ccd, qid, band, data_dir, kw) for ccd, qid in quadrants if has_quadrant_band(field, ccd, qid, band, data_dir)]
-    if not jobs:
-        raise FileNotFoundError(f'field {field}: no quadrant has {band}-band products')
+    if not jobs:                                           # ZTF has no reference in this band anywhere in the field
+        return empty_band()
     if n_jobs > 1:
         from multiprocessing import get_context
         with get_context('fork').Pool(n_jobs) as pool:
@@ -269,8 +276,8 @@ def merge_bands(cats: Dict[str, pd.DataFrame], radius_arcsec: float = MATCH_ARCS
         idx = np.full(n_obj, -1); idx[comp[rows]] = rows - offset[b]
         obj[f'{b}_idx'] = idx
         has = idx >= 0
-        member = cats[b].iloc[np.clip(idx, 0, None)]
-        sep = np.degrees(2 * np.arcsin(np.linalg.norm(sky_xyz(member.ra.values, member.dec.values) - sky_xyz(obj_ra, obj_dec), axis=1) / 2)) * 3600
+        member = sky_xyz(at(cats[b].ra.values, idx), at(cats[b].dec.values, idx))
+        sep = np.degrees(2 * np.arcsin(np.linalg.norm(member - sky_xyz(obj_ra, obj_dec), axis=1) / 2)) * 3600
         obj[f'{b}_sep'] = np.where(has, sep, np.nan)
     for b in BANDS:
         if b not in cats:

@@ -30,7 +30,7 @@ from .blend import build_blend_grids
 from .epsf import build_epsfs, psf_stars
 from .bright_stars import annotate_bright_stars, bright_star_table
 from .ps1_stack import BANDS
-from .utils import attach_columns, chord, chord_to_arcsec, sky_xyz
+from .utils import at, attach_columns, chord, chord_to_arcsec, sky_xyz
 from .ztf_objects import (DEPTH_COLS, MATCH_ARCSEC, field_band, field_dir, field_quadrants, merge_bands,
     mutual_nearest, _quadrant_sky_grid, ztf_coverage)
 from .ztf_kron import cull_detections, kept_objects, kron_pass
@@ -131,14 +131,14 @@ def merge_tables(bands: Dict[str, pd.DataFrame], ztf: pd.DataFrame, ps1: pd.Data
     nan_p = np.full(n_p, np.nan)
     for b in BANDS:
         cat = bands[b]; zi = ztf[f'{b}_idx'].values; det = zi >= 0
-        take = lambda col: np.concatenate([np.where(det, cat[col].values[np.clip(zi, 0, None)], np.nan), nan_p])
+        take = lambda col: np.concatenate([np.where(det, at(cat[col].values, zi), np.nan), nan_p])
         sk = {c: np.full(n_z, np.nan) for c in ('kron_mag', 'kron_magerr', 'kron_masked_frac', 'kron_aperture_arcsec', 'kron_basin_px')}   # the seeded Kron, by object
         if seeded is not None and len(seeded.get(b, ())):
             for c in sk:
                 sk[c][seeded[b].index.values] = seeded[b][c].values.astype(float)
-        kron_col = lambda col: np.concatenate([np.where(det, cat[col].values[np.clip(zi, 0, None)], sk[col]), nan_p])
+        kron_col = lambda col: np.concatenate([np.where(det, at(cat[col].values, zi), sk[col]), nan_p])
         image = lambda col, obj_col, dtype: np.concatenate([
-            np.where(det, cat[col].values[np.clip(zi, 0, None)], ztf[obj_col].values), ps1[obj_col].values[ps1_only]]).astype(dtype)
+            np.where(det, at(cat[col].values, zi), ztf[obj_col].values), ps1[obj_col].values[ps1_only]]).astype(dtype)
         cols.update({
             f'{b}_ccd': image('ccd', f'{b}_ccd', np.int16), f'{b}_qid': image('qid', f'{b}_qid', np.int8),
             f'{b}_ztf_covered': np.concatenate([ztf[f'{b}_covered'].values, ps1[f'{b}_covered'].values[ps1_only]]),

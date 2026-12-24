@@ -11,7 +11,7 @@ from scipy.spatial import cKDTree
 from . import kron
 from .images import load_refimg
 from .ps1_stack import BANDS
-from .utils import _digest, chord_to_arcsec, get_data_path, sky_xyz
+from .utils import _digest, at, chord_to_arcsec, get_data_path, sky_xyz
 from .ztf_products import refimg_path
 from .ztf_objects import (DEDUPE_ARCSEC, KRON_COLS, KRON_EXTRA, MIN_KEPT_BANDS, SEED_SNR_MIN, band_catalog, field_dir,
     quadrant_name)
@@ -115,7 +115,7 @@ def kept_objects(ztf: pd.DataFrame, kept: Dict[str, np.ndarray]) -> np.ndarray:
     """True for the objects the culling keeps: the peak survives in at least MIN_KEPT_BANDS bands (in its one band for a
     single-band object). `kept` is per band, by band-table row (`cull_detections`). Feeds `match_ps1`'s first round."""
     idx = np.column_stack([ztf[f'{b}_idx'].values for b in BANDS])
-    n_kept = sum(((idx[:, k] >= 0) & kept[b][np.clip(idx[:, k], 0, None)]).astype(int) for k, b in enumerate(BANDS))
+    n_kept = sum(((idx[:, k] >= 0) & at(kept[b], idx[:, k])).astype(int) for k, b in enumerate(BANDS))
     return n_kept >= np.minimum(MIN_KEPT_BANDS, np.maximum((idx >= 0).sum(axis=1), 1))
 
 
