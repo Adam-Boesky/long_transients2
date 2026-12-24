@@ -137,3 +137,10 @@ def test_the_blend_boundary_interpolates_the_images_grid_and_clamps_at_its_edges
     assert at(25.0, 13.0, dang) == at(22.0, 13.0, dang) == pytest.approx(n_src)             # fainter than the limit: the limit's row
     assert at(5.0, 30.0, dang) == pytest.approx(1 + 0.1 * (n_nbr - 1))                       # beyond both other edges
     assert at(22.0, 13.0, 180 - dang / 2) == at(22.0, 13.0, -dang / 2) == pytest.approx(n_src + 0.005)   # period 180 deg
+
+
+def test_the_blend_boundary_clamps_float32_magnitudes_on_an_axis_float32_cannot_hold():
+    src_mags = 22.7 - blend.BLEND_MAG_STEP * np.arange(blend.BLEND_N_SRC)[::-1]
+    grid = np.ones((len(src_mags), len(blend.BLEND_NBR_MAGS), len(blend.BLEND_ANGLES)))
+    image_grid = blend.BlendGrid(src_mags, blend.BLEND_NBR_MAGS, blend.BLEND_ANGLES, grid, np.eye(2))
+    assert np.allclose(image_grid.boundary(np.array([5, 30], np.float32), np.array([5, 30], np.float32), np.zeros(2)), 1.0)

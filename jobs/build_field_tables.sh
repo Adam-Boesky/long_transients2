@@ -1,15 +1,15 @@
 #!/bin/bash
 # One field's source tables (python -m Extracting.field_tables) per array task.
 #   FIELDS="293 294 345" sbatch --array=0-2 jobs/build_field_tables.sh      task i builds the i-th field of FIELDS
-#   FIELD=860 sbatch -p test jobs/build_field_tables.sh                     one field (smoke test: ~12 min, 13 GB)
+#   FIELD=860 sbatch -p test jobs/build_field_tables.sh                     one field (smoke test: ~22 min, 26 GB)
 #   OVERWRITE=1 ...        rebuild the per-quadrant catalogs instead of reusing the cached ones
 #   ... --dependency=afterany:<fetch job ids>   start once the downloads have ended
 #
 #SBATCH -J build_field_tables
 #SBATCH -p shared
-#SBATCH -c 8
-#SBATCH --mem=20G
-#SBATCH -t 0-02:00
+#SBATCH -c 8                       # measured on field 863: 62% CPU efficiency, 25.9 GB peak
+#SBATCH --mem=30G
+#SBATCH -t 0-01:30
 #SBATCH -o /n/holystore01/LABS/berger_lab/Users/aboesky/long_transients2/logs/%x_%A_%a.out
 #SBATCH -e /n/holystore01/LABS/berger_lab/Users/aboesky/long_transients2/logs/%x_%A_%a.err
 set -uo pipefail

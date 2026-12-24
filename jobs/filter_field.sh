@@ -1,12 +1,13 @@
 #!/bin/bash
 # Filter one field per array task (python -m Filtering.filter_field) from its tables under $LT_DATA/fields/<field>/.
 #   FIELDS="345 370" sbatch --array=0-1 jobs/filter_field.sh
+#   ... --dependency=aftercorr:<build array id>   same FIELDS: each task starts when its own field's build ends
 #   FIELD=345 sbatch -p test --mem=96G jobs/filter_field.sh      smoke test / memory measurement
 #
 #SBATCH -J filter_field
 #SBATCH -p shared
-#SBATCH -c 4                       # the forced ZTF photometry runs one reference image per core (SLURM_CPUS_PER_TASK)
-#SBATCH --mem=48G
+#SBATCH -c 1                       # measured: about one core used; only the forced ZTF photometry is parallel
+#SBATCH --mem=26G                  # measured: 22.4 GB peak
 #SBATCH -t 0-01:00
 #SBATCH -o /n/holystore01/LABS/berger_lab/Users/aboesky/long_transients2/logs/%x_%A_%a.out
 #SBATCH -e /n/holystore01/LABS/berger_lab/Users/aboesky/long_transients2/logs/%x_%A_%a.err

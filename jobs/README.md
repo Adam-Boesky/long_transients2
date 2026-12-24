@@ -11,5 +11,6 @@ one command. `env.sh` loads the toolchain and the `long_transients2` env, enters
 `PS1_STACK_DIR` and single-thread BLAS.
 
 Patterns: one field per array task (`FIELDS="..." sbatch --array=0-N`); `--dependency=afterany:<ids>` to start
-after other jobs; `-J <name> --dependency=singleton` for a resumable campaign longer than the 3-day limit (N copies
+after other jobs; `--dependency=aftercorr:<array id>` with the same `FIELDS` to chain build and filter per field;
+`-J <name> --dependency=singleton` for a resumable campaign longer than the 3-day limit (N copies
 run one after another). Smoke-test a new script on `-p test` before an array.

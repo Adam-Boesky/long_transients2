@@ -109,6 +109,7 @@ class BlendGrid:
         """The separation (arcsec) inside which each pair's source is hidden: the grid, interpolated linearly in source
         magnitude, neighbour magnitude and the pair's direction in the image. Magnitudes off the grid take its edge;
         the angle wraps every 180 deg."""
+        src_mag, nbr_mag = np.asarray(src_mag, float), np.asarray(nbr_mag, float)   # float32 would round the clip past the edge
         return RegularGridInterpolator((self.src_mags, self.nbr_mags, self.angles), self.grid)(
             (np.clip(src_mag, self.src_mags[0], self.src_mags[-1]), np.clip(nbr_mag, self.nbr_mags[0], self.nbr_mags[-1]), np.asarray(angle) % 180))
 
