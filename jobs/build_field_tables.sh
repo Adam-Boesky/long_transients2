@@ -7,8 +7,8 @@
 #
 #SBATCH -J build_field_tables
 #SBATCH -p shared
-#SBATCH -c 8                       # measured on field 863: 62% CPU efficiency, 25.9 GB peak
-#SBATCH --mem=30G
+#SBATCH -c 8                       # measured on the 24 pilot fields: ~60% CPU efficiency, 20-29 GiB peak
+#SBATCH --mem=34G
 #SBATCH -t 0-01:30
 #SBATCH -o /n/holystore01/LABS/berger_lab/Users/aboesky/long_transients2/logs/%x_%A_%a.out
 #SBATCH -e /n/holystore01/LABS/berger_lab/Users/aboesky/long_transients2/logs/%x_%A_%a.err

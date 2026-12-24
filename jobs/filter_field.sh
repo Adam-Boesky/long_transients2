@@ -7,7 +7,7 @@
 #SBATCH -J filter_field
 #SBATCH -p shared
 #SBATCH -c 1                       # measured: about one core used; only the forced ZTF photometry is parallel
-#SBATCH --mem=26G                  # measured: 22.4 GB peak
+#SBATCH --mem=32G                  # 26G ran out on 1 of 24 pilot fields (sampled peaks reach 22.5 GB)
 #SBATCH -t 0-01:00
 #SBATCH -o /n/holystore01/LABS/berger_lab/Users/aboesky/long_transients2/logs/%x_%A_%a.out
 #SBATCH -e /n/holystore01/LABS/berger_lab/Users/aboesky/long_transients2/logs/%x_%A_%a.err
