@@ -3,8 +3,10 @@
 IRSA ships no PSF model with the reference images, so the build gives each (band, quadrant) image an empirical PSF
 (Anderson & King 2000, photutils `EPSFBuilder`) from the merged table's clean, isolated point sources (`psf_stars`,
 `build_epsfs`), saved under the field's `quadrants/` with its half-maximum width along EPSF_ANGLES (`epsf_widths`). An
-image in EXCLUDED_IMAGES, with fewer than MIN_PSF_STARS stars, or whose build raises, is left without one and reported
-(`image_failures`).
+image with fewer than EPSF_FALLBACK_BELOW stars, or whose ePSF is unsound (`check_epsf`), is built instead from the stars
+isolated from all but faint neighbours (`psf_stars(faint_neighbours=True)`); the file records which (`selection`). An
+image in EXCLUDED_IMAGES, with fewer than MIN_PSF_STARS of those, or whose ePSF is still unsound, is left without one
+and reported (`image_failures`).
 The forced photometry (`psf`) and the blend grids (`blend`) read the saved files.
 """
 import os
@@ -30,6 +32,10 @@ EPSF_OVERSAMPLING = 4        # photutils default; the coadd's ~1.8 px FWHM is un
 EPSF_STAMP_PX = 19           # star cutouts for the ePSF, radius 9 px: ZTF's own reference PSF radius (refimlog PSF RADIUS)
 EPSF_MAX_ITERS = 10
 MIN_PSF_STARS = 30           # an image with fewer has no ePSF: `build_epsfs` reports it
+EPSF_FALLBACK_BELOW = 100    # with fewer standard stars most ePSFs are noisy or diverge: the image uses the faint-neighbour stars
+SELECTIONS = ('standard', 'faint_neighbours')      # a saved ePSF's `selection`: `psf_stars`, plain or with `faint_neighbours`
+EPSF_WIDTH_RANGE = (0.6, 1.6)                # a sound ePSF's widths, over the header seeing (`check_epsf`)
+EPSF_CORE_PX, EPSF_CORE_MIN = 3.0, -0.01     # ... and the least value within this radius of its centre, over its peak
 EPSF_ANGLES = np.arange(0.0, 180.0, 5.0)   # deg, from +x towards +y in image pixels: the directions the ePSF's width is measured along
 # (field, band, ccd, qid) -> why: images left without an ePSF on purpose, so the filter fails that band on them
 EXCLUDED_IMAGES = {(715, 'r', 4, 3): "ZTF's PSF catalogue does not describe the image: no stars below a diagonal, false ones along it"}
@@ -41,26 +47,37 @@ PSF_STAR_NAN_DIST = 13.0          # px from a masked pixel: a clean 25 px stamp
 PSF_STAR_PSF_KRON_MAX = 0.05      # point-like in PS1: PSF - Kron below this (Chambers et al. 2016)
 PSF_STAR_ISOLATION = 15.0         # arcsec clear of other PS1 objects: the 19 px (~9.6" radius) stamp plus a neighbour's wing
 PSF_STAR_NEIGHBOUR_NSTACK = 3     # ... detected in more stacks than this (ps1_nStackDetections); fewer are mostly spurious
+# the faint-neighbour stars: beyond the inner radius, a neighbour this much fainter than the star (PS1 PSF mag, the image's band) is ignored
+PSF_STAR_FAINT_DMAG, PSF_STAR_FAINT_INNER = 3.0, 6.0     # mag (6% of the star's flux), arcsec
 
 
 # ----------------------------------------------------------------------------------------------- the stars
 
-def isolated(merged: pd.DataFrame, rows: np.ndarray) -> np.ndarray:
+def isolated(merged: pd.DataFrame, rows: np.ndarray, faint_band: Optional[str] = None) -> np.ndarray:
     """Which of `rows` (bool over the table) have no other row's PS1 object within PSF_STAR_ISOLATION, counting only
-    those detected in more than PSF_STAR_NEIGHBOUR_NSTACK stacks."""
+    those detected in more than PSF_STAR_NEIGHBOUR_NSTACK stacks. With `faint_band`, a neighbour beyond
+    PSF_STAR_FAINT_INNER that is PSF_STAR_FAINT_DMAG fainter than the row in that band does not count; one without a
+    magnitude does."""
     nb = np.flatnonzero((merged.ps1_idx.values >= 0) & (merged.ps1_nStackDetections.values > PSF_STAR_NEIGHBOUR_NSTACK))
     cand = np.flatnonzero(rows)
     pairs = cKDTree(sky_xyz(merged.ra.values[cand], merged.dec.values[cand])).sparse_distance_matrix(
         cKDTree(sky_xyz(merged.ps1_ra.values[nb], merged.ps1_dec.values[nb])), chord(PSF_STAR_ISOLATION), output_type='ndarray')
+    row, other = cand[pairs['i']], nb[pairs['j']]
+    crowds = other != row
+    if faint_band is not None:
+        mag = merged[f'{faint_band}_ps1_psf'].values
+        with np.errstate(invalid='ignore'):
+            crowds &= (pairs['v'] < chord(PSF_STAR_FAINT_INNER)) | ~(mag[other] >= mag[row] + PSF_STAR_FAINT_DMAG)
     out = np.asarray(rows, bool).copy()
-    out[cand[pairs['i'][nb[pairs['j']] != cand[pairs['i']]]]] = False
+    out[row[crowds]] = False
     return out
 
 
-def psf_stars(merged: pd.DataFrame) -> Dict[str, np.ndarray]:
+def psf_stars(merged: pd.DataFrame, faint_neighbours: bool = False) -> Dict[str, np.ndarray]:
     """Per band, the merged table's rows each image's ePSF is built from: ZTF detections matched to a PS1 object that
     is point-like in the band, with S/N >= PSF_STAR_SNR_MIN, inside the tight chi / sharp locus, clear of masked pixels and
-    of bright stars' masks (`bright_star_masked`), and `isolated`. Depends on no filter cut."""
+    of bright stars' masks (`bright_star_masked`), and `isolated`; with `faint_neighbours`, isolated from all but faint
+    neighbours in the band. Depends on no filter cut."""
     base = (merged.ztf_idx.values >= 0) & (merged.ps1_idx.values >= 0) & ~bright_star_masked(merged)   # matched, unmasked
     col = lambda b, c: merged[f'{b}_{c}'].values
     with np.errstate(invalid='ignore'):
@@ -68,6 +85,8 @@ def psf_stars(merged: pd.DataFrame) -> Dict[str, np.ndarray]:
                     & (col(b, 'ztf_chi') <= PSF_STAR_CHI) & (np.abs(col(b, 'ztf_sharp')) <= PSF_STAR_SHARP)
                     & (col(b, 'ztf_nan_dist') > PSF_STAR_NAN_DIST) & (col(b, 'ps1_psf') - col(b, 'ps1_kron') < PSF_STAR_PSF_KRON_MAX)
                  for b in BANDS}
+    if faint_neighbours:
+        return {b: isolated(merged, clean[b], b) for b in BANDS}
     iso = isolated(merged, np.any(list(clean.values()), axis=0))
     return {b: clean[b] & iso for b in BANDS}
 
@@ -107,6 +126,20 @@ def epsf_widths(epsf) -> np.ndarray:
     return np.array([half_width(a) + half_width(a + 180) for a in EPSF_ANGLES])
 
 
+def check_epsf(f: dict) -> None:
+    """Raises unless a saved ePSF (`load_epsf`'s arrays) is a sound PSF: its widths within EPSF_WIDTH_RANGE of the header
+    seeing, and no value within EPSF_CORE_PX of its centre below EPSF_CORE_MIN of its peak (a diverged build has a hole)."""
+    w = np.asarray(f['widths'], float) / float(f['fwhm_header'])
+    if w.min() < EPSF_WIDTH_RANGE[0] or w.max() > EPSF_WIDTH_RANGE[1]:
+        raise RuntimeError(f'ePSF width {w.min():.2f} to {w.max():.2f} of the header seeing, outside {EPSF_WIDTH_RANGE[0]:g} to {EPSF_WIDTH_RANGE[1]:g}')
+    d = np.asarray(f['data'], float)
+    oy, ox = np.broadcast_to(np.atleast_1d(f['oversampling']), 2).astype(float)
+    yy, xx = np.indices(d.shape)
+    core = d[np.hypot((xx - f['origin'][0]) / ox, (yy - f['origin'][1]) / oy) < EPSF_CORE_PX].min() / d.max()
+    if core < EPSF_CORE_MIN:
+        raise RuntimeError(f'ePSF core falls to {100 * core:.0f}% of its peak, below {100 * EPSF_CORE_MIN:g}%')
+
+
 # ----------------------------------------------------------------------------------------------- saved per image
 
 def epsf_path(field: int, ccd: int, qid: int, band: str, data_dir: Optional[str] = None) -> str:
@@ -115,9 +148,10 @@ def epsf_path(field: int, ccd: int, qid: int, band: str, data_dir: Optional[str]
 
 def load_epsf(path: str):
     """(the saved ePSF as a model, its file's arrays): `key`, `n_stars`, `widths` (arcsec, at `angles`), `cd` (the image's
-    pixel-to-sky matrix, deg per px) and `fwhm_header` (arcsec)."""
+    pixel-to-sky matrix, deg per px), `fwhm_header` (arcsec) and `selection` (SELECTIONS: the stars it was built from)."""
     with np.load(path) as z:
         f = {k: z[k] for k in z.files}
+    f.setdefault('selection', np.array(SELECTIONS[0]))      # files from before the fallback: all standard
     return ImagePSF(f['data'], oversampling=f['oversampling'], origin=f['origin']), f
 
 
@@ -146,37 +180,56 @@ def try_image(path: str, build) -> Optional[str]:
 
 
 def _epsf_job(args) -> Optional[str]:
-    """One image's ePSF from its stars (ra, dec), saved with its widths; cached, keyed by the stars and the build's
-    parameters. Returns the error that left it without one (`try_image`): in EXCLUDED_IMAGES, too few stars, or whatever
-    the build raised."""
-    field, b, ccd, qid, data_dir, ra, dec, overwrite = args
-    key = _digest(np.asarray(ra, float), np.asarray(dec, float), np.array([EPSF_OVERSAMPLING, EPSF_STAMP_PX, EPSF_MAX_ITERS], float), EPSF_ANGLES)
+    """One image's ePSF, saved with its widths and its stars' `selection`; cached, keyed by the stars and the build's
+    parameters. From the standard stars (ra, dec) if there are EPSF_FALLBACK_BELOW and the ePSF is sound (`check_epsf`),
+    else from `fallback`'s (ra, dec), if given. Returns the error that left it without one (`try_image`): in
+    EXCLUDED_IMAGES, too few stars, whatever the build raised, or an unsound ePSF."""
+    field, b, ccd, qid, data_dir, ra, dec, overwrite, fallback = args
+    path = epsf_path(field, ccd, qid, b, data_dir)
 
-    def build():
-        if len(ra) < MIN_PSF_STARS:
-            raise RuntimeError(f'{len(ra)} PSF stars, fewer than MIN_PSF_STARS = {MIN_PSF_STARS}')
-        image = load_refimg(refimg_path(os.path.join(data_dir or get_data_path(), 'ztf_data'), field, ccd, qid, b), b)
-        epsf = build_epsf(image.data - background(image).back(), *image.wcs.world_to_pixel_values(np.asarray(ra, float), np.asarray(dec, float)))
-        return dict(data=np.asarray(epsf.data, float), oversampling=np.asarray(epsf.oversampling), origin=np.asarray(epsf.origin, float),
-                    n_stars=len(ra), widths=epsf_widths(epsf) * image.pixel_scale, angles=EPSF_ANGLES, cd=image.wcs.pixel_scale_matrix,
-                    fwhm_header=image.fwhm_px * image.pixel_scale)
-    def cached():
+    def saved(ra, dec, selection, why=''):
+        ra, dec = np.asarray(ra, float), np.asarray(dec, float)
+        key = _digest(ra, dec, np.array([EPSF_OVERSAMPLING, EPSF_STAMP_PX, EPSF_MAX_ITERS], float), EPSF_ANGLES,
+                      *([] if selection == SELECTIONS[0] else [np.frombuffer(selection.encode(), np.uint8)]))    # the standard key predates `selection`
+
+        def build():
+            if len(ra) < MIN_PSF_STARS:
+                raise RuntimeError(f'{len(ra)} {selection} PSF stars, fewer than MIN_PSF_STARS = {MIN_PSF_STARS}')
+            image = load_refimg(refimg_path(os.path.join(data_dir or get_data_path(), 'ztf_data'), field, ccd, qid, b), b)
+            epsf = build_epsf(image.data - background(image).back(), *image.wcs.world_to_pixel_values(ra, dec))
+            return dict(data=np.asarray(epsf.data, float), oversampling=np.asarray(epsf.oversampling), origin=np.asarray(epsf.origin, float),
+                        n_stars=len(ra), widths=epsf_widths(epsf) * image.pixel_scale, angles=EPSF_ANGLES, cd=image.wcs.pixel_scale_matrix,
+                        fwhm_header=image.fwhm_px * image.pixel_scale, selection=selection, fallback_reason=why)
+        check_epsf(cached_npz(path, key, build, overwrite))
+
+    def one():
         if (field, b, ccd, qid) in EXCLUDED_IMAGES:      # before the cache: an earlier build's file must go
             raise RuntimeError(f'excluded: {EXCLUDED_IMAGES[field, b, ccd, qid]}')
-        return cached_npz(path, key, build, overwrite)
-    path = epsf_path(field, ccd, qid, b, data_dir)
-    return try_image(path, cached)
+        if fallback is None:
+            return saved(ra, dec, SELECTIONS[0])
+        why = f'{len(ra)} standard PSF stars, fewer than EPSF_FALLBACK_BELOW = {EPSF_FALLBACK_BELOW}'
+        if len(ra) >= EPSF_FALLBACK_BELOW:
+            try:
+                return saved(ra, dec, SELECTIONS[0])
+            except Exception as e:
+                why = f'{type(e).__name__}: {e}'
+        saved(*fallback, SELECTIONS[1], why)
+    return try_image(path, one)
 
 
 def build_epsfs(field: int, src: pd.DataFrame, stars: Dict[str, np.ndarray], data_dir: Optional[str] = None, n_jobs: Optional[int] = None,
-                overwrite: bool = False) -> pd.DataFrame:
+                overwrite: bool = False, fallback: Optional[Dict[str, np.ndarray]] = None) -> pd.DataFrame:
     """Build and save the ePSF of every reference image (band b, `{b}_ccd`, `{b}_qid`) the table's rows lie on, each from
-    its `stars[b]` rows. Images run in `n_jobs` processes (`run_jobs`). Returns the images left without one
-    (`image_failures`)."""
-    tasks = []
+    its `stars[b]` rows, or from its `fallback[b]` rows where those are too few or give an unsound ePSF (`_epsf_job`).
+    Images run in `n_jobs` processes (`run_jobs`). Returns the images left without one (`image_failures`, `n_stars`
+    the last selection tried)."""
+    tasks, n_stars = [], []
     for b in BANDS:
         ccd, qid = row_images(src, b)
         for c, q in images_of(src, b):
-            st = (ccd == c) & (qid == q) & stars[b]
-            tasks.append((field, b, c, q, data_dir, src.ra.values[st], src.dec.values[st], overwrite))
-    return image_failures('epsf', tasks, run_jobs(_epsf_job, tasks, n_jobs), [len(t[5]) for t in tasks])
+            on = (ccd == c) & (qid == q)
+            st, fb = on & stars[b], on & fallback[b] if fallback is not None else None
+            tasks.append((field, b, c, q, data_dir, src.ra.values[st], src.dec.values[st], overwrite,
+                          None if fb is None else (src.ra.values[fb], src.dec.values[fb])))
+            n_stars.append(int(st.sum() if fb is None else fb.sum()))
+    return image_failures('epsf', tasks, run_jobs(_epsf_job, tasks, n_jobs), n_stars)

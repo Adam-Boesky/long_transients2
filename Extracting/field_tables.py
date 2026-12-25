@@ -11,8 +11,9 @@
      one row per unmatched PS1 object. Two lookups at every row's position are added as columns: the PS1 skycell it
      falls on (`ps1_skycells.annotate_skycells`) and whether it lies in a bright star's mask
      (`bright_stars.annotate_bright_stars`);
-  7. each reference image's ePSF, from the merged table's clean, isolated point sources (`epsf.build_epsfs`), and
-     from it the image's blend grid (`blend.build_blend_grids`).
+  7. each reference image's ePSF, from the merged table's clean, isolated point sources, or those isolated from all but
+     faint neighbours where they are too few or give an unsound ePSF (`epsf.build_epsfs`), and from it the image's
+     blend grid (`blend.build_blend_grids`).
 
 Files: ztf_objects.py (steps 1-2 and each image's mask, depth and coverage), ztf_kron.py (step 5), bright_stars.py (the
 bright stars: they seed their own basins and mask the objects around them), this file (PS1, the merged table, the driver).
@@ -275,7 +276,7 @@ def build_field(field: int, quadrants: Sequence[Tuple[int, int]], data_dir: Opti
     ztf.to_parquet(os.path.join(out, 'ztf.parquet'))
     ps1.to_parquet(os.path.join(out, 'ps1.parquet'))
     merged.to_parquet(os.path.join(out, 'merged.parquet'))
-    failures = pd.concat([build_epsfs(field, merged, psf_stars(merged), data_dir, n_jobs, overwrite),
+    failures = pd.concat([build_epsfs(field, merged, psf_stars(merged), data_dir, n_jobs, overwrite, psf_stars(merged, faint_neighbours=True)),
                           build_blend_grids(field, merged, data_dir, n_jobs, overwrite)]).drop_duplicates(['band', 'ccd', 'qid'])   # an image's first failure
     failures.to_csv(os.path.join(out, IMAGE_FAILURES), index=False)
     print(f'field {field}: {len(failures)} images without an ePSF and blend grid' + ''.join(

@@ -111,6 +111,17 @@ def test_the_field_epsfs_are_built_once_saved_and_read_by_the_forced_photometry(
     failed = epsf_mod.build_epsfs(860, src, stars, str(tmp_path))
     assert failed.error.tolist() == ['RuntimeError: excluded: faulty catalogue'] and not os.path.exists(path)
     monkeypatch.delitem(epsf_mod.EXCLUDED_IMAGES, (860, 'r', 5, 2))
+    few = {**stars, 'r': np.arange(n) < 40}                                           # under EPSF_FALLBACK_BELOW: built from the fallback stars
+    assert not len(epsf_mod.build_epsfs(860, src, few, str(tmp_path), fallback=stars))
+    saved = epsf_mod.load_epsf(path)[1]
+    assert str(saved['selection']) == 'faint_neighbours' and int(saved['n_stars']) == n - 2 and 'fewer than EPSF_FALLBACK_BELOW' in str(saved['fallback_reason'])
+    monkeypatch.setattr(epsf_mod, 'EPSF_FALLBACK_BELOW', 30)                          # enough standard stars, an unsound ePSF: the fallback, and its failure reported
+    monkeypatch.setattr(epsf_mod, 'EPSF_CORE_MIN', 1.0)
+    failed = epsf_mod.build_epsfs(860, src, few, str(tmp_path), fallback=stars)
+    assert failed.n_stars.tolist() == [n - 2] and 'ePSF core falls' in failed.error[0] and not os.path.exists(path)
+    monkeypatch.setattr(epsf_mod, 'EPSF_CORE_MIN', -0.01)
+    assert not len(epsf_mod.build_epsfs(860, src, few, str(tmp_path), fallback=stars)) and str(epsf_mod.load_epsf(path)[1]['selection']) == 'standard'
+    monkeypatch.setattr(epsf_mod, 'EPSF_FALLBACK_BELOW', 100)
     epsf_mod.build_epsfs(860, src, stars, str(tmp_path))
     monkeypatch.setattr(psf, 'fit_psf', lambda *a: (None, None, None, None))                 # a target without usable pixels is an error
     with pytest.raises(RuntimeError, match='1 of 1 forced targets have no usable pixels'):

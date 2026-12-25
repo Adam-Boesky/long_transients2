@@ -24,3 +24,8 @@ def test_the_epsf_stars_are_clean_isolated_ps1_point_sources_whatever_the_filter
     for neighbour, star in ((near(12.0, 4), False), (near(12.0, 3), True), (near(16.0, 10), True),   # PS1 objects in > 3 stacks within 15"
                             (near(8.0, np.nan, ps1=False), True)):                                     # a ZTF-only neighbour does not count
         assert epsf_mod.psf_stars(pd.concat([rows.iloc[:1], pd.DataFrame([neighbour])], ignore_index=True))['r'][0] == star, neighbour
+    faint = lambda arcsec, mag: {**near(arcsec, 10), 'r_ps1_psf': mag}        # the faint-neighbour stars: r band, the star at 18.0
+    for neighbour, star in ((faint(12.0, 21.5), True), (faint(12.0, 20.5), False), (faint(5.0, 21.5), False),   # 3 mag fainter beyond 6" is ignored
+                            (faint(12.0, np.nan), False)):                                                         # no magnitude: counts
+        both = pd.concat([rows.iloc[:1], pd.DataFrame([neighbour])], ignore_index=True)
+        assert epsf_mod.psf_stars(both, faint_neighbours=True)['r'][0] == star and not epsf_mod.psf_stars(both)['r'][0], neighbour
