@@ -36,7 +36,7 @@ def scene():
     im = Image(band='r', name='synthetic', data=data.astype(np.float32), wcs=w, zero_point=26.0, fwhm_px=2.355 * SIGMA, pixel_scale=1.0,
                gain=100.0, mag_limit=None, header=fits.Header())
     quad = psf.Quadrant(im)
-    epsf = epsf_mod.build_epsf(quad.sub, stars[:, 0] + quad.pad, stars[:, 1] + quad.pad)
+    epsf = epsf_mod.build_epsf(quad.sub, stars[:, 0] + quad.pad, stars[:, 1] + quad.pad).epsf
     return quad, epsf, pair
 
 
@@ -87,6 +87,9 @@ def test_the_field_epsfs_are_built_once_saved_and_read_by_the_forced_photometry(
     path = epsf_mod.epsf_path(860, 5, 2, 'r', str(tmp_path))
     saved = epsf_mod.load_epsf(path)[1]
     assert int(saved['n_stars']) == n - 2 and saved['widths'].shape == epsf_mod.EPSF_ANGLES.shape
+    assert 0 < saved['iterations'] <= epsf_mod.EPSF_MAX_ITERS and saved['n_excluded'] == 0 and saved['n_fit_failed'] == 0          # the build's record
+    assert saved['converged'] and saved['build_converged']
+    assert 0 < saved['converged_fraction'] <= 1 and 0 < saved['epsf_change'] < 0.01 and saved['fit_box'].shape == (2,) and str(saved['photutils'])
     blend.build_blend_grids(860, src, str(tmp_path))
     g = blend.field_blend_grids(860, str(tmp_path))['r']
     assert list(g) == [(5, 2)] and np.allclose(g[5, 2].cd, im.wcs.pixel_scale_matrix)

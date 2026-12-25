@@ -67,7 +67,7 @@ def fits_figure(field: int, src: pd.DataFrame, rows: np.ndarray, path: str, n: i
             quad = psf.Quadrant(load_refimg(refimg_path(ztf_dir, field, key[1], key[2], b), b))
             here = (src[f'{b}_ccd'].values == key[1]) & (src[f'{b}_qid'].values == key[2])
             st = src[here & psf_stars_saved(src, b)]
-            epsf = epsf_mod.build_epsf(quad.sub, *quad.to_pixel(st.ra.values, st.dec.values))
+            epsf = epsf_mod.build_epsf(quad.sub, *quad.to_pixel(st.ra.values, st.dec.values)).epsf
             det = src[here & np.isfinite(src[f'{b}_ztf_psf'].values) & ~src[f'{b}_ztf_forced'].values]
             cache[key] = (quad, epsf, det, cKDTree(sky_xyz(det.ra.values, det.dec.values)))
         quad, epsf, det, tree = cache[key]

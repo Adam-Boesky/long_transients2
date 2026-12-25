@@ -6,7 +6,7 @@ IRSA ships no PSF model with the reference images, so the build gives each (band
 image with fewer than EPSF_FALLBACK_BELOW stars, or whose ePSF is unsound (`check_epsf`), is built instead from the stars
 isolated from all but faint neighbours (`psf_stars(faint_neighbours=True)`); the file records which (`selection`). An
 image in EXCLUDED_IMAGES, with fewer than MIN_PSF_STARS of those, or whose ePSF is still unsound, is left without one
-and reported (`image_failures`).
+and reported (`image_failures`). Each file also records how its build went (`build_record`).
 The forced photometry (`psf`) and the blend grids (`blend`) read the saved files.
 """
 import os
@@ -14,9 +14,10 @@ from typing import Dict, Optional
 
 import numpy as np
 import pandas as pd
+import photutils
 from astropy.nddata import NDData
 from astropy.table import Table
-from photutils.psf import EPSFBuilder, EPSFFitter, ImagePSF, extract_stars
+from photutils.psf import EPSFBuilder, ImagePSF, extract_stars
 from scipy.ndimage import map_coordinates
 from scipy.spatial import cKDTree
 
@@ -30,7 +31,9 @@ from .utils import _digest, cached_npz, chord, get_data_path, images_of, row_ima
 
 EPSF_OVERSAMPLING = 4        # photutils default; the coadd's ~1.8 px FWHM is undersampled
 EPSF_STAMP_PX = 19           # star cutouts for the ePSF, radius 9 px: ZTF's own reference PSF radius (refimlog PSF RADIUS)
-EPSF_MAX_ITERS = 10
+EPSF_MAX_ITERS = 20          # a build stops when its star centres settle: the slowest of 39 test images took 18
+EPSF_ALIAS_PASSBAND = 0.7    # cycles per px; photutils' value for seeing-limited data (default 0.8): the same ePSF in fewer iterations
+EPSF_REFINEMENT_ITERS = 0    # the refinement restores signal near 1 cycle per px, which a ~2 px FWHM has none of, at 2.7x the time
 MIN_PSF_STARS = 30           # an image with fewer has no ePSF: `build_epsfs` reports it
 EPSF_FALLBACK_BELOW = 100    # with fewer standard stars most ePSFs are noisy or diverge: the image uses the faint-neighbour stars
 SELECTIONS = ('standard', 'faint_neighbours')      # a saved ePSF's `selection`: `psf_stars`, plain or with `faint_neighbours`
@@ -94,17 +97,33 @@ def psf_stars(merged: pd.DataFrame, faint_neighbours: bool = False) -> Dict[str,
 # ----------------------------------------------------------------------------------------------- one ePSF
 
 def build_epsf(sub: np.ndarray, x: np.ndarray, y: np.ndarray):
-    """The ePSF of the background-subtracted image `sub` from stars at its pixel positions (x, y); stars whose stamp
-    leaves the array are dropped."""
+    """The ePSF build (photutils `EPSFBuildResults`: `.epsf` and the build's diagnostics) of the background-subtracted
+    image `sub` from stars at its pixel positions (x, y); stars whose stamp leaves the array are dropped."""
     h = EPSF_STAMP_PX // 2 + 1
     ny, nx = sub.shape
     x, y = np.asarray(x), np.asarray(y)
     inside = (x >= h) & (x < nx - h) & (y >= h) & (y < ny - h)
     stars = extract_stars(NDData(np.nan_to_num(sub)), Table({'x': x[inside], 'y': y[inside]}), size=EPSF_STAMP_PX)
-    fitter = EPSFFitter()
-    fitter.fit_boxsize = tuple(int(n) for n in fitter.fit_boxsize)     # as an array, astropy's overlap check crashes on a star that drifts off its stamp
-    epsf, _ = EPSFBuilder(oversampling=EPSF_OVERSAMPLING, maxiters=EPSF_MAX_ITERS, progress_bar=False, fitter=fitter)(stars)
-    return epsf
+    return EPSFBuilder(oversampling=EPSF_OVERSAMPLING, maxiters=EPSF_MAX_ITERS, alias_passband=EPSF_ALIAS_PASSBAND,
+                       refinement_iters=EPSF_REFINEMENT_ITERS, progress_bar=False)(stars)
+
+
+def build_record(result) -> dict:
+    """What photutils reports of an ePSF build, as saved with the ePSF: whether the star centres settled (`converged`
+    after the last iteration, `build_converged` after the last before any refinement), the `iterations` run, the last
+    one's `converged_fraction` of stars, largest and common centre shift (px) and `epsf_change` (largest, over the peak),
+    the stars excluded and those whose fit failed, the smoothing kernel's side (ePSF grid points; 0: none) and the fit
+    box (px) it chose, and `center_asymmetry` (px: the ePSF's centre of mass from its centre of symmetry)."""
+    info = result.iteration_info
+    last, built = info[-1], info[info['stage'] == 'build'][-1]
+    asym = result.center_asymmetry
+    return dict(converged=bool(result.converged), build_converged=bool(built['converged']), iterations=int(result.iterations),
+                converged_fraction=float(result.final_converged_fraction), center_shift_max=float(result.final_center_accuracy),
+                center_shift_common=float(last['common_center_shift']), epsf_change=float(last['max_epsf_change']),
+                n_excluded=int(result.n_excluded_stars), n_fit_failed=int(last['n_fit_failed']),
+                smoothing_px=0 if result.smoothing_kernel is None else result.smoothing_kernel.shape[0],
+                fit_box=np.array(result.fit_shape if result.fit_shape is not None else (0, 0), int),
+                center_asymmetry=np.array(asym if asym is not None else (np.nan, np.nan), float), photutils=photutils.__version__)
 
 
 def epsf_widths(epsf) -> np.ndarray:
@@ -148,7 +167,8 @@ def epsf_path(field: int, ccd: int, qid: int, band: str, data_dir: Optional[str]
 
 def load_epsf(path: str):
     """(the saved ePSF as a model, its file's arrays): `key`, `n_stars`, `widths` (arcsec, at `angles`), `cd` (the image's
-    pixel-to-sky matrix, deg per px), `fwhm_header` (arcsec) and `selection` (SELECTIONS: the stars it was built from)."""
+    pixel-to-sky matrix, deg per px), `fwhm_header` (arcsec), `selection` (SELECTIONS: the stars it was built from) and
+    the build's diagnostics (`build_record`)."""
     with np.load(path) as z:
         f = {k: z[k] for k in z.files}
     f.setdefault('selection', np.array(SELECTIONS[0]))      # files from before the fallback: all standard
@@ -189,17 +209,19 @@ def _epsf_job(args) -> Optional[str]:
 
     def saved(ra, dec, selection, why=''):
         ra, dec = np.asarray(ra, float), np.asarray(dec, float)
-        key = _digest(ra, dec, np.array([EPSF_OVERSAMPLING, EPSF_STAMP_PX, EPSF_MAX_ITERS], float), EPSF_ANGLES,
+        key = _digest(ra, dec, np.array([EPSF_OVERSAMPLING, EPSF_STAMP_PX, EPSF_MAX_ITERS, EPSF_ALIAS_PASSBAND, EPSF_REFINEMENT_ITERS], float), EPSF_ANGLES,
+                      np.frombuffer(photutils.__version__.encode(), np.uint8),                                   # another photutils builds another ePSF
                       *([] if selection == SELECTIONS[0] else [np.frombuffer(selection.encode(), np.uint8)]))    # the standard key predates `selection`
 
         def build():
             if len(ra) < MIN_PSF_STARS:
                 raise RuntimeError(f'{len(ra)} {selection} PSF stars, fewer than MIN_PSF_STARS = {MIN_PSF_STARS}')
             image = load_refimg(refimg_path(os.path.join(data_dir or get_data_path(), 'ztf_data'), field, ccd, qid, b), b)
-            epsf = build_epsf(image.data - background(image).back(), *image.wcs.world_to_pixel_values(ra, dec))
+            result = build_epsf(image.data - background(image).back(), *image.wcs.world_to_pixel_values(ra, dec))
+            epsf = result.epsf
             return dict(data=np.asarray(epsf.data, float), oversampling=np.asarray(epsf.oversampling), origin=np.asarray(epsf.origin, float),
                         n_stars=len(ra), widths=epsf_widths(epsf) * image.pixel_scale, angles=EPSF_ANGLES, cd=image.wcs.pixel_scale_matrix,
-                        fwhm_header=image.fwhm_px * image.pixel_scale, selection=selection, fallback_reason=why)
+                        fwhm_header=image.fwhm_px * image.pixel_scale, selection=selection, fallback_reason=why, **build_record(result))
         check_epsf(cached_npz(path, key, build, overwrite))
 
     def one():
