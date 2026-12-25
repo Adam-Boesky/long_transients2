@@ -3,8 +3,9 @@
 IRSA ships no PSF model with the reference images, so the build gives each (band, quadrant) image an empirical PSF
 (Anderson & King 2000, photutils `EPSFBuilder`) from the merged table's clean, isolated point sources (`psf_stars`,
 `build_epsfs`), saved under the field's `quadrants/` with its half-maximum width along EPSF_ANGLES (`epsf_widths`). An
-image with fewer than MIN_PSF_STARS stars raises. The forced photometry (`psf`) and the blend grids (`blend`) read the
-saved files.
+image in EXCLUDED_IMAGES, with fewer than MIN_PSF_STARS stars, or whose build raises, is left without one and reported
+(`image_failures`).
+The forced photometry (`psf`) and the blend grids (`blend`) read the saved files.
 """
 import os
 from typing import Dict, Optional
@@ -28,8 +29,10 @@ from .utils import _digest, cached_npz, chord, get_data_path, images_of, row_ima
 EPSF_OVERSAMPLING = 4        # photutils default; the coadd's ~1.8 px FWHM is undersampled
 EPSF_STAMP_PX = 19           # star cutouts for the ePSF, radius 9 px: ZTF's own reference PSF radius (refimlog PSF RADIUS)
 EPSF_MAX_ITERS = 10
-MIN_PSF_STARS = 30           # an image with fewer has no ePSF: `build_epsfs` raises
+MIN_PSF_STARS = 30           # an image with fewer has no ePSF: `build_epsfs` reports it
 EPSF_ANGLES = np.arange(0.0, 180.0, 5.0)   # deg, from +x towards +y in image pixels: the directions the ePSF's width is measured along
+# (field, band, ccd, qid) -> why: images left without an ePSF on purpose, so the filter fails that band on them
+EXCLUDED_IMAGES = {(715, 'r', 4, 3): "ZTF's PSF catalogue does not describe the image: no stars below a diagonal, false ones along it"}
 # the stars
 PSF_STAR_SNR_MIN = 30.0           # ZTF PSF S/N; it plateaus near 45 brighter than ~18.5 mag (DAOPhot error ~ chi), so 30 keeps every bright star
 PSF_STAR_MAG_MIN = 15.0           # brighter than this ZTF saturates
@@ -120,34 +123,60 @@ def load_epsf(path: str):
 
 # ----------------------------------------------------------------------------------------------- the field
 
-def _epsf_job(args) -> int:
+FAILURE_COLS = ['band', 'ccd', 'qid', 'step', 'n_stars', 'error']    # of `image_failures`
+
+
+def image_failures(step: str, tasks: list, errors: list, n_stars: Optional[list] = None) -> pd.DataFrame:
+    """The images a build step left without its file: one FAILURE_COLS row per task (field, band, ccd, qid, ...) whose
+    job returned an error. `n_stars` is each task's PSF-star count (-1 if not given)."""
+    n_stars = n_stars or [-1] * len(tasks)
+    return pd.DataFrame([(t[1], t[2], t[3], step, n, e) for t, n, e in zip(tasks, n_stars, errors) if e is not None], columns=FAILURE_COLS)
+
+
+def try_image(path: str, build) -> Optional[str]:
+    """Runs `build()`, which saves an image's file at `path`. Returns None, or the error it raised, with any file an
+    earlier build left at `path` removed: an image has the file only if its last build succeeded."""
+    try:
+        build()
+    except Exception as e:
+        if os.path.exists(path):
+            os.remove(path)
+        return f'{type(e).__name__}: {e}'
+    return None
+
+
+def _epsf_job(args) -> Optional[str]:
     """One image's ePSF from its stars (ra, dec), saved with its widths; cached, keyed by the stars and the build's
-    parameters. Returns the star count."""
+    parameters. Returns the error that left it without one (`try_image`): in EXCLUDED_IMAGES, too few stars, or whatever
+    the build raised."""
     field, b, ccd, qid, data_dir, ra, dec, overwrite = args
     key = _digest(np.asarray(ra, float), np.asarray(dec, float), np.array([EPSF_OVERSAMPLING, EPSF_STAMP_PX, EPSF_MAX_ITERS], float), EPSF_ANGLES)
 
     def build():
+        if len(ra) < MIN_PSF_STARS:
+            raise RuntimeError(f'{len(ra)} PSF stars, fewer than MIN_PSF_STARS = {MIN_PSF_STARS}')
         image = load_refimg(refimg_path(os.path.join(data_dir or get_data_path(), 'ztf_data'), field, ccd, qid, b), b)
         epsf = build_epsf(image.data - background(image).back(), *image.wcs.world_to_pixel_values(np.asarray(ra, float), np.asarray(dec, float)))
         return dict(data=np.asarray(epsf.data, float), oversampling=np.asarray(epsf.oversampling), origin=np.asarray(epsf.origin, float),
                     n_stars=len(ra), widths=epsf_widths(epsf) * image.pixel_scale, angles=EPSF_ANGLES, cd=image.wcs.pixel_scale_matrix,
                     fwhm_header=image.fwhm_px * image.pixel_scale)
-    return int(cached_npz(epsf_path(field, ccd, qid, b, data_dir), key, build, overwrite)['n_stars'])
+    def cached():
+        if (field, b, ccd, qid) in EXCLUDED_IMAGES:      # before the cache: an earlier build's file must go
+            raise RuntimeError(f'excluded: {EXCLUDED_IMAGES[field, b, ccd, qid]}')
+        return cached_npz(path, key, build, overwrite)
+    path = epsf_path(field, ccd, qid, b, data_dir)
+    return try_image(path, cached)
 
 
 def build_epsfs(field: int, src: pd.DataFrame, stars: Dict[str, np.ndarray], data_dir: Optional[str] = None, n_jobs: Optional[int] = None,
-                overwrite: bool = False) -> None:
+                overwrite: bool = False) -> pd.DataFrame:
     """Build and save the ePSF of every reference image (band b, `{b}_ccd`, `{b}_qid`) the table's rows lie on, each from
-    its `stars[b]` rows. Images run in `n_jobs` processes (`run_jobs`). Raises, naming every such image, if any has
-    fewer than MIN_PSF_STARS stars."""
+    its `stars[b]` rows. Images run in `n_jobs` processes (`run_jobs`). Returns the images left without one
+    (`image_failures`)."""
     tasks = []
     for b in BANDS:
         ccd, qid = row_images(src, b)
         for c, q in images_of(src, b):
             st = (ccd == c) & (qid == q) & stars[b]
             tasks.append((field, b, c, q, data_dir, src.ra.values[st], src.dec.values[st], overwrite))
-    short = [f'{t[1]} {quadrant_name(t[2], t[3])}: {len(t[5])}' for t in tasks if len(t[5]) < MIN_PSF_STARS]
-    if short:
-        raise RuntimeError(f'field {field}: {len(short)} of {len(tasks)} images have fewer than MIN_PSF_STARS = {MIN_PSF_STARS} PSF stars, '
-                           f'so no ePSF ({"; ".join(short)})')
-    run_jobs(_epsf_job, tasks, n_jobs)
+    return image_failures('epsf', tasks, run_jobs(_epsf_job, tasks, n_jobs), [len(t[5]) for t in tasks])

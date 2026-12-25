@@ -31,7 +31,7 @@ from .epsf import build_epsfs, psf_stars
 from .bright_stars import annotate_bright_stars, bright_star_table
 from .ps1_stack import BANDS
 from .utils import at, attach_columns, chord, chord_to_arcsec, sky_xyz
-from .ztf_objects import (DEPTH_COLS, MATCH_ARCSEC, field_band, field_dir, field_quadrants, merge_bands,
+from .ztf_objects import (DEPTH_COLS, MATCH_ARCSEC, field_band, field_dir, field_quadrants, merge_bands, quadrant_name,
     mutual_nearest, _quadrant_sky_grid, ztf_coverage)
 from .ztf_kron import cull_detections, kept_objects, kron_pass
 
@@ -178,6 +178,7 @@ def merge_tables(bands: Dict[str, pd.DataFrame], ztf: pd.DataFrame, ps1: pd.Data
 
 
 NEAREST_MAX_ARCSEC = 60.0       # nearest_other_arcsec is NaN beyond this
+IMAGE_FAILURES = 'image_failures.csv'   # in the field directory: `epsf.FAILURE_COLS` per image left without an ePSF and blend grid
 
 
 def nearest_other(merged: pd.DataFrame, max_arcsec: float = NEAREST_MAX_ARCSEC) -> np.ndarray:
@@ -251,7 +252,7 @@ def build_field(field: int, quadrants: Sequence[Tuple[int, int]], data_dir: Opti
     """Build one field's tables (the steps in the module docstring). Writes ztf_<b>.parquet, ztf.parquet, ps1.parquet
     and merged.parquet under the field directory; returns (bands, ztf, ps1, merged). Each table carries the row
     indices of the tables it was made from (`{b}_idx` on ztf, `ztf_idx` / `ps1_idx` on merged). Also saves each
-    image's ePSF and blend grid under `quadrants/`. The Kron pass and the bright-star masks read the field's Gaia table."""
+    image's ePSF and blend grid under `quadrants/`, and the images left without them in IMAGE_FAILURES. The Kron pass and the bright-star masks read the field's Gaia table."""
     out = field_dir(field, data_dir)
     os.makedirs(out, exist_ok=True)
     bands = {b: field_band(field, quadrants, b, data_dir, n_jobs=n_jobs, overwrite=overwrite) for b in BANDS}
@@ -274,12 +275,31 @@ def build_field(field: int, quadrants: Sequence[Tuple[int, int]], data_dir: Opti
     ztf.to_parquet(os.path.join(out, 'ztf.parquet'))
     ps1.to_parquet(os.path.join(out, 'ps1.parquet'))
     merged.to_parquet(os.path.join(out, 'merged.parquet'))
-    build_epsfs(field, merged, psf_stars(merged), data_dir, n_jobs, overwrite)       # after the tables: an image short of stars raises
-    build_blend_grids(field, merged, data_dir, n_jobs, overwrite)
+    failures = pd.concat([build_epsfs(field, merged, psf_stars(merged), data_dir, n_jobs, overwrite),
+                          build_blend_grids(field, merged, data_dir, n_jobs, overwrite)]).drop_duplicates(['band', 'ccd', 'qid'])   # an image's first failure
+    failures.to_csv(os.path.join(out, IMAGE_FAILURES), index=False)
+    print(f'field {field}: {len(failures)} images without an ePSF and blend grid' + ''.join(
+        f'\n  {r.band} {quadrant_name(r.ccd, r.qid)} ({r.step}): {r.error}' for r in failures.itertuples()), flush=True)
     for stale in ('ztf_objects.parquet', 'matches.parquet'):                           # the layout before merged.parquet
         if os.path.exists(os.path.join(out, stale)):
             os.remove(os.path.join(out, stale))
     return bands, ztf, ps1, merged
+
+
+def footprint_quadrants(field: int, data_dir: Optional[str] = None) -> list:
+    """The field's quadrants (ccd, qid) with an r-band image in the survey footprint (`Downloading.footprint`). Raises if
+    the field is not in the footprint, or if the images on disk differ from the footprint's in any band."""
+    from Downloading import footprint
+    listed = footprint.load([field])
+    if not len(listed):
+        raise ValueError(f'field {field} is not in the footprint ({footprint.QUADRANTS})')
+    for b in BANDS:
+        want = set(map(tuple, listed.loc[listed.band == b, ['ccdid', 'qid']].values.tolist()))
+        have = set(field_quadrants(field, data_dir, b))
+        if want != have:
+            raise FileNotFoundError(f'field {field}, {b}: {len(want - have)} footprint images are not on disk, and {len(have - want)} '
+                                    f'images on disk are not in the footprint')
+    return field_quadrants(field, data_dir)
 
 
 if __name__ == '__main__':                                 # python -m Extracting.field_tables 860 --n-jobs 8
@@ -289,7 +309,7 @@ if __name__ == '__main__':                                 # python -m Extractin
     ap.add_argument('--overwrite', action='store_true')
     ap.add_argument('--data-dir', default=None)
     a = ap.parse_args()
-    quads = field_quadrants(a.field, a.data_dir)
+    quads = footprint_quadrants(a.field, a.data_dir)
     print(f'field {a.field}: {len(quads)} quadrants', flush=True)
     bands, ztf, ps1, merged = build_field(a.field, quads, a.data_dir, overwrite=a.overwrite, n_jobs=a.n_jobs)
     print(f'done: ' + ', '.join(f'{b} {len(c):,}' for b, c in bands.items()) + f'; ZTF objects {len(ztf):,}; PS1 {len(ps1):,}; '

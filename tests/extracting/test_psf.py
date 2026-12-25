@@ -1,4 +1,6 @@
 """psf: the ePSF and the joint fit recover a faint companion beside a bright star."""
+import os
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -97,8 +99,19 @@ def test_the_field_epsfs_are_built_once_saved_and_read_by_the_forced_photometry(
     targets = {'g': none, 'i': none, 'r': np.arange(n) == n - 1}
     phot = psf.forced_ztf(860, src, targets, str(tmp_path))
     assert len(phot) == 1 and phot.flux.iloc[0] == pytest.approx(ff_, rel=0.1)
-    with pytest.raises(RuntimeError, match='fewer than MIN_PSF_STARS'):
-        epsf_mod.build_epsfs(860, src, {**stars, 'r': np.arange(n) < 5}, str(tmp_path))
+    monkeypatch.undo()                                                                # an image short of stars: reported, its files removed
+    for module in (epsf_mod, psf, blend):
+        monkeypatch.setattr(module, 'load_refimg', lambda *a, **k: im)
+    failed = epsf_mod.build_epsfs(860, src, {**stars, 'r': np.arange(n) < 5}, str(tmp_path))
+    assert failed[epsf_mod.FAILURE_COLS[:5]].values.tolist() == [['r', 5, 2, 'epsf', 5]] and 'fewer than MIN_PSF_STARS' in failed.error[0]
+    assert not os.path.exists(path)
+    assert blend.build_blend_grids(860, src, str(tmp_path)).step.tolist() == ['blend'] and blend.field_blend_grids(860, str(tmp_path))['r'] == {}
+    epsf_mod.build_epsfs(860, src, stars, str(tmp_path))                              # the later tests' ePSF
+    monkeypatch.setitem(epsf_mod.EXCLUDED_IMAGES, (860, 'r', 5, 2), 'faulty catalogue')   # an excluded image: reported, its cached file removed
+    failed = epsf_mod.build_epsfs(860, src, stars, str(tmp_path))
+    assert failed.error.tolist() == ['RuntimeError: excluded: faulty catalogue'] and not os.path.exists(path)
+    monkeypatch.delitem(epsf_mod.EXCLUDED_IMAGES, (860, 'r', 5, 2))
+    epsf_mod.build_epsfs(860, src, stars, str(tmp_path))
     monkeypatch.setattr(psf, 'fit_psf', lambda *a: (None, None, None, None))                 # a target without usable pixels is an error
     with pytest.raises(RuntimeError, match='1 of 1 forced targets have no usable pixels'):
         psf.forced_ztf(860, src, targets, str(tmp_path))

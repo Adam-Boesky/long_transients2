@@ -230,63 +230,68 @@ def ztf_detected(src: pd.DataFrame, b: str, point: Optional[np.ndarray] = None) 
 
 
 def ztf_checks(src: pd.DataFrame, b: str, point: np.ndarray, cuts: Cuts = Cuts()) -> List[Tuple[str, np.ndarray]]:
-    """ZTF's quality checks of band b, as (label, passes) in order. Most apply to a detection only; coverage and
-    masked pixels are judged at the PS1 position where ZTF detected nothing."""
+    """ZTF's quality checks of band b, as (label, passes) in the order applied; a check whose cut is off is left out.
+    Most apply to a detection only; coverage and masked pixels are judged at the PS1 position where ZTF detected nothing."""
+    col = lambda name: src[f'{b}_ztf_{name}'].values
     detected = ztf_detected(src, b, point)
-    strong = src[f'{b}_ztf_snr'].values >= SNR_MIN
-    checks = [('ZTF: its own peak (kept by the culling, or matched to PS1)', ztf_own_peak(src))]
-    if cuts.bright_star_mask:
-        checks.append(('ZTF: outside bright-star masks', ~bright_star_masked(src)))
-    checks += [('ZTF image covers the position', detected | src[f'{b}_ztf_covered'].values),
-               ('ZTF: DAOPhot flags = 0', ~detected | (src[f'{b}_ztf_flags'].values == 0))]
-    if cuts.ztf_chi_max is not None:
-        exempt = ~point if cuts.chi_point_only else False
-        checks.append((f'ZTF: DAOPhot chi <= {cuts.ztf_chi_max:g}' + (' (point sources)' if cuts.chi_point_only else ''),
-                       ~detected | exempt | ~(src[f'{b}_ztf_chi'].values > cuts.ztf_chi_max)))
-    if cuts.sharp_max is not None:
-        exempt = ~point if cuts.sharp_point_only else False
-        checks.append((f'ZTF: |sharp| <= {cuts.sharp_max:g} at S/N >= {SNR_MIN:g}' + (' (point sources)' if cuts.sharp_point_only else ''),
-                       ~detected | exempt | ~strong | ~(np.abs(src[f'{b}_ztf_sharp'].values) > cuts.sharp_max)))
-    if cuts.nan_radius_px is not None:                                     # the detection's image, or the limit's
-        checks.append((f'ZTF: > {cuts.nan_radius_px} px from a masked pixel', src[f'{b}_ztf_nan_dist'].values > cuts.nan_radius_px))
-    checks.append((f'extended: ZTF Kron measured for a detection at S/N >= {SNR_MIN:g}', ~detected | band_photometry(src, b, 'ztf', point)[3] | ~strong))
-    if cuts.kron_masked_max is not None:
-        checks.append((f'extended: ZTF Kron aperture <= {100 * cuts.kron_masked_max:g}% masked',
-                       ~detected | point | ~(src[f'{b}_ztf_kron_masked'].values > cuts.kron_masked_max)))
-    return checks
+    strong = col('snr') >= SNR_MIN
+    has_kron = band_photometry(src, b, 'ztf', point)[3]
+    chi_exempt, chi_note = (~point, ' (point sources)') if cuts.chi_point_only else (False, '')
+    sharp_exempt, sharp_note = (~point, ' (point sources)') if cuts.sharp_point_only else (False, '')
+
+    checks = [
+        ('ZTF: its own peak (kept by the culling, or matched to PS1)', ztf_own_peak(src)),
+        ('ZTF: outside bright-star masks', ~bright_star_masked(src)) if cuts.bright_star_mask else None,
+        ('ZTF image covers the position', detected | col('covered')),
+        ('ZTF: the image has an ePSF and blend grid', col('image_built')),
+        ('ZTF: DAOPhot flags = 0', ~detected | (col('flags') == 0)),
+        (f'ZTF: DAOPhot chi <= {cuts.ztf_chi_max:g}{chi_note}',
+            ~detected | chi_exempt | ~(col('chi') > cuts.ztf_chi_max)) if cuts.ztf_chi_max is not None else None,
+        (f'ZTF: |sharp| <= {cuts.sharp_max:g} at S/N >= {SNR_MIN:g}{sharp_note}',
+            ~detected | sharp_exempt | ~strong | ~(np.abs(col('sharp')) > cuts.sharp_max)) if cuts.sharp_max is not None else None,
+        (f'ZTF: > {cuts.nan_radius_px} px from a masked pixel',                # on the detection's image, or the limit's
+            col('nan_dist') > cuts.nan_radius_px) if cuts.nan_radius_px is not None else None,
+        (f'extended: ZTF Kron measured for a detection at S/N >= {SNR_MIN:g}', ~detected | has_kron | ~strong),
+        (f'extended: ZTF Kron aperture <= {100 * cuts.kron_masked_max:g}% masked',
+            ~detected | point | ~(col('kron_masked') > cuts.kron_masked_max)) if cuts.kron_masked_max is not None else None,
+    ]
+    return [check for check in checks if check is not None]
 
 
 def ps1_checks(src: pd.DataFrame, b: str, point: np.ndarray, cuts: Cuts = Cuts()) -> List[Tuple[str, np.ndarray]]:
-    """PS1's quality checks of band b, as (label, passes) in order: that the catalog and the band's stack cover the
-    position, then, for a PS1 object, the quality of its measurement. An object-less position passes the latter."""
+    """PS1's quality checks of band b, as (label, passes) in the order applied; a check whose cut is off is left out.
+    First that the catalog and the band's stack cover the position, then, for a PS1 object, the quality of its
+    measurement (an object-less position passes)."""
+    col = lambda name: src[f'{b}_ps1_{name}'].values
+    flag = lambda column, bit: ps1_stack.flag_set(col(column), bit)
     no_object = src.ps1_idx.values < 0
-    _, _, snr, measured = band_photometry(src, b, 'ps1', point)
+    _, _, snr, has_kron = band_photometry(src, b, 'ps1', point)
     detected = ~no_object & (snr >= SNR_MIN)
-    flag = lambda column, bit: ps1_stack.flag_set(src[f'{b}_ps1_{column}'].values, bit)
+    chi_exempt, chi_note = (~point, ' (point sources)') if cuts.chi_point_only else (False, '')
 
-    checks = [('PS1: not in a flagged polar skycell', ~ps1_skycell_bad(src, b)),
-              ('PS1: catalog covers the position', ~src.ps1_catalog_missing.values),
-              ("PS1: objects within 1' in the band", ~no_object | src[f'{b}_ps1_covered'].values),
-              (f'PS1: stack reaches {100 * LIMIT_COMPLETENESS:g}% at the position', detected | np.isfinite(ps1_limit(src, b)))]
-    if cuts.ps1_sky_max is not None:
-        checks.append((f'PS1: residual sky <= {cuts.ps1_sky_max:g}', no_object | ~(src[f'{b}_ps1_sky'].values > cuts.ps1_sky_max)))
-    if cuts.ps1_min_nframes is not None:
-        checks.append((f'PS1: stack nFrames >= {cuts.ps1_min_nframes}',
-                       no_object | (ps1_stack.count(src[f'{b}_ps1_nFrames'].values) >= cuts.ps1_min_nframes)))
-    checks += [(label, no_object | ~flag(column, bit)) for label, column, bit in PS1_BAND_FLAGS]
-    checks += [(label, ~detected | ~flag('qualityFlag', bit)) for label, bit in PS1_ENTRY_FLAGS]
-    checks += [('PS1: measured in the band', no_object | src[f'{b}_ps1_meas'].values),
-               (f'extended: PS1 Kron measured for a detection at S/N >= {SNR_MIN:g}', no_object | measured | ~(src[f'{b}_ps1_snr'].values >= SNR_MIN))]
-    if cuts.ps1_psf_qf_min is not None:
-        checks.append((f'PS1: psfQfPerfect > {cuts.ps1_psf_qf_min}', no_object | (src[f'{b}_ps1_psfQfPerfect'].values > cuts.ps1_psf_qf_min)))
-    if cuts.ps1_chisq_max is not None:
-        exempt = ~point if cuts.chi_point_only else False
-        checks.append((f'PS1: psfChiSq <= {cuts.ps1_chisq_max:g}' + (' (point sources)' if cuts.chi_point_only else ''),
-                       no_object | exempt | ~(src[f'{b}_ps1_psfChiSq'].values > cuts.ps1_chisq_max)))
-    if cuts.ps1_require_primary:
-        checks += [('PS1: a row from the primary skycell', no_object | (src[f'{b}_ps1_idx'].values < 0) | (src[f'{b}_ps1_n_primary_rows'].values > 0)),
-                   ('PS1: the detection from the primary stack', ~detected | flag('infoFlag3', ps1_stack.STACK_PRIMARY))]
-    return checks
+    checks = [
+        ('PS1: not in a flagged polar skycell', ~ps1_skycell_bad(src, b)),
+        ('PS1: catalog covers the position', ~src.ps1_catalog_missing.values),
+        ("PS1: objects within 1' in the band", ~no_object | col('covered')),
+        (f'PS1: stack reaches {100 * LIMIT_COMPLETENESS:g}% at the position', detected | np.isfinite(ps1_limit(src, b))),
+        (f'PS1: residual sky <= {cuts.ps1_sky_max:g}',
+            no_object | ~(col('sky') > cuts.ps1_sky_max)) if cuts.ps1_sky_max is not None else None,
+        (f'PS1: stack nFrames >= {cuts.ps1_min_nframes}',
+            no_object | (ps1_stack.count(col('nFrames')) >= cuts.ps1_min_nframes)) if cuts.ps1_min_nframes is not None else None,
+        *[(label, no_object | ~flag(column, bit)) for label, column, bit in PS1_BAND_FLAGS],
+        *[(label, ~detected | ~flag('qualityFlag', bit)) for label, bit in PS1_ENTRY_FLAGS],
+        ('PS1: measured in the band', no_object | col('meas')),
+        (f'extended: PS1 Kron measured for a detection at S/N >= {SNR_MIN:g}', no_object | has_kron | ~(col('snr') >= SNR_MIN)),
+        (f'PS1: psfQfPerfect > {cuts.ps1_psf_qf_min}',
+            no_object | (col('psfQfPerfect') > cuts.ps1_psf_qf_min)) if cuts.ps1_psf_qf_min is not None else None,
+        (f'PS1: psfChiSq <= {cuts.ps1_chisq_max:g}{chi_note}',
+            no_object | chi_exempt | ~(col('psfChiSq') > cuts.ps1_chisq_max)) if cuts.ps1_chisq_max is not None else None,
+        ('PS1: a row from the primary skycell',
+            no_object | (col('idx') < 0) | (col('n_primary_rows') > 0)) if cuts.ps1_require_primary else None,
+        ('PS1: the detection from the primary stack',
+            ~detected | flag('infoFlag3', ps1_stack.STACK_PRIMARY)) if cuts.ps1_require_primary else None,
+    ]
+    return [check for check in checks if check is not None]
 
 
 def detection_status(src: pd.DataFrame, b: str, point: Optional[np.ndarray] = None) -> Tuple[np.ndarray, np.ndarray]:
@@ -448,19 +453,21 @@ def ps1_skycell_bad(src: pd.DataFrame, b: Optional[str] = None) -> np.ndarray:
 # ----------------------------------------------------------------------------------------------- the checks after the sort
 
 def real_checks(src: pd.DataFrame, catalog: int, cuts: Cuts = Cuts()) -> List[Tuple[str, np.ndarray]]:
-    """Object-wide checks that a `catalog` object is real, as (label, passes). in_ztf: an extended object's basin is
-    not huge. in_pstarr: PS1's detection pass found it in enough stacks (`ps1_stack_detections`)."""
-    checks = []
-    if catalog == 1 and cuts.in_ztf_basin_px_max is not None:              # a faint detection that owns a huge basin sits on light that is not its own
-        checks.append((f'ZTF: segmentation basin <= {cuts.in_ztf_basin_px_max:g} px (extended)',
-                       src.point_source.values | ~(ztf_basin_px(src) > cuts.in_ztf_basin_px_max)))
-    if catalog == 2:                                                       # PS1's own detection pass, where nothing else vouches for the object
-        n_detections, n_min, n_min_no_ztf = ps1_stack_detections(src), cuts.ps1_min_stack_detections, cuts.ps1_min_stack_detections_no_ztf
-        if n_min is not None:
-            checks.append((f'PS1: nStackDetections >= {n_min}', n_detections >= n_min))
-        if n_min_no_ztf is not None:
-            checks.append((f'PS1: nStackDetections >= {n_min_no_ztf} without a ZTF match', (src.ztf_idx.values >= 0) | (n_detections >= n_min_no_ztf)))
-    return checks
+    """Object-wide checks that a `catalog` object is real, as (label, passes) in the order applied; a check of another
+    catalog, or whose cut is off, is left out."""
+    in_ztf, in_pstarr = catalog == 1, catalog == 2
+    n_min, n_min_no_ztf = cuts.ps1_min_stack_detections, cuts.ps1_min_stack_detections_no_ztf
+    n_detections = ps1_stack_detections(src) if in_pstarr else None
+
+    checks = [
+        (f'ZTF: segmentation basin <= {cuts.in_ztf_basin_px_max:g} px (extended)',   # a faint detection that owns a huge basin sits on light that is not its own
+            src.point_source.values | ~(ztf_basin_px(src) > cuts.in_ztf_basin_px_max)) if in_ztf and cuts.in_ztf_basin_px_max is not None else None,
+        (f'PS1: nStackDetections >= {n_min}',                                          # PS1's own detection pass, where nothing else vouches for the object
+            n_detections >= n_min) if in_pstarr and n_min is not None else None,
+        (f'PS1: nStackDetections >= {n_min_no_ztf} without a ZTF match',
+            (src.ztf_idx.values >= 0) | (n_detections >= n_min_no_ztf)) if in_pstarr and n_min_no_ztf is not None else None,
+    ]
+    return [check for check in checks if check is not None]
 
 
 def ps1_stack_detections(src: pd.DataFrame) -> np.ndarray:
@@ -473,18 +480,19 @@ def ps1_stack_detections(src: pd.DataFrame) -> np.ndarray:
 
 
 def branch_band_checks(src: pd.DataFrame, catalog: int, cuts: Cuts = Cuts()) -> List[Tuple[str, Dict[str, np.ndarray]]]:
-    """Per-band checks of a `catalog` object, as (label, {band: passes}). in_ztf point sources: a good PSF fit (a poor
-    one is a shred of a galaxy). Every catalog: `in_envelope_range`. in_pstarr: ZTF could have resolved the object
-    from its brighter neighbours (`Extracting.blend.annotate_blends`)."""
-    checks = []
-    if catalog == 1 and cuts.in_ztf_chi_max is not None:
-        point = src.point_source.values
-        checks.append((f'ZTF: DAOPhot chi <= {cuts.in_ztf_chi_max:g} (in_ztf point sources)',
-                       {b: ~point | ~(src[f'{b}_ztf_chi'].values > cuts.in_ztf_chi_max) for b in BANDS}))
-    checks.append((RANGE_STEP, {b: in_envelope_range(src, b) for b in BANDS}))
-    if catalog == 2 and cuts.ztf_resolved:                                 # last: its step is credited only with what the checks above let through
-        checks.append((RESOLVED_STEP, {b: ~np.isfinite(src[f'{b}_ztf_blend_arcsec'].values) for b in BANDS}))
-    return checks
+    """Per-band checks of a `catalog` object, as (label, {band: passes}) in the order applied; a check of another
+    catalog, or whose cut is off, is left out."""
+    in_ztf, in_pstarr = catalog == 1, catalog == 2
+    point = src.point_source.values
+
+    checks = [
+        (f'ZTF: DAOPhot chi <= {cuts.in_ztf_chi_max:g} (in_ztf point sources)',       # a poor PSF fit is a shred of a galaxy
+            {b: ~point | ~(src[f'{b}_ztf_chi'].values > cuts.in_ztf_chi_max) for b in BANDS}) if in_ztf and cuts.in_ztf_chi_max is not None else None,
+        (RANGE_STEP, {b: in_envelope_range(src, b) for b in BANDS}),
+        (RESOLVED_STEP,                                                              # last: credited only with what the checks above let through
+            {b: ~np.isfinite(src[f'{b}_ztf_blend_arcsec'].values) for b in BANDS}) if in_pstarr and cuts.ztf_resolved else None,
+    ]
+    return [check for check in checks if check is not None]
 
 
 def measured_sides_snr_ok(src: pd.DataFrame, b: str, snr_min: Optional[float] = None) -> np.ndarray:
@@ -498,11 +506,14 @@ def measured_sides_snr_ok(src: pd.DataFrame, b: str, snr_min: Optional[float] = 
 
 
 def population_checks(src: pd.DataFrame, cuts: Cuts = Cuts()) -> List[Tuple[str, np.ndarray]]:
-    """Object-wide Gaia checks, (label, passes) in order (`gaia_population_ok`); none with `gaia_nsigma` off."""
+    """Object-wide Gaia checks, as (label, passes) in the order applied (`gaia_population_ok`); none with `gaia_nsigma` off."""
     if cuts.gaia_nsigma is None:
         return []
-    pm_ok, plx_ok = gaia_population_ok(src, cuts)
-    return [(f'Gaia: no proper motion at {cuts.gaia_nsigma:g}σ', pm_ok), (f'Gaia: no parallax at {cuts.gaia_nsigma:g}σ', plx_ok)]
+    no_motion, no_parallax = gaia_population_ok(src, cuts)
+    return [
+        (f'Gaia: no proper motion at {cuts.gaia_nsigma:g}σ', no_motion),
+        (f'Gaia: no parallax at {cuts.gaia_nsigma:g}σ', no_parallax),
+    ]
 
 
 FORCED_BRIGHTER_STEP = f'forced ZTF flux not brighter than PS1 by > {SIGMA_BOUNDARY:.0f}σ'
@@ -528,13 +539,6 @@ def significant_bands(src: pd.DataFrame, bands: Dict[str, np.ndarray]) -> Tuple[
     n_positive = sum((sigma[b] > SIGMA_BOUNDARY).astype(int) for b in BANDS)
     n_negative = sum((sigma[b] < -SIGMA_BOUNDARY).astype(int) for b in BANDS)
     return {b: np.abs(sigma[b]) > SIGMA_BOUNDARY for b in BANDS}, np.maximum(n_positive, n_negative) >= 2
-
-
-def interesting_checks(src: pd.DataFrame, bands: Optional[Dict[str, np.ndarray]] = None) -> List[Tuple[str, np.ndarray]]:
-    """The |sigma| rule as object-wide checks, (label, passes), over each object's compared bands or the rows of
-    `bands` per band."""
-    big, same_sign = significant_bands(src, {b: src[f'{b}_cat'].values >= 0 for b in BANDS} if bands is None else bands)
-    return [(SIGMA_STEP, sum(big[b].astype(int) for b in BANDS) >= 2), (SIGN_STEP, same_sign)]
 
 
 # ----------------------------------------------------------------------------------------------- the filters, by group
@@ -619,16 +623,3 @@ def best_filters(src: pd.DataFrame, bands: Dict[str, np.ndarray], cuts: Cuts = C
     strong = {b: measured_sides_snr_ok(src, b, cuts.snr_keep) for b in BANDS}
     return ([Step('best', f'measured sides S/N >= {cuts.snr_keep:g}', strong)]
             + _sigma_rule(src, {b: bands[b] & strong[b] for b in BANDS}, 'best', ' at that S/N'))
-
-
-# ----------------------------------------------------------------------------------------------- diagnostics (not used by the filter)
-
-def ztf_sharpness(src: pd.DataFrame) -> np.ndarray:
-    """One DAOPhot sharpness per object: the mean over its ZTF detections, each band weighted by S/N^2 (DAOPhot gives
-    no sharpness error). NaN without a ZTF detection."""
-    weighted_sum = np.zeros(len(src)); weight_sum = np.zeros(len(src))
-    for b in BANDS:
-        sharp, snr = src[f'{b}_ztf_sharp'].values, src[f'{b}_ztf_snr'].values
-        ok = ztf_detected(src, b) & np.isfinite(sharp) & (snr > 0)
-        weighted_sum[ok] += sharp[ok] * snr[ok] ** 2; weight_sum[ok] += snr[ok] ** 2
-    return np.divide(weighted_sum, weight_sum, out=np.full(len(src), np.nan), where=weight_sum > 0)

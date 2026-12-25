@@ -96,25 +96,36 @@ def _box_width_for_text(text: str, fontsize: float = 12.5, inches_per_unit: floa
     return max(3.0, text_units + padding)
 
 
-def _flowchart(start: str, steps: List[Tuple[str, str]], end: Optional[Tuple[str, str]] = None):
-    """A vertical chain of boxes: `start`, then each (arrow label, box text), then the optional `end` the same way;
-    monospace box text so the columns line up."""
+def _flowcharts(chains: List[Tuple[str, List[Tuple[str, str]], Optional[Tuple[str, str]]]], gap: float = 1.0):
+    """Vertical chains of boxes side by side, tops level. Each chain is (start, steps, end): the `start` text, then each
+    (arrow label, box text), then the optional `end` the same way. Monospace box text so the columns line up."""
     import schemdraw
     from schemdraw import flow
     from schemdraw.elements import Line
     font, fontsize = 'monospace', 14                           # schemdraw's default size; a monospace glyph is ~0.6 em
     size = lambda t, pad: (max(len(l) for l in t.split('\n')) * 0.6 * fontsize / 72 / 0.5 + 2 * pad, 0.45 * (t.count('\n') + 1) + 0.4)
-    chain = steps + ([end] if end else [])
-    label_w = max((_box_width_for_text(l, padding=0.0) for l, _ in chain), default=0.0)
     with schemdraw.Drawing(show=False) as d:
-        w, h = size(start, 1.5)
-        prev = d.add(flow.Start(w=w, h=h).label(start, font=font))
-        for label, text in chain:
-            d += flow.Arrow().down(d.unit / 2).at(prev.S).label(label)
-            w, h = size(text, 1.0)
-            prev = d.add(flow.Box(w=w, h=h).anchor('N').label(text, font=font))
-        d += Line().at((-label_w - 4.0, 0)).to((-label_w - 3.99, 0)).color('none')   # room for the arrow labels
+        x = right_edge = 0.0
+        for k, (start, steps, end) in enumerate(chains):
+            chain = steps + ([end] if end else [])
+            half_box = max([size(start, 1.5)[0]] + [size(text, 1.0)[0] for _, text in chain]) / 2
+            left = max(max((_box_width_for_text(label, padding=0.0) for label, _ in chain), default=0.0) + 0.5, half_box)   # the arrow labels sit left of the chain
+            x = right_edge + gap + left if k else 0.0
+            if k == 0:
+                d += Line().at((-left - 0.5, 0)).to((-left - 0.49, 0)).color('none')   # room for the first chain's arrow labels
+            w, h = size(start, 1.5)
+            prev = d.add(flow.Start(w=w, h=h).anchor('N').at((x, 0)).label(start, font=font))
+            for label, text in chain:
+                d += flow.Arrow().down(d.unit / 2).at(prev.S).label(label)
+                w, h = size(text, 1.0)
+                prev = d.add(flow.Box(w=w, h=h).anchor('N').label(text, font=font))
+            right_edge = x + half_box
     return d
+
+
+def _flowchart(start: str, steps: List[Tuple[str, str]], end: Optional[Tuple[str, str]] = None):
+    """One chain of `_flowcharts`."""
+    return _flowcharts([(start, steps, end)])
 
 
 def quality_flowchart(src: pd.DataFrame, survey: str, cuts: Cuts = Cuts(), table: Optional[pd.DataFrame] = None):
@@ -135,23 +146,23 @@ def quality_flowchart(src: pd.DataFrame, survey: str, cuts: Cuts = Cuts(), table
 
 
 def catalog_flowchart(steps: pd.DataFrame):
-    """The catalogs' steps after the sort as one flowchart, from a step table (`Tally.table`, or `steps.csv` summed
-    over fields): the objects sorted into each catalog, then each step with in_both, in_ztf, in_pstarr (Pass: the
-    objects left after it; Fraction: of the objects sorted into the catalog; a dash where the catalog has no such
-    step)."""
-    names = list(CATALOG.values())
-    left = {name: steps[steps.catalog == name].set_index('step').objects for name in names}      # step -> objects left, in chain order
-    start = {name: int(left[name].iloc[0]) for name in names}                                     # the 'sorted into' row
-    order: List[str] = []                                   # every catalog's steps, in chain order
-    for name in names:
-        own = list(left[name].index[1:])
-        for i, step in enumerate(own):
-            if step not in order:
-                earlier = [x for x in own[:i] if x in order]
-                order.insert(order.index(earlier[-1]) + 1 if earlier else 0, step)
-    def row(name, step):
-        if step not in left[name].index:
-            return (name, None, None)
-        return (name, int(left[name][step]), left[name][step] / max(start[name], 1))
-    boxes = [(step, _rows_text([row(name, step) for name in names])) for step in order]
-    return _flowchart('sorted into catalogs\n' + _rows_text([(name, start[name], 1.0) for name in names]), boxes)
+    """The catalogs' steps after the sort, one chain per catalog side by side, from a step table (`Tally.table`, or
+    `steps.csv` summed over fields): the objects sorted into the catalog, then each of its own steps (Pass: the objects
+    left after it; Fraction: of the objects sorted in). With a second stage in the table (the forced ZTF pass), the
+    in_pstarr chain ends with where that pass left its candidates."""
+    stages = list(steps.stage.unique()) if 'stage' in steps else [None]
+    of_stage = lambda stage: steps if stage is None else steps[steps.stage == stage]
+    chains = []
+    for name in CATALOG.values():
+        left = of_stage(stages[0])[lambda t: t.catalog == name].set_index('step').objects   # step -> objects left, in chain order
+        n_sorted = int(left.iloc[0])                                                 # the 'sorted into' row
+        boxes = [(step, _rows_text([('', int(n), n / max(n_sorted, 1))])) for step, n in left.iloc[1:].items()]
+        end = None
+        if name == 'in_pstarr' and len(stages) > 1:
+            forced = of_stage(stages[1])
+            after = {c: int(forced[forced.catalog == c].objects.iloc[-1]) for c in CATALOG.values()}   # candidates of each catalog after the pass
+            rows = [('still in_pstarr', after['in_pstarr']), ('now in_both', after['in_both']), ('now in_ztf', after['in_ztf']),
+                    ('dropped', int(left.iloc[-1]) - sum(after.values()))]
+            end = ('forced ZTF photometry, then every filter again', '\n'.join(f'{label:<15}  {n:>9,}' for label, n in rows))
+        chains.append((f'sorted into {name}\n{n_sorted:,}', boxes, end))
+    return _flowcharts(chains)

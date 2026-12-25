@@ -13,8 +13,8 @@ from Filtering.filters import floor_err, floor_snr, ztf_detected
 def forced_targets(src: pd.DataFrame, rows: np.ndarray) -> Dict[str, np.ndarray]:
     """Per band, the `rows` where a forced ZTF fit can test the limit: PS1 compared against the ZTF limit and ZTF
     measured nothing. A point source is then judged on the forced magnitude; an extended object's forced detection
-    only drops the band (ZTF has a source there but no Kron)."""
-    return {b: rows & (src[f'{b}_cat'].values == 2) & ~ztf_detected(src, b) for b in BANDS}
+    only drops the band (ZTF has a source there but no Kron). An image without an ePSF has none."""
+    return {b: rows & (src[f'{b}_cat'].values == 2) & ~ztf_detected(src, b) & src[f'{b}_ztf_image_built'].values for b in BANDS}
 
 
 def apply_forced(src: pd.DataFrame, phot: pd.DataFrame) -> pd.DataFrame:

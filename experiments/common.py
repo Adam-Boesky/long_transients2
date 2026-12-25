@@ -43,6 +43,12 @@ def prepare(field: int, data_dir: Optional[str] = None) -> pd.DataFrame:
     return ff.prepare_field(field, data_dir or get_data_path())
 
 
+def sigma_checks(src: pd.DataFrame):
+    """The |sigma| rule over the compared bands, as [(label, passes)]."""
+    big, same_sign = filters.significant_bands(src, {b: src[f'{b}_cat'].values >= 0 for b in B3})
+    return [(filters.SIGMA_STEP, sum(big[b].astype(int) for b in B3) >= 2), (filters.SIGN_STEP, same_sign)]
+
+
 def candidates(base: pd.DataFrame, cuts: filters.Cuts, m90: Optional['M90'] = None):
     """Run the filter on a prepared table. Returns (src, {catalog name: candidate row positions}). With `m90`, the
     |sigma| checks are redone with 90% recovery limits on every object passing its catalog's non-sigma checks."""
@@ -51,10 +57,10 @@ def candidates(base: pd.DataFrame, cuts: filters.Cuts, m90: Optional['M90'] = No
         return src, {name: src.index.get_indexer(c.index) for name, c in cands.items()}
     out = {}
     for k, name in filters.CATALOG.items():
-        checks = filters.real_checks(src, k, cuts) + filters.population_checks(src)
+        checks = filters.real_checks(src, k, cuts) + filters.population_checks(src, cuts)
         rows = np.flatnonzero((src.catalog.values == k) & np.logical_and.reduce([np.asarray(ok, bool) for _, ok in checks]))
         new = m90.apply(src, src.iloc[rows], env)
-        out[name] = rows[np.logical_and.reduce([np.asarray(ok, bool) for _, ok in filters.interesting_checks(new)])]
+        out[name] = rows[np.logical_and.reduce([np.asarray(ok, bool) for _, ok in sigma_checks(new)])]
     return src, out
 
 

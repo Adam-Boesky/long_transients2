@@ -43,6 +43,7 @@ COLUMNS = ['source_id', 'ra', 'dec', 'ref_epoch', 'parallax', 'parallax_error', 
            'phot_g_mean_mag', 'phot_bp_mean_mag', 'phot_rp_mean_mag',
            'classprob_dsc_combmod_quasar', 'classprob_dsc_combmod_galaxy', 'classprob_dsc_combmod_star']
 REACH_DEG = 0.85                # from an image centre: half a quadrant's diagonal (~0.45) plus the bright-star pad (0.4)
+BOX_PAD_DEG = 0.4               # the build's pad, in RA and Dec degrees, around a field's objects (Extracting.gaia.GAIA_PAD_DEG)
 SAMPLE_DEG = 0.1                # sampling step within that reach; the smallest region cell is ~0.9 deg across
 MANIFEST_COLUMNS = ['path', 'region', 'rows', 'source_bytes', 'bytes']
 RETRY_WAITS_S = (30, 120, 600, 1800)    # a failed file is tried again after each of these; ESA's server answers 503 in bursts
@@ -116,13 +117,28 @@ def box_samples(ra0: float, ra1: float, dec0: float, dec1: float) -> tuple:
     return np.concatenate(ra), np.concatenate(dec)
 
 
+def field_box_samples(centres: pd.DataFrame) -> tuple:
+    """Positions over each field's padded RA/Dec bounding box, the box the build reads (`Extracting.gaia.field_box`):
+    at the footprint's edge its corners reach regions no image is near."""
+    ra, dec = [], []
+    for _, c in centres.reset_index().groupby('field'):
+        r = np.where(c.ra > 180, c.ra - 360, c.ra) if c.ra.max() - c.ra.min() > 180 else c.ra.values   # across RA = 0
+        d0, d1 = max(c.dec.min() - REACH_DEG, -90), min(c.dec.max() + REACH_DEG, 90)
+        pad = BOX_PAD_DEG + REACH_DEG / max(np.cos(np.radians(max(abs(d0), abs(d1)))), 0.02)   # generous: an image's corner, then the pad
+        a, d = box_samples(r.min() - pad, r.max() + pad, d0, d1)
+        ra.append(a); dec.append(d)
+    return np.concatenate(ra), np.concatenate(dec)
+
+
 def needed_files(quadrants: pd.DataFrame, files: pd.DataFrame) -> pd.DataFrame:
-    """The source files whose region comes within REACH_DEG of a footprint image's centre."""
+    """The source files whose region comes within REACH_DEG of a footprint image's centre, or into a field's box
+    (`field_box_samples`)."""
     centres = quadrants.groupby(['field', 'ccdid', 'qid'])[['ra', 'dec']].mean()
     offsets = np.arange(-REACH_DEG, REACH_DEG + SAMPLE_DEG / 2, SAMPLE_DEG)
     dec = np.clip(centres.dec.values[:, None, None] + offsets[None, :, None], -90, 90)
     ra = centres.ra.values[:, None, None] + offsets[None, None, :] / np.maximum(np.cos(np.radians(dec)), 0.02)
-    ra, dec = (ra % 360).ravel(), np.broadcast_to(dec, ra.shape).ravel()
+    box_ra, box_dec = field_box_samples(centres)
+    ra, dec = np.r_[(ra % 360).ravel(), box_ra], np.r_[np.broadcast_to(dec, ra.shape).ravel(), box_dec]
     return files[files.region.isin(covering_regions(ra, dec, files.region))].reset_index(drop=True)
 
 

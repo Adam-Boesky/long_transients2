@@ -5,6 +5,7 @@ Galactic plane and north of DEC_MIN (PS1's southern limit), and IRSA has a deep 
 (`quadrants.csv`), and every download in this package follows that list.
 
     python -m Downloading.footprint            # rebuild quadrants.csv from IRSA's current listing; says what changed
+    python -m Downloading.footprint --fields   # print the footprint's fields, for a job array
 """
 from pathlib import Path
 from typing import Iterable, Optional
@@ -50,6 +51,10 @@ def summary(q: pd.DataFrame) -> str:
 
 
 def main():
+    import sys
+    if sys.argv[1:] == ['--fields']:
+        print(*sorted(load().field.unique()))
+        return
     new = select(irsa_deep_listing(), eligible_fields())
     print('footprint:', summary(new))
     if QUADRANTS.exists():

@@ -16,7 +16,7 @@ from scipy.interpolate import RegularGridInterpolator
 from scipy.ndimage import gaussian_filter, map_coordinates
 from scipy.spatial import cKDTree
 
-from .epsf import EPSF_ANGLES, EPSF_STAMP_PX, epsf_path, load_epsf
+from .epsf import EPSF_ANGLES, EPSF_STAMP_PX, epsf_path, image_failures, load_epsf, try_image
 from .ztf_objects import field_dir, quadrant_name
 from .ztf_products import refimg_path
 from .images import load_refimg
@@ -72,10 +72,16 @@ def blend_path(field: int, ccd: int, qid: int, band: str, data_dir: Optional[str
     return os.path.join(field_dir(field, data_dir), 'quadrants', f'blend_{quadrant_name(ccd, qid)}_{band}.npz')
 
 
-def _blend_job(args) -> None:
+def _blend_job(args) -> Optional[str]:
     """One image's blend grid (`blend_grid`, in arcsec) from its saved ePSF and its segmentation image's noise, saved with
-    its three axes; cached, keyed by the ePSF and the grid's parameters."""
+    its three axes; cached, keyed by the ePSF and the grid's parameters. Returns the error that left it without one
+    (`try_image`): no ePSF, or whatever the build raised."""
     field, b, ccd, qid, data_dir, overwrite = args
+    path = blend_path(field, ccd, qid, b, data_dir)
+    return try_image(path, lambda: _save_blend(path, *args))
+
+
+def _save_blend(path: str, field: int, b: str, ccd: int, qid: int, data_dir: Optional[str], overwrite: bool) -> None:
     _, f = load_epsf(epsf_path(field, ccd, qid, b, data_dir))
     key = _digest(np.frombuffer(str(f['key']).encode(), np.uint8), BLEND_ANGLES, BLEND_NBR_MAGS, BLEND_SEP_PX,
                   np.array([BLEND_MAG_STEP, BLEND_N_SRC, CULL_NSIGMA, SEG_THRESH_SIGMA, SEG_SMOOTH_SIGMA_PSF, BLEND_FILE_VERSION], float))
@@ -87,13 +93,15 @@ def _blend_job(args) -> None:
         src, grid = blend_grid(f['data'], f['oversampling'], f['origin'], image.zero_point, image.gain, frame.sigma_sky, rms, frame.sigma_psf)
         return dict(grid=(grid * image.pixel_scale).astype(np.float32), src_mags=src, nbr_mags=BLEND_NBR_MAGS, angles=BLEND_ANGLES,
                     cd=image.wcs.pixel_scale_matrix, rms=rms, sigma_sky=frame.sigma_sky)
-    cached_npz(blend_path(field, ccd, qid, b, data_dir), key, build, overwrite)
+    cached_npz(path, key, build, overwrite)
 
 
-def build_blend_grids(field: int, src: pd.DataFrame, data_dir: Optional[str] = None, n_jobs: Optional[int] = None, overwrite: bool = False) -> None:
+def build_blend_grids(field: int, src: pd.DataFrame, data_dir: Optional[str] = None, n_jobs: Optional[int] = None, overwrite: bool = False) -> pd.DataFrame:
     """Build and save the blend grid of every reference image the table's rows lie on, from its saved ePSF
-    (`epsf.build_epsfs` first; a missing one raises). Images run in `n_jobs` processes (`run_jobs`)."""
-    run_jobs(_blend_job, [(field, b, c, q, data_dir, overwrite) for b in BANDS for c, q in images_of(src, b)], n_jobs)
+    (`epsf.build_epsfs` first). Images run in `n_jobs` processes (`run_jobs`). Returns the images left without one
+    (`epsf.image_failures`), those without an ePSF included: an image has a grid only if its whole build succeeded."""
+    tasks = [(field, b, c, q, data_dir, overwrite) for b in BANDS for c, q in images_of(src, b)]
+    return image_failures('blend', tasks, run_jobs(_blend_job, tasks, n_jobs))
 
 
 @dataclass
@@ -132,7 +140,8 @@ def annotate_blends(src: pd.DataFrame, grids: Dict[str, Dict[Tuple[int, int], Bl
       `{b}_ztf_blend_arcsec`        separation from the neighbour
       `{b}_ztf_blend_dmag`          how much brighter the neighbour is
       `{b}_ztf_blend_limit_arcsec`  separation below which the neighbour hides it (`BlendGrid.boundary`)
-    A neighbour is a ZTF detection in the band that is matched to PS1. Raises if an image has no saved grid."""
+    and `{b}_ztf_image_built`: the row's image has a saved grid, so its build succeeded (True off every image).
+    A neighbour is a ZTF detection in the band that is matched to PS1. An image without a grid hides nothing."""
     cols = {}
     in_both = (src.ztf_idx.values >= 0) & (src.ps1_idx.values >= 0)
     for b in BANDS:
@@ -140,14 +149,12 @@ def annotate_blends(src: pd.DataFrame, grids: Dict[str, Dict[Tuple[int, int], Bl
         ztf_mag, ps1_mag = src[f'{b}_ztf_psf'].values, src[f'{b}_ps1_psf'].values
         ccd, qid = row_images(src, b)
         on_image = (ccd >= 1) & (ccd <= 16) & (qid >= 1) & (qid <= 4)
-        targets = np.flatnonzero((src.ps1_idx.values >= 0) & np.isfinite(ps1_mag) & ~np.isfinite(ztf_mag) & on_image)   # in PS1, not in ZTF
+        built = ~on_image | np.array([image in band_grids for image in zip(ccd.tolist(), qid.tolist())], bool)
+        targets = np.flatnonzero((src.ps1_idx.values >= 0) & np.isfinite(ps1_mag) & ~np.isfinite(ztf_mag) & on_image & built)   # in PS1, not in ZTF
         neighbours = np.flatnonzero(in_both & np.isfinite(ztf_mag))
         blend_sep, blend_dmag, blend_limit = (np.full(len(src), np.nan, np.float32) for _ in range(3))
         if len(targets) and len(neighbours):
             images = [(int(c), int(q)) for c, q in np.unique(np.c_[ccd[targets], qid[targets]], axis=0)]
-            no_grid = [image for image in images if image not in band_grids]
-            if no_grid:
-                raise RuntimeError(f'{b}: no saved blend grid for the images (ccd, quadrant) {no_grid}')
 
             # every (target, neighbour) pair closer than the widest limit of any grid
             max_limit = max(float(band_grids[image].grid.max()) for image in images)
@@ -170,4 +177,5 @@ def annotate_blends(src: pd.DataFrame, grids: Dict[str, Dict[Tuple[int, int], Bl
             hidden = hidden[np.argsort(-sep[hidden])]                      # the nearest written last: it is the one recorded
             blend_sep[target[hidden]], blend_dmag[target[hidden]], blend_limit[target[hidden]] = sep[hidden], dmag[hidden], limit[hidden]
         cols[f'{b}_ztf_blend_arcsec'], cols[f'{b}_ztf_blend_dmag'], cols[f'{b}_ztf_blend_limit_arcsec'] = blend_sep, blend_dmag, blend_limit
+        cols[f'{b}_ztf_image_built'] = built
     return attach_columns(src, cols)

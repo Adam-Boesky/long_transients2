@@ -1,6 +1,7 @@
 #!/bin/bash
 # One field's source tables (python -m Extracting.field_tables) per array task.
 #   FIELDS="293 294 345" sbatch --array=0-2 jobs/build_field_tables.sh      task i builds the i-th field of FIELDS
+#   FIELDS="$(python3 -m Downloading.footprint --fields)" sbatch --array=0-482%50 ...   the whole footprint
 #   FIELD=860 sbatch -p test jobs/build_field_tables.sh                     one field (smoke test: ~22 min, 26 GB)
 #   OVERWRITE=1 ...        rebuild the per-quadrant catalogs instead of reusing the cached ones
 #   ... --dependency=afterany:<fetch job ids>   start once the downloads have ended

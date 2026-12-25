@@ -43,7 +43,7 @@ def object_row(ztf: str, ps1: str, n_stack_detections: int = 3) -> dict:
         flux, err, flag, flag2, qf = PS1[pc]
         meas = np.isfinite(flux)
         r.update({f'{b}_ztf_snr': z['snr'], f'{b}_ztf_flags': z['flags'], f'{b}_ztf_sharp': z.get('sharp', 0.0), f'{b}_ztf_chi': z.get('chi', 1.0), f'{b}_ztf_sky': z.get('sky', 0.0),
-                  f'{b}_ztf_covered': z['covered'], f'{b}_ztf_nan_dist': 20.0, f'{b}_ztf_kron_masked': 0.0,
+                  f'{b}_ztf_covered': z['covered'], f'{b}_ztf_image_built': z.get('built', True), f'{b}_ztf_nan_dist': 20.0, f'{b}_ztf_kron_masked': 0.0,
                   f'{b}_ztf_psf': 20.0 if z['det'] else np.nan, f'{b}_ztf_psf_err': 0.1, f'{b}_ztf_kron': np.nan,
                   f'{b}_ztf_kron_err': np.nan, f'{b}_ztf_kron_rap': np.nan, f'{b}_ps1_kron_rad': np.nan, f'{b}_ztf_maglim_header': 21.0, f'{b}_ztf_mag_5sigma': 21.0, f'{b}_ztf_gpctsig': 1.0, f'{b}_ztf_medpunc': 1.0,
                   f'{b}_ps1_flux': flux, f'{b}_ps1_flux_err': err, f'{b}_ps1_meas': meas,
@@ -232,7 +232,6 @@ def test_the_sharpness_check_drops_the_band_not_the_object_and_ignores_sub_thres
     assert label not in dict(filters.ztf_checks(src, 'g', point, OFF))
     s = sort(src, OFF.replace(sharp_max=0.5))
     assert list(s.g_ztf_status) == ['X', 'X', 'L', 'U'] and list(s.catalog) == [0, -1, 0, 2]      # two sound bands keep the object
-    assert filters.ztf_sharpness(src) == pytest.approx([0.8 / 3, 1.6 / 3, 0.8 * 16 / 216, np.nan], nan_ok=True)
 
 
 def test_in_ztf_point_sources_need_a_good_psf_fit_in_each_band_and_the_other_catalogs_do_not():
@@ -364,6 +363,8 @@ def test_a_ps1_only_object_is_hidden_by_a_brighter_matched_neighbour_inside_the_
     s = _pair(2.0, 19.0)
     assert np.isclose(s.loc['target', 'r_ztf_blend_arcsec'], 2.0, atol=1e-3) and np.isclose(s.loc['target', 'r_ztf_blend_dmag'], 1.0)
     assert np.isclose(s.loc['target', 'r_ztf_blend_limit_arcsec'], 2.5) and np.isnan(s.loc['neighbour', 'r_ztf_blend_arcsec'])   # a ZTF-detected band is never a target
+    unbuilt = _pair(2.0, 19.0, grids={b: {} for b in BANDS})    # an image the build left without a grid hides nothing, and is marked
+    assert s.r_ztf_image_built.all() and not unbuilt.r_ztf_image_built.any() and np.isnan(unbuilt.loc['target', 'r_ztf_blend_arcsec'])
 
 
 def test_the_boundary_is_the_grids_at_the_pairs_magnitudes_and_direction():
@@ -383,8 +384,6 @@ def test_the_boundary_is_the_grids_at_the_pairs_magnitudes_and_direction():
     for b in BANDS:
         faint[b][1, 1].grid[-1] = 3.0                             # judged with the grid's faintest row
     assert hidden(faint)
-    with pytest.raises(RuntimeError, match='no saved blend grid'):
-        hidden({b: {} for b in BANDS})
 
 
 def test_the_resolvability_check_drops_hidden_in_pstarr_bands_and_no_other_catalogs():

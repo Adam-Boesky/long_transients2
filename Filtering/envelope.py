@@ -1,6 +1,4 @@
-"""The dmag envelopes: per band and morphology, a rolling KDE of ZTF - PS1 over magnitude (`kde_envelopes`), and each
-compared band's sigma against it (`annotate_sigma`).
-"""
+"""The dmag envelopes: the distribution of ZTF - PS1 against magnitude, per band and morphology, and each band's sigma in it."""
 from typing import Dict, Optional, Tuple, Iterable, Union
 
 import numpy as np
@@ -21,9 +19,8 @@ ENVELOPE_MIN_PER_ROW = 50       # a row with fewer objects takes the nearest mea
 
 
 def compared_magnitudes(src: pd.DataFrame, b: str) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """(ZTF magnitude, error, PS1 magnitude, error) that band b compares, in the morphology's photometry. A limit side
-    uses the survey's own sub-threshold measurement where brighter than the limit (`{b}_ztf_use_meas`,
-    `{b}_ps1_use_forced`), else the limit with zero error."""
+    """(ZTF mag, error, PS1 mag, error) that band b compares. A limit side is the survey's sub-threshold measurement
+    where flagged usable, else the limit with zero error."""
     cat = src[f'{b}_cat'].values
     z, z_err, _, _ = band_photometry(src, b, 'ztf'); p, p_err, _, _ = band_photometry(src, b, 'ps1')
     z_lim, p_lim = src[limit_col('ztf', b)].values, src[limit_col('ps1', b)].values
@@ -36,8 +33,7 @@ def compared_magnitudes(src: pd.DataFrame, b: str) -> Tuple[np.ndarray, np.ndarr
 
 
 def envelope_tables(src: pd.DataFrame, use: Optional[Dict[str, np.ndarray]] = None) -> Dict[str, Table]:
-    """The two-sided bands per band in the old column schema, magnitudes already chosen by morphology; with `use`
-    ({band: rows}), only those rows (the pipeline passes the bands that reach the |sigma| step)."""
+    """Per band, the two-sided rows (of `use`, if given) as the table `kde_envelopes` reads."""
     tabs = {}
     for b in BANDS:
         z, z_err, p, p_err = compared_magnitudes(src, b)
@@ -48,9 +44,8 @@ def envelope_tables(src: pd.DataFrame, use: Optional[Dict[str, np.ndarray]] = No
 
 def rolling_median_mad(mag: np.ndarray, d: np.ndarray, mag_grid: np.ndarray = ENVELOPE_MAG_GRID,
                        half_window: float = ENVELOPE_HALF_WINDOW, min_per_row: int = ENVELOPE_MIN_PER_ROW) -> Tuple[np.ndarray, np.ndarray]:
-    """(median, MAD-sigma) of `d` at each grid magnitude over the objects within `half_window` of it: the envelope's own
-    rows and windows. A row with fewer than `min_per_row` objects takes the nearest measured row (`fill_unmeasured_rows`);
-    NaN everywhere when no row is measured."""
+    """(median, MAD-sigma) of `d` at each grid magnitude, over the objects within `half_window` of it. A row with fewer
+    than `min_per_row` objects takes the nearest measured row; all NaN if none is measured."""
     order = np.argsort(mag); mag_s, d_s = mag[order], d[order]
     lo, hi = np.searchsorted(mag_s, mag_grid - half_window), np.searchsorted(mag_s, mag_grid + half_window, side='right')
     rows = np.full((len(mag_grid), 2), np.nan)
@@ -62,9 +57,8 @@ def rolling_median_mad(mag: np.ndarray, d: np.ndarray, mag_grid: np.ndarray = EN
 
 
 def clip_envelope_sample(src: pd.DataFrame, use: Dict[str, np.ndarray], k_mad: float = 5.0) -> Dict[str, np.ndarray]:
-    """`use` ({band: rows}) restricted to two-sided bands, less those whose dmag is more than `k_mad` MAD-sigma from the
-    rolling median at their magnitude (`rolling_median_mad`), iterated until none are. Removes the artefact and
-    mismatch outliers that would otherwise set the envelope's edges."""
+    """The two-sided rows of `use`, less those more than `k_mad` MAD-sigma from the rolling median dmag at their
+    magnitude; repeated until none are."""
     out = {}
     for b in BANDS:
         z, _, p, _ = compared_magnitudes(src, b)
@@ -84,7 +78,7 @@ def clip_envelope_sample(src: pd.DataFrame, use: Dict[str, np.ndarray], k_mad: f
 
 
 def _row_edges(row: np.ndarray, dmag_grid: np.ndarray, levels: Tuple[float, ...]) -> Tuple[np.ndarray, np.ndarray, float]:
-    """(lower edges at -level sigma, upper edges at +level sigma, median) of one envelope row; NaNs for an empty row."""
+    """(lower edges, upper edges, median) of one row, the edges at -+ each of `levels` sigma; NaN for an empty row."""
     if not np.isfinite(row).all() or row.sum() <= 0:
         return np.full(len(levels), np.nan), np.full(len(levels), np.nan), np.nan
     cdf = np.cumsum(row) / row.sum()
@@ -93,8 +87,7 @@ def _row_edges(row: np.ndarray, dmag_grid: np.ndarray, levels: Tuple[float, ...]
 
 
 def _move_edges(row: np.ndarray, dmag_grid: np.ndarray, old: np.ndarray, new: np.ndarray) -> np.ndarray:
-    """The row with its quantiles at the knots `old` moved to `new` (piecewise linear between knots, shifted beyond
-    the outermost), returned as per-grid-step probabilities whose running sum is the new CDF."""
+    """The row with its quantiles at `old` moved to `new`, linearly in between."""
     cdf = np.cumsum(row) / row.sum()
     pad = dmag_grid[-1] - dmag_grid[0]
     back = np.interp(dmag_grid, np.r_[new[0] - pad, new, new[-1] + pad], np.r_[old[0] - pad, old, old[-1] + pad])
@@ -102,8 +95,7 @@ def _move_edges(row: np.ndarray, dmag_grid: np.ndarray, old: np.ndarray, new: np
 
 
 def fill_unmeasured_rows(kde_ys: np.ndarray) -> np.ndarray:
-    """Every unmeasured row (all NaN) replaced by the nearest measured one: the previous measured row, or the first
-    measured row for the unmeasured rows before it. Unchanged when no row is measured."""
+    """Each unmeasured (all-NaN) row replaced by the last measured row before it, or the first measured row."""
     out = kde_ys.copy()
     measured = np.flatnonzero(~np.isnan(out).all(axis=1))
     if not len(measured):
@@ -116,8 +108,8 @@ def fill_unmeasured_rows(kde_ys: np.ndarray) -> np.ndarray:
 
 def widen_faint_rows(kde_ys: np.ndarray, mag_grid: np.ndarray, dmag_grid: np.ndarray,
                      from_mag: float = ENVELOPE_MONOTONE_FROM, levels: Tuple[float, ...] = (3.0, 2.0, 1.0)) -> np.ndarray:
-    """Fainter than `from_mag`, each +-1, 2, 3 sigma edge of a row moves out to its most extreme value in any brighter
-    row, so the scatter never shrinks with magnitude. Unmeasured rows are filled first (`fill_unmeasured_rows`)."""
+    """Fainter than `from_mag`, each edge of a row moves out to its widest value in any brighter row, so the scatter
+    never shrinks with magnitude. Unmeasured rows are filled first."""
     out = fill_unmeasured_rows(kde_ys)
     lowest, highest = np.full(len(levels), np.inf), np.full(len(levels), -np.inf)
     for i in range(len(mag_grid)):
@@ -131,7 +123,7 @@ def widen_faint_rows(kde_ys: np.ndarray, mag_grid: np.ndarray, dmag_grid: np.nda
 
 
 class Envelope_KDE:
-    """Rolling KDE envelope over the (mag, Δmag) plane for one band: `get_percentile` for plotting, `sigma` for judging."""
+    """One band's envelope: the dmag distribution (`kde_ys`) at each grid magnitude."""
 
     def __init__(self, mag_grid: np.ndarray, dmag_grid: np.ndarray, kde_ys: np.ndarray):
         self.mag_grid = mag_grid
@@ -143,8 +135,7 @@ class Envelope_KDE:
         mag_grid: np.ndarray,
         percentile: Union[float, Iterable[float]],
     ) -> np.ndarray:
-        """The dmag at `percentile` for each entry of `mag_grid`: 1-D for a scalar percentile, else of shape
-        (len(percentiles), len(mag_grid))."""
+        """The dmag at `percentile` (one or several) for each magnitude of `mag_grid`."""
         scalar = isinstance(percentile, (int, float, np.floating))
         percentiles = [percentile] if scalar else list(percentile)
 
@@ -162,8 +153,8 @@ class Envelope_KDE:
         return results[0] if scalar else results
 
     def sigma(self, mag: np.ndarray, dmag: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
-        """(sigma, capped) of each (mag, dmag): Phi^-1 of the dmag CDF at mag, bilinear on the grid; negative = ZTF
-        brighter. Beyond what the grid resolves, +-SIGMA_CAP with capped True. NaN where undefined."""
+        """(sigma, capped) of each (mag, dmag): where dmag falls in the distribution at that magnitude, as a Gaussian
+        sigma (negative = ZTF brighter). Beyond +-SIGMA_CAP it is the cap, with `capped` True."""
         mag, dmag = np.asarray(mag, float), np.asarray(dmag, float)
         ys = np.nan_to_num(self.kde_ys, nan=0.0)
         tot = ys.sum(axis=1, keepdims=True)
@@ -193,9 +184,8 @@ def kde_envelopes(tabs: Dict[str, Table], mag_grid: np.ndarray = ENVELOPE_MAG_GR
                   dmag_grid: np.ndarray = np.linspace(-5, 5, 500), half_bin_width: float = ENVELOPE_HALF_WINDOW,
                   min_dmagerr: float = 0.01, n_sigma: float = 10.0, chunk: int = 200_000,
                   monotone_from: Optional[float] = ENVELOPE_MONOTONE_FROM, min_per_row: int = ENVELOPE_MIN_PER_ROW) -> Dict[str, Envelope_KDE]:
-    """Rolling KDE envelopes per band: at each grid magnitude, the sources within +-`half_bin_width`, each a Gaussian in
-    dmag of width its combined error (floored at `min_dmagerr`). A row with fewer than `min_per_row` objects takes the
-    nearest measured row; fainter than `monotone_from`, rows are widened (`widen_faint_rows`)."""
+    """Per band, the dmag distribution at each grid magnitude: the sum of the sources within `half_bin_width` of it,
+    each a Gaussian of its dmag error. Thin rows take the nearest measured row; faint rows are widened."""
     # the magnitude axis is cut into slices one grid step wide; a row's window is the slices within half_bin_width of it
     mag_step, dmag_step = mag_grid[1] - mag_grid[0], dmag_grid[1] - dmag_grid[0]
     slices_per_window = int(round(2 * half_bin_width / mag_step))         # 4 for 0.5 / 0.25
@@ -237,8 +227,7 @@ def kde_envelopes(tabs: Dict[str, Table], mag_grid: np.ndarray = ENVELOPE_MAG_GR
 
 
 def fit_envelopes(src: pd.DataFrame, bands: Dict[str, np.ndarray], cuts: Cuts = Cuts()) -> Dict[str, Dict[str, Envelope_KDE]]:
-    """The envelopes per morphology and band, fit to the rows of `bands` per band: each morphology's own sample,
-    clipped on its own (`envelope_clip_mad`)."""
+    """The envelopes by morphology and band, each fit to that morphology's rows of `bands`, outliers clipped."""
     object_morphology = morphology(src)
     envelopes = {}
     for m in MORPHOLOGIES:
@@ -250,9 +239,8 @@ def fit_envelopes(src: pd.DataFrame, bands: Dict[str, np.ndarray], cuts: Cuts = 
 
 
 def annotate_sigma(src: pd.DataFrame, envelopes: Dict[str, Dict[str, Envelope_KDE]]) -> pd.DataFrame:
-    """Adds `{b}_dmag` and `{b}_sigma` (ZTF brighter = negative) against the envelope of each object's morphology. A
-    limit bounds one direction: against the PS1 limit sigma is clipped at 0 from above, against the ZTF limit from
-    below. A sub-threshold measurement standing in for a limit stays two-sided."""
+    """Adds `{b}_dmag` and `{b}_sigma` (negative = ZTF brighter) from the envelope of each object's morphology. Against
+    a limit, sigma is one-sided: at most 0 against a PS1 limit, at least 0 against a ZTF limit."""
     cols = {}
     morph = morphology(src)
     for b in BANDS:

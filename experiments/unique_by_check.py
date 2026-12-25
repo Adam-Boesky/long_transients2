@@ -31,28 +31,29 @@ from typing import Optional
 import numpy as np
 import pandas as pd
 
-from experiments.common import B3, KEY_COLS, M90, Stamps, candidates, experiments_dir, prepare, stamp_figure
+from experiments.common import B3, KEY_COLS, M90, Stamps, candidates, experiments_dir, prepare, sigma_checks, stamp_figure
 from Filtering import filters
 
-CHECK_FUNCS = ('ztf_checks', 'ps1_checks', 'real_checks', 'population_checks')
+CHECK_FUNCS = ('ztf_checks', 'ps1_checks', 'real_checks', 'branch_band_checks', 'population_checks')
 
 
 @contextmanager
 def passing(label: str):
     """The filter with the check called `label` passing everywhere."""
-    orig = {name: getattr(ff, name) for name in CHECK_FUNCS}
+    orig = {name: getattr(filters, name) for name in CHECK_FUNCS}
 
     def wrap(f):
         def g(*args, **kwargs):
-            return [(l, np.ones(len(ok), bool) if l == label else ok) for l, ok in f(*args, **kwargs)]
+            everything = lambda ok: {b: np.ones(len(v), bool) for b, v in ok.items()} if isinstance(ok, dict) else np.ones(len(ok), bool)
+            return [(l, everything(ok) if l == label else ok) for l, ok in f(*args, **kwargs)]
         return g
     try:
         for name, f in orig.items():
-            setattr(ff, name, wrap(f))
+            setattr(filters, name, wrap(f))
         yield
     finally:
         for name, f in orig.items():
-            setattr(ff, name, f)
+            setattr(filters, name, f)
 
 
 def all_checks(src: pd.DataFrame, cuts: filters.Cuts):
@@ -60,8 +61,8 @@ def all_checks(src: pd.DataFrame, cuts: filters.Cuts):
     point = src.point_source.values
     out = [('quality', l) for l, _ in filters.ztf_checks(src, 'r', point, cuts) + filters.ps1_checks(src, 'r', point, cuts)]
     for k in filters.CATALOG:
-        out += [('confident', l) for l, _ in filters.real_checks(src, k, cuts) if ('confident', l) not in out]
-    return out + [('population', l) for l, _ in filters.population_checks(src)]
+        out += [('confident', l) for l, _ in filters.real_checks(src, k, cuts) + filters.branch_band_checks(src, k, cuts) if ('confident', l) not in out]
+    return out + [('population', l) for l, _ in filters.population_checks(src, cuts)]
 
 
 def would_be_catalog(src: pd.DataFrame) -> np.ndarray:
@@ -78,7 +79,15 @@ def failing(src: pd.DataFrame, group: str, label: str, k: int, cuts: filters.Cut
     survey) whose side fails it, whether or not the other checks drop the band too; the band shown is the failing one
     with the highest S/N on the judged side (ZTF's for ZTF checks, PS1's for PS1 checks)."""
     if group != 'quality':
-        checks = dict(filters.real_checks(src, k, cuts) + filters.population_checks(src))
+        checks = dict(filters.real_checks(src, k, cuts) + filters.population_checks(src, cuts))
+        per_band = dict(filters.branch_band_checks(src, k, cuts))
+        if label in per_band:                              # a per-band confident check: fails in a compared band
+            fails, band_of = np.zeros(len(src), bool), {}
+            for b in 'irg':                                # r last: the band shown where it fails
+                f = ~per_band[label][b] & (src[f'{b}_cat'].values >= 0)
+                band_of.update({int(i): b for i in np.flatnonzero(f)})
+                fails |= f
+            return fails, band_of
         return (~np.asarray(checks[label], bool) if label in checks else np.zeros(len(src), bool)), {}
     point = src.point_source.values
     side = 'ps1' if 'PS1' in label.split(':')[0] else 'ztf'
@@ -100,6 +109,24 @@ def check_value(src: pd.DataFrame, label: str, b: str, i: int) -> str:
     """The quantity check `label` judges, for row i (band b for quality checks), as a short string."""
     r = src.iloc[i]
     num = lambda col, fmt: (format(float(r[col]), fmt) if np.isfinite(float(r[col])) else 'none')
+    if 'its own peak' in label:
+        return 'not its own peak'
+    if 'Kron measured' in label:
+        return 'no Kron'
+    if 'reaches' in label:
+        return 'no PS1 limit'
+    if 'psfChiSq' in label:
+        return f"χ² {num(f'{b}_ps1_psfChiSq', '.0f')}"
+    if 'primary skycell' in label:
+        return 'no primary row'
+    if 'primary stack' in label:
+        return 'not the primary stack'
+    if 'segmentation basin' in label:
+        return f"basin {np.nanmax([float(r[f'{x}_ztf_basin_px']) for x in B3]):.0f} px"
+    if 'no brighter than' in label:
+        return 'too bright'
+    if 'resolvable' in label:
+        return f"blend {num(f'{b}_ztf_blend_arcsec', '.1f')}″"
     if label.startswith('ZTF: outside bright-star'):
         return f'd/R {r.bright_star_d_over_R:.2f}' + (' spike' if r.in_star_spike else '')
     if label.startswith('ZTF image covers'):
@@ -155,8 +182,10 @@ class Failures:
         self.src = src
         point = src.point_source.values
         self.quality = {b: dict(filters.ztf_checks(src, b, point, cuts) + filters.ps1_checks(src, b, point, cuts)) for b in B3}
-        sigma = filters.interesting_checks(src) if all(f'{b}_sigma' in src for b in B3) else []
-        self.objects = {k: dict(filters.real_checks(src, k, cuts) + filters.population_checks(src) + sigma) for k in filters.CATALOG}
+        sigma = sigma_checks(src) if all(f'{b}_sigma' in src for b in B3) else []
+        compared = {b: src[f'{b}_cat'].values >= 0 for b in B3}
+        per_band = lambda k: [(l, ~np.logical_or.reduce([~ok[b] & compared[b] for b in B3])) for l, ok in filters.branch_band_checks(src, k, cuts)]
+        self.objects = {k: dict(filters.real_checks(src, k, cuts) + per_band(k) + filters.population_checks(src, cuts) + sigma) for k in filters.CATALOG}
 
     def caption(self, i: int, label: str, group: str, band: Optional[str] = None) -> str:
         k = int(self.src.catalog.values[i])
@@ -166,7 +195,7 @@ class Failures:
             shown = band if band in bad else (bad[0] if bad else None)
             this = (f'{shown} {check_value(self.src, label, shown, i)}' + (f'  (also {", ".join(b for b in bad if b != shown)})' if len(bad) > 1 else '')) if bad else 'passes'
         else:
-            this = check_value(self.src, label, 'r', i)
+            this = check_value(self.src, label, band or 'r', i)
         others = []
         for b in B3:
             others += [f'{l} [{b}] ({check_value(self.src, l, b, i)})' for l, ok in self.quality[b].items() if l != label and not ok[i]]
@@ -199,6 +228,7 @@ def main():
     base = prepare(a.field)
     src, nominal = candidates(base, cuts, m90)
     checks = [(g, l) for g, l in all_checks(src, cuts) if not a.checks or l in a.checks]
+    del src
     print('nominal candidates:', {k: len(v) for k, v in nominal.items()})
     summary = []
     for group, label in checks:
