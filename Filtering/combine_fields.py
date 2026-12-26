@@ -134,8 +134,10 @@ def combine_fields(fields: Optional[Iterable[int]] = None, data_dir: Optional[st
             cand.insert(0, 'field', field)
             cands[name].append(cand)
         steps.append(field_steps)
+        print(f'field {field}: {sum(expected.values()):,} candidates', flush=True)
         sorts.append(pd.read_csv(os.path.join(src, 'sort.csv'), index_col=0))
-        objects = pd.read_parquet(os.path.join(src, 'objects.parquet'), columns=[f'{b}_{s}_status' for s in quality for b in BANDS])
+        status_cols = [f'{b}_{s}_status' for s in quality for b in BANDS]
+        objects = pd.read_parquet(os.path.join(src, 'objects.parquet'), columns=status_cols, read_dictionary=status_cols)   # as categories: millions of rows
         if len(objects) != sorts[-1].loc['total', 'total']:
             raise RuntimeError(f"field {field}: {len(objects)} objects, but its sort.csv counts {sorts[-1].loc['total', 'total']}")
         statuses.append(pd.concat({s: status_table(objects, s) for s in quality}, names=['survey']))

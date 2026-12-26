@@ -134,7 +134,7 @@ def status_table(src: pd.DataFrame, survey: str) -> pd.DataFrame:
     undetected (L or U)."""
     rows = {}
     for b in BANDS:
-        st = pd.Series(src[f'{b}_{survey}_status'].values.astype(str)).value_counts()
+        st = src[f'{b}_{survey}_status'].value_counts()
         rows[b] = (len(src) - st.get('X', 0), st.get('D', 0), st.get('L', 0) + st.get('U', 0))
     return pd.DataFrame.from_dict(rows, orient='index', columns=['total', 'detected', 'undetected']).rename_axis('band')
 

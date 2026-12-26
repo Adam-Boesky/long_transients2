@@ -7,7 +7,7 @@
 #SBATCH -p test
 #SBATCH -c 1
 #SBATCH --mem=8G                   # not measured yet: ~300,000 candidate rows of 274 columns; set from seff after the first run
-#SBATCH -t 0-00:30
+#SBATCH -t 0-01:00
 #SBATCH -o /n/holystore01/LABS/berger_lab/Users/aboesky/long_transients2/logs/%x_%j.out
 #SBATCH -e /n/holystore01/LABS/berger_lab/Users/aboesky/long_transients2/logs/%x_%j.err
 set -uo pipefail
