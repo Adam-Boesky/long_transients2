@@ -113,7 +113,7 @@ def _flowcharts(chains: List[Tuple[str, List[Tuple[str, str]], Optional[Tuple[st
             left = max(max((_box_width_for_text(label, padding=0.0) for label, _ in chain), default=0.0) + 0.5, half_box)   # the arrow labels sit left of the chain
             x = right_edge + gap + left if k else 0.0
             if k == 0:
-                d += Line().at((-left - 0.5, 0)).to((-left - 0.49, 0)).color('none')   # room for the first chain's arrow labels
+                d += Line().at((-left - 0.5, 0)).to((-left - 0.49, 0)).color('white')   # room for the first chain's arrow labels ('none' is refused by schemdraw 0.21)
             w, h = size(start, 1.5)
             prev = d.add(flow.Start(w=w, h=h).anchor('N').at((x, 0)).label(start, font=font))
             for label, text in chain:
