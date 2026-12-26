@@ -1,0 +1,15 @@
+# HTTPS and HTTP/2 in front of the API, for a browser on this machine (`./lt up` starts it).
+#
+# Over plain HTTP a browser speaks HTTP/1.1 and opens at most six connections to the site, so
+# slow postage stamps hold them and the page's small requests (details, cards) queue behind the
+# images. Over HTTP/2 everything shares one connection with ~100 concurrent requests. Browsers
+# only use HTTP/2 over TLS, hence the certificate: Caddy issues one from its own local authority,
+# which must be trusted once per machine with `caddy trust` (see deploy/DEPLOY.md).
+{
+	auto_https disable_redirects
+}
+
+https://localhost:{$LT_HTTPS_PORT:8443} {
+	tls internal
+	reverse_proxy 127.0.0.1:{$LT_API_PORT:8000}
+}

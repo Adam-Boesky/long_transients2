@@ -64,9 +64,10 @@ SURVEY_EXTRA_COLUMNS = {
     # sdss: `mag` is modelMag (what the pages plot); psfMag is the other
     # standard choice and is cheap to carry, so it rides along.
     'sdss': ['psf_mag', 'psf_magerr'],
-    # panstarrs: the two detection quality bitmasks, carried rather than
-    # applied for the same reason as ZTF's catflags.
-    'panstarrs': ['infoFlag', 'infoFlag2'],
+    # panstarrs: `mag` is PSF; the Kron magnitude rides along for extended
+    # sources (the pages toggle between them). The two detection quality
+    # bitmasks are carried rather than applied, as ZTF's catflags are.
+    'panstarrs': ['kron_mag', 'kron_magerr', 'infoFlag', 'infoFlag2'],
     # wise/neowise/ptf/gaia emit the shared columns only.
 }
 
@@ -343,6 +344,7 @@ _EXTRA_TYPES = {
     'catflags': 'int32', 'clrcoeff': 'float64',
     'is_upper_limit': 'bool', 'telescope': 'string', 'instrument': 'string',
     'psf_mag': 'float64', 'psf_magerr': 'float64',
+    'kron_mag': 'float64', 'kron_magerr': 'float64',
     'infoFlag': 'int64', 'infoFlag2': 'int64',
 }
 

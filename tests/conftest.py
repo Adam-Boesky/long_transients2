@@ -136,6 +136,11 @@ def _spectra_frames() -> dict[str, pd.DataFrame]:
 AGN_DB_ID = 2066724
 AGN_DB_FIELDS = {'AGN-DB_name': '1AGNDB J100022.943+021312.489', 'origin': [8, 17, 32], 'spec_Z_all': [0.186], 'spec_Z_origin': [17]}
 
+# The one source matched in SIMBAD (UUIDS[1]) and its record.
+SIMBAD_MAIN_ID = 'PG 1218+304'
+SIMBAD_RECORD = {'basic': {'oid': 1906457, 'main_id': SIMBAD_MAIN_ID, 'otype': 'BLL'}, 'otypes': [], 'identifiers': [{'id': 'B2 1218+30'}],
+                 'velocities': [], 'fluxes': [], 'sptypes': [], 'proper_motions': [], 'parallaxes': [], 'references': {}}
+
 
 @pytest.fixture(scope='session', autouse=True)
 def built_db(monkeypatch_session) -> Iterator[Path]:
@@ -159,11 +164,16 @@ def built_db(monkeypatch_session) -> Iterator[Path]:
         # UUIDS[0] and UUIDS[2] are the same object seen in two fields.
         'group_id': [7, -1, 7, -1, -1],
         'agn_db_id': pd.array([AGN_DB_ID, None, None, None, None], dtype='Int64'),
+        'simbad_main_id': [None, SIMBAD_MAIN_ID, None, None, None],
     }).to_parquet(out / 'sources.parquet', index=False)
     # The serving build reads the full AGN-DB rows from the 1.8 GB catalogue; stand in for it.
     from Source_Analysis.catalogs import agn
     monkeypatch_session.setattr(agn, 'CATALOG_PARQUET', out / 'sources.parquet')
     monkeypatch_session.setattr(agn, 'records', lambda ids: {AGN_DB_ID: AGN_DB_FIELDS} if AGN_DB_ID in ids else {})
+    # ... and SIMBAD's TAP service, behind the real record cache.
+    from Source_Analysis.catalogs import simbad
+    monkeypatch_session.setattr(simbad, 'RECORDS_CACHE', out / 'simbad_records.parquet')
+    monkeypatch_session.setattr(simbad, '_fetch_records', lambda ids: {i: SIMBAD_RECORD if i == SIMBAD_MAIN_ID else {'not_found': True} for i in ids})
 
     with _base.BucketedWriter(out) as w:
         w.write(_lightcurve_frame())

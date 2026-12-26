@@ -168,6 +168,7 @@ _SLIM_COLUMNS: list[tuple[str, str]] = [
     ('best_Z_merged', 'agn_db_best_z_merged'),
     ('best_Z_all', 'agn_db_best_z_all'),
     ('best_Z_origin', 'agn_db_best_z_origin'),
+    ('f_best_Z', 'agn_db_best_z_kind'),                                     # 1 spectroscopic, 2 photometric, 3 method not stated
     ('star_flag', 'agn_db_star_flag'),
 ]
 

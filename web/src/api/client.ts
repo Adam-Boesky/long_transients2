@@ -8,8 +8,8 @@
 import type {
   AgnDbRecord, Annotation, CatalogSchema, ColumnStats, CoordListPreview, CoordListSummary, Cutouts, EpochImage, FilterNode, FilterPreview,
   FilterSchema, Followup, FollowupStatus, GroupMember, Label, LightCurve, Progress, SourceDetail, SourcePage,
-  SourceQuery, Spectra, TableAnnotations, TablePayload, TableQuery, ZtforceQueue,
-  ZtforceResult,
+  SimbadRecordDoc, SourceQuery, Spectra, StampCacheJob, StampCatalog, TableAnnotations, TablePayload, TableQuery,
+  ZtforceQueue, ZtforceQueueItem, ZtforceResult,
 } from './types'
 
 // Same-origin by default: both `vite dev` and `vite preview` proxy /api to
@@ -185,6 +185,9 @@ export const getSpectra = (uuid: string, signal?: AbortSignal) =>
 export const getAgnDb = (uuid: string, signal?: AbortSignal) =>
   get<AgnDbRecord>(`/api/sources/${encodeURIComponent(uuid)}/agn_db`, {}, signal)
 
+export const getSimbad = (uuid: string, signal?: AbortSignal) =>
+  get<SimbadRecordDoc>(`/api/sources/${encodeURIComponent(uuid)}/simbad`, {}, signal)
+
 /** Image *addresses*, not images: the browser fetches the PNGs itself.
  *
  * The stamps are rendered from FITS server-side with the same log/99.5
@@ -193,12 +196,12 @@ export const getAgnDb = (uuid: string, signal?: AbortSignal) =>
  * back from a stale cache.
  */
 export function getCutouts(uuid: string,
-                           opts: { stretch?: string; percent?: number; bin?: number } = {},
+                           opts: { stretch?: string; percent?: number; min_percent?: number; max_percent?: number; bin?: number } = {},
                            signal?: AbortSignal): Promise<Cutouts> {
   // Fetched once per session: a listing only changes with a catalog rebuild,
   // and the page and the lookahead both ask for it. Shared, so not tied to
   // any one caller's signal; a failure is forgotten so it can be retried.
-  const key = `${uuid}|${opts.stretch ?? ''}|${opts.percent ?? ''}|${opts.bin ?? ''}`
+  const key = `${uuid}|${opts.stretch ?? ''}|${opts.percent ?? ''}|${opts.min_percent ?? ''}|${opts.max_percent ?? ''}|${opts.bin ?? ''}`
   let listing = cutoutListings.get(key)
   if (!listing) {
     listing = get<Cutouts>(`/api/sources/${encodeURIComponent(uuid)}/cutouts`,
@@ -250,15 +253,21 @@ export async function prefetchUrl(url: string, signal?: AbortSignal): Promise<bo
  *  `fetch` and read the status and the API's `detail`. One short line.
  *
  *  Null when this second request succeeds: the upstream failure was
- *  transient and the server has the image now, so the caller should reload. */
-export async function explainImageFailure(url: string): Promise<string | null> {
+ *  transient and the server has the image now, so the caller should reload.
+ *
+ *  Abortable, and the caller must abort it when the stamp leaves the screen:
+ *  the server retries upstream for ~10 s before answering, and an HTTP/1.1
+ *  page has six connections. Three of these left running after Next held half
+ *  of them, and the new source's details queued behind its neighbours' images. */
+export async function explainImageFailure(url: string, signal?: AbortSignal): Promise<string | null> {
   try {
-    const res = await apiFetch(url, { cache: 'no-store' })
+    const res = await apiFetch(url, { cache: 'no-store', signal })
     if (res.ok) return null
     const detail = await res.json().then((b) => b?.detail).catch(() => null)
     return typeof detail === 'string' ? `${res.status}: ${detail}`
       : `${res.status} ${res.statusText || 'error'}`
   } catch (e) {
+    if (isAbort(e)) throw e
     return `no response from the server (${e instanceof Error ? e.message : String(e)})`
   }
 }
@@ -276,7 +285,7 @@ export function retryUrl(url: string, attempt: number): string {
  *  panel can say which. */
 export async function getEpochImage(
   uuid: string, survey: string, band: string, mjd: number,
-  opts: { objectid?: string | null; stretch?: string; percent?: number } = {},
+  opts: { objectid?: string | null; stretch?: string; percent?: number; min_percent?: number; max_percent?: number } = {},
   signal?: AbortSignal,
 ): Promise<EpochImage> {
   const path = `/api/sources/${encodeURIComponent(uuid)}/epoch/${survey}/${band}`
@@ -466,3 +475,21 @@ export async function setZtforcePaused(paused: boolean): Promise<ZtforceQueue> {
   if (!res.ok) throw new ApiError(res.status, url, `${res.status} ${res.statusText}`)
   return res.json()
 }
+
+export const getZtforceQueueItems = (signal?: AbortSignal) =>
+  get<ZtforceQueueItem[]>('/api/ztforce/queue/items', {}, signal)
+
+/** Take a queued or failed run out of the ztforce queue. */
+export const cancelZtforce = (uuid: string) =>
+  send<ZtforceResult>('DELETE', `/api/sources/${encodeURIComponent(uuid)}/ztforce`)
+
+// ── stamp cache ───────────────────────────────────────────────────────────────
+
+export const getStampCache = (signal?: AbortSignal) =>
+  get<StampCacheJob[]>('/api/stamps/cache', {}, signal)
+
+export const startStampCache = (catalog: StampCatalog) =>
+  send<StampCacheJob[]>('POST', `/api/stamps/cache/${catalog}`)
+
+export const stopStampCache = (catalog: StampCatalog) =>
+  send<StampCacheJob[]>('DELETE', `/api/stamps/cache/${catalog}`)

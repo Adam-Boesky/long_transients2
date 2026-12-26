@@ -4,10 +4,10 @@ Ported from `Notebooks/demographics.ipynb` ("Unified Classification") so the
 website and the paper figure cannot drift apart: the notebook should import
 `unified_classes` from here rather than keep its own copy.
 
-Six catalogues vote and `_reconcile` picks one group. A WISE match alone is not
-a vote -- WISE gives colours, not classes -- so only a full Stern+12 pass
-counts. With no votes a source is `Unclassified` if some catalogue saw it and
-`Unmatched` if none did.
+Five catalogues vote and `_reconcile` picks one group. Only a catalogue's own
+verdict is a vote: a colour cut is not one, so WISE does not vote (the site has a
+separate W1 - W2 filter for that). With no votes a source is `X-Ray` if eROSITA
+detected it, else `Unclassified` if some catalogue saw it and `Unmatched` if none did.
 """
 from __future__ import annotations
 
@@ -16,8 +16,8 @@ import json
 import numpy as np
 import pandas as pd
 
-#: The seven groups, in the notebook's wedge order.
-GROUPS = ('AGN', 'Galaxy', 'Transient', 'Star', 'Multiple Classes',
+#: The groups, in the notebook's wedge order. `X-Ray` is an eROSITA source no catalogue has typed.
+GROUPS = ('AGN', 'Galaxy', 'Transient', 'Star', 'X-Ray', 'Multiple Classes',
           'Unclassified', 'Unmatched')
 
 # Spectroscopic classes that map onto a group; anything else says nothing.
@@ -32,13 +32,14 @@ _AGN_DB_LABELS = {'star': 'Star', 'galaxy': 'Galaxy'}
 _MATCH_COLS = ('tns_matched', 'agn_db_matched', 'sdss_matched',
                'desi_matched', 'simbad_matched')
 
+#: Read when present; a release built without the eROSITA cross-match has no X-Ray group.
+XRAY_COLUMN = 'erosita_matched'
+
 #: Every column the vote reads.
 INPUT_COLUMNS = (
     'tns_matched', 'tns_designation', 'tns_type',
-    'wise_matched', 'wise_w1mpro', 'wise_w2mpro', 'wise_cc_flags',
-    'wise_w2snr', 'wise_nb',
     'agn_db_matched', 'agn_db_best_class_all',
-    'sdss_matched', 'sdss_classes', 'desi_matched', 'desi_spectype',
+    'sdss_matched', 'sdss_classes', 'desi_matched', 'desi_spectypes',
     'simbad_matched', 'simbad_otype_path', 'simbad_is_candidate',
 )
 
@@ -47,29 +48,8 @@ def _s(col) -> np.ndarray:
     return np.asarray(pd.Series(col).fillna('').astype(str))
 
 
-def _f(col) -> np.ndarray:
-    return np.asarray(pd.to_numeric(pd.Series(col), errors='coerce'), dtype=float)
-
-
 def _b(col) -> np.ndarray:
     return np.asarray(pd.Series(col).fillna(False).astype(bool))
-
-
-def stern12_pass(data) -> np.ndarray:
-    """The full Stern+2012 AGN criterion: colour *and* quality.
-
-    Colour alone is not the criterion. A blue colour says "not an AGN by this
-    test", which is not a classification, so only a pass votes.
-    """
-    colour = _f(data['wise_w1mpro']) - _f(data['wise_w2mpro'])
-    cc = _s(data['wise_cc_flags'])
-    return (_b(data['wise_matched'])
-            & (colour >= 0.8)
-            & (_f(data['wise_w2snr']) >= 10.0)
-            & (_f(data['wise_nb']) <= 2)
-            # cc_flags is one character per band in W1 W2 W3 W4 order; only the
-            # first two matter, so a source flagged solely at 12 or 22 um is kept.
-            & np.array([len(c) >= 2 and c[:2] == '00' for c in cc]))
 
 
 def simbad_group(path: str) -> str:
@@ -138,9 +118,6 @@ def unified_classes(data) -> np.ndarray:
     for i in np.flatnonzero(_s(data['tns_designation']) != ''):
         vote(i, 'TNS', 'AGN' if tns_type[i] in _TNS_AGN else 'Transient')
 
-    for i in np.flatnonzero(stern12_pass(data)):
-        vote(i, 'WISE', 'AGN')
-
     # Each contributing catalogue votes separately, so a source can disagree
     # with itself.
     agn_cls = _s(data['agn_db_best_class_all'])
@@ -148,18 +125,15 @@ def unified_classes(data) -> np.ndarray:
         for g in agn_db_groups(agn_cls[i]):
             vote(i, 'AGN-DB', g)
 
-    # SDSS holds every class its spectra of the source give (a JSON list), so
-    # spectra that disagree each vote.
-    sdss = _s(data['sdss_classes'])
-    for i in np.flatnonzero(_b(data['sdss_matched'])):
-        for c in (json.loads(sdss[i]) if sdss[i] else []):
-            if c in _SPEC:
-                vote(i, 'SDSS', _SPEC[c])
-
-    desi = _s(data['desi_spectype'])
-    for i in np.flatnonzero(_b(data['desi_matched'])):
-        if desi[i] in _SPEC:
-            vote(i, 'DESI', _SPEC[desi[i]])
+    # SDSS and DESI hold every class their spectra of the source give (a JSON
+    # list), so spectra that disagree each vote. A spectrum with a redshift
+    # warning votes like any other; the site marks those classes instead.
+    for catalog, prefix, column in (('SDSS', 'sdss', 'sdss_classes'), ('DESI', 'desi', 'desi_spectypes')):
+        classes = _s(data[column])
+        for i in np.flatnonzero(_b(data[f'{prefix}_matched'])):
+            for c in (json.loads(classes[i]) if classes[i] else []):
+                if c in _SPEC:
+                    vote(i, catalog, _SPEC[c])
 
     # Candidates ('AG?', 'Q?') do not vote.
     path = _s(data['simbad_otype_path'])
@@ -169,5 +143,6 @@ def unified_classes(data) -> np.ndarray:
             vote(i, 'SIMBAD', group)
 
     seen = np.logical_or.reduce([_b(data[c]) for c in _MATCH_COLS])
-    return np.array([_reconcile(v) or ('Unclassified' if s else 'Unmatched')
-                     for v, s in zip(votes, seen)], dtype=object)
+    xray = _b(data[XRAY_COLUMN]) if XRAY_COLUMN in data else np.zeros(n, dtype=bool)
+    return np.array([_reconcile(v) or ('X-Ray' if x else 'Unclassified' if s else 'Unmatched')
+                     for v, x, s in zip(votes, xray, seen)], dtype=object)

@@ -5,8 +5,8 @@ import orjson
 import pandas as pd
 import pytest
 
-# Six sources at (10 + i, -5 + i) deg: two in_both, two in_ztf, one in_ztf_wide, one with no tier
-TIERS = ['0', '0', '1', '1', '1_wide_association', None]
+# Six sources at (10 + i, -5 + i) deg: two in_both, two in_ztf, one in_pstarr, one with no tier
+TIERS = ['0', '0', '1', '1', '2', None]
 
 
 def _uuid(i):
@@ -71,7 +71,7 @@ def test_upload_matches_decimal_and_sexagesimal_positions(coord_client):
     s = _upload(coord_client, text)
     assert (s['n_coords'], s['n_matched_coords'], s['n_unmatched'], s['n_sources']) == (4, 3, 1, 3)
     assert s['unparsed'] == ['not a position']
-    assert s['by_catalog'] == {'in_both': 1, 'in_ztf': 1, 'in_ztf_wide': 1}
+    assert s['by_catalog'] == {'in_both': 1, 'in_ztf': 1, 'in_pstarr': 1}
 
 
 def test_a_leading_name_is_skipped(coord_client):

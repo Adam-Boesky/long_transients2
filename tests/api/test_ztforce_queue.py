@@ -292,3 +292,29 @@ def test_note_counts_unmeasured_epochs_from_flags():
     clean = results.summarise(_fake_lightcurves(1.0, 2.0))
     assert clean['note'] is None
     assert clean['n_unavailable'] == clean['n_download_failed'] == clean['n_unreadable'] == 0
+
+
+# ── management page ───────────────────────────────────────────────────────────
+
+
+def test_cancel_drops_a_queued_run_and_keeps_a_stored_result(ztforce_con):
+    store.request_now(ztforce_con, A, 1.0, 2.0, VERSION)
+    assert store.cancel(ztforce_con, A) and _status(ztforce_con, A) is None
+
+    store.request_now(ztforce_con, B, 1.0, 2.0, VERSION)
+    _finish(ztforce_con, B, version='old')
+    store.request_now(ztforce_con, B, 1.0, 2.0, VERSION)       # stale result, queued again
+    assert store.cancel(ztforce_con, B) and _status(ztforce_con, B) == 'done'
+    assert not store.cancel(ztforce_con, B)                     # nothing queued any more
+
+
+def test_queue_items_list_runs_in_order_and_can_be_removed(client, ztforce_con):
+    store.sync_labels(ztforce_con, {A: (1.0, 2.0)}, VERSION)
+    client.post(f'/api/sources/{B}/ztforce')                    # "run now" goes ahead of the labelled one
+    items = client.get('/api/ztforce/queue/items').json()
+    assert [(i['source_uuid'], i['origin']) for i in items] == [(B, 'manual'), (A, 'label')]
+    assert all(i['coord_slug'] for i in items)
+
+    assert client.delete(f'/api/sources/{B}/ztforce').json()['status'] == 'none'
+    assert client.delete(f'/api/sources/{B}/ztforce').status_code == 409
+    assert [i['source_uuid'] for i in client.get('/api/ztforce/queue/items').json()] == [A]

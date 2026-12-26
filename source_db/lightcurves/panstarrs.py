@@ -48,7 +48,7 @@ AB_ZERO_POINT = 8.9
 # One CasJobs job per chunk: bounds a failure to one chunk and keeps each result table well inside MyDB limits.
 CHUNK_SIZE = 40_000
 
-DETECTION_COLUMNS = ['objID', 'obsTime', 'filterID', 'psfFlux', 'psfFluxErr',
+DETECTION_COLUMNS = ['objID', 'obsTime', 'filterID', 'psfFlux', 'psfFluxErr', 'kronFlux', 'kronFluxErr',
                      'infoFlag', 'infoFlag2', 'zp']
 
 
@@ -152,6 +152,11 @@ def normalise(raw: pd.DataFrame) -> pd.DataFrame:
         'snr': flux / ferr,
         'catalog_id': sub['objID'].astype('string'),
     })
+    kron, kerr = sub['kronFlux'].to_numpy(float), sub['kronFluxErr'].to_numpy(float)
+    has_kron = np.isfinite(kron) & (kron > 0) & (kerr > 0)             # NaN where PS1 has no Kron flux for the epoch
+    with np.errstate(invalid='ignore', divide='ignore'):
+        out['kron_mag'] = np.where(has_kron, AB_ZERO_POINT - 2.5 * np.log10(kron), np.nan)
+        out['kron_magerr'] = np.where(has_kron, 2.5 / np.log(10) * kerr / kron, np.nan)
     out['infoFlag'] = sub['infoFlag'].to_numpy()
     out['infoFlag2'] = sub['infoFlag2'].to_numpy()
     return out

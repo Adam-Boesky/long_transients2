@@ -27,11 +27,11 @@ export type { LabelState } from './tableModel'
  *  enriched tables the filter stage emits, tagged `catalog_tier`. Declared
  *  here rather than beside the control that sets it, because the control
  *  imports this module -- the two used to import each other. */
-export type CatalogFilter = 'all' | 'in_both' | 'in_ztf' | 'in_ztf_wide'
-const CATALOG_FILTERS: readonly string[] = ['all', 'in_both', 'in_ztf', 'in_ztf_wide']
+export type CatalogFilter = 'all' | 'in_both' | 'in_ztf' | 'in_pstarr'
+const CATALOG_FILTERS: readonly string[] = ['all', 'in_both', 'in_ztf', 'in_pstarr']
 
-/** The seven groups of `source_db.unified_class`, in its wedge order. */
-export const UNIFIED_CLASSES = ['AGN', 'Galaxy', 'Transient', 'Star',
+/** The groups of `source_db.unified_class`, in its wedge order. */
+export const UNIFIED_CLASSES = ['AGN', 'Galaxy', 'Transient', 'Star', 'X-Ray',
                                 'Multiple Classes', 'Unclassified',
                                 'Unmatched'] as const
 
@@ -40,7 +40,8 @@ export const UNIFIED_CLASSES = ['AGN', 'Galaxy', 'Transient', 'Star',
 export const MATCH_CATALOGS: [string, string][] = [
   ['SDSS', 'sdss_matched'], ['DESI', 'desi_matched'], ['SIMBAD', 'simbad_matched'],
   ['TNS', 'tns_matched'], ['AGN-DB', 'agn_db_matched'], ['WISE', 'wise_matched'],
-  ['Gaia', 'gaia_matched'], ['eROSITA', 'erosita_matched'],
+  ['Gaia', 'gaia_matched'], ['Gaia variable AGN', 'gaia_vari_agn_matched'],
+  ['eROSITA', 'erosita_matched'],
 ]
 
 /** Stern et al. (2012) put the AGN boundary at W1 - W2 = 0.8 (Vega). */
@@ -56,6 +57,11 @@ export type W1W2Mode = (typeof W1W2_MODES)[number]
  *  overlapping fields (within 1"). Ungrouped rows carry -1. */
 export const DUPLICATE_MODES = ['Any', 'Duplicates', 'No duplicates'] as const
 export type DuplicateMode = (typeof DUPLICATE_MODES)[number]
+
+/** The pipeline's morphology call, `point_source`: point sources are compared on
+ *  PSF magnitudes, extended ones on Kron. */
+export const MORPHOLOGY_MODES = ['All', 'Point (PSF)', 'Extended (Kron)'] as const
+export type MorphologyMode = (typeof MORPHOLOGY_MODES)[number]
 
 export interface FilterState {
   search: string
@@ -87,6 +93,11 @@ export interface FilterState {
   setW1w2: (v: W1W2Mode) => void
   w1w2KeepMissing: boolean
   setW1w2KeepMissing: (v: boolean) => void
+  /** Point sources (PSF), extended ones (Kron), or both. */
+  morphology: MorphologyMode
+  setMorphology: (v: MorphologyMode) => void
+  /** Whether this release has `point_source` to filter on. */
+  hasMorphology: boolean
   /** Keep only, or drop, sources that are one of several detections of an object. */
   duplicates: DuplicateMode
   setDuplicates: (v: DuplicateMode) => void
@@ -193,6 +204,7 @@ export function FilterProvider({ member, children }:
   // none, and a clause naming a missing column would fail the whole query.
   const [matchCatalogs, setMatchCatalogs] = useState<string[]>([])
   const [hasGroups, setHasGroups] = useState(false)
+  const [hasMorphology, setHasMorphology] = useState(false)
   const [ready, setReady] = useState(false)
   useEffect(() => {
     const ac = new AbortController()
@@ -200,6 +212,7 @@ export function FilterProvider({ member, children }:
       const have = new Set(schema.groups.flatMap((g) => g.columns.map((c) => c.name)))
       setMatchCatalogs(MATCH_CATALOGS.filter(([, col]) => have.has(col)).map(([name]) => name))
       setHasGroups(have.has('group_id'))
+      setHasMorphology(have.has('point_source'))
       setReady(true)
     }).catch(() => {
       // Unreadable schema: carry on with the default query rather than
@@ -210,6 +223,7 @@ export function FilterProvider({ member, children }:
   }, [])
   const [w1w2, setW1w2] = useState<W1W2Mode>('Any')
   const [duplicates, setDuplicates] = useState<DuplicateMode>('Any')
+  const [morphology, setMorphology] = useState<MorphologyMode>('All')
   // Off by default, matching the cut's own logic: a source with no colour has
   // not passed or failed Stern+12, so it is not part of either answer.
   const [w1w2KeepMissing, setW1w2KeepMissing] = useState(false)
@@ -246,7 +260,7 @@ export function FilterProvider({ member, children }:
 
   const clearFilters = useCallback(() => {
     setBucketFilter({}); setStatusFilter({}); setClassFilter({}); setMatchFilter({})
-    setW1w2('Any'); setW1w2KeepMissing(false); setDuplicates('Any')
+    setW1w2('Any'); setW1w2KeepMissing(false); setDuplicates('Any'); setMorphology('All')
   }, [])
 
   const pick = (m: Record<string, 'in' | 'out'>, want: 'in' | 'out') => {
@@ -271,6 +285,10 @@ export function FilterProvider({ member, children }:
       clauses.push({ column: 'group_id', op: duplicates === 'Duplicates' ? '>' : '<=',
                      value: 0 })
     }
+    if (morphology !== 'All' && hasMorphology) {
+      clauses.push({ column: 'point_source',
+                     op: morphology === MORPHOLOGY_MODES[1] ? 'is_true' : 'is_false' })
+    }
     if (w1w2 !== 'Any') {
       clauses.push({
         // `wise_w1w2_mean`, not `wise_w1w2`: the first is the visit-binned
@@ -289,8 +307,8 @@ export function FilterProvider({ member, children }:
     if (columnFilter) clauses.push(columnFilter)
     if (!clauses.length) return null
     return clauses.length === 1 ? clauses[0] : { op: 'and', clauses }
-  }, [classFilter, matchFilter, duplicates, hasGroups, w1w2, w1w2KeepMissing,
-      columnFilter])
+  }, [classFilter, matchFilter, duplicates, hasGroups, morphology, hasMorphology,
+      w1w2, w1w2KeepMissing, columnFilter])
 
   const query = useMemo<SourceQuery>(() => {
     // Assigned to a typed local before being returned, deliberately: a literal
@@ -317,12 +335,13 @@ export function FilterProvider({ member, children }:
     labelState, setLabelState, columnFilter, setColumnFilter, query,
     classFilter, setClassFilter, matchFilter, setMatchFilter, matchCatalogs,
     w1w2, setW1w2, w1w2KeepMissing, setW1w2KeepMissing, clearFilters,
-    duplicates, setDuplicates, hasGroups, ready, coordList, coordListId, setCoordList,
+    duplicates, setDuplicates, hasGroups, morphology, setMorphology, hasMorphology,
+    ready, coordList, coordListId, setCoordList,
     labels, labelColors, labelCounts, setLabels, setLabelColors, takeLabels,
     reloadLabels, addBucket, deleteBucket,
   }), [search, catalog, bucketFilter, statusFilter, labelState, columnFilter,
        classFilter, matchFilter, matchCatalogs, w1w2, w1w2KeepMissing, clearFilters,
-       duplicates, hasGroups, ready, coordList, coordListId, setCoordList, query, labels, labelColors, labelCounts, takeLabels, reloadLabels,
+       duplicates, hasGroups, morphology, hasMorphology, ready, coordList, coordListId, setCoordList, query, labels, labelColors, labelCounts, takeLabels, reloadLabels,
        addBucket, deleteBucket])
 
   return <Context.Provider value={value}>{children}</Context.Provider>

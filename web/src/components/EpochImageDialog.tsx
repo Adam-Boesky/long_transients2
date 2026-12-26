@@ -24,12 +24,13 @@ export interface EpochImageDialogProps {
   referenceUrl: string | null
   referencePixelArcsec: number | null
   stretch: string
-  percent: number
+  minPercent: number
+  maxPercent: number
   onClose: () => void
 }
 
 export function EpochImageDialog({ sourceUuid, epoch, referenceUrl,
-                                   referencePixelArcsec, stretch, percent,
+                                   referencePixelArcsec, stretch, minPercent, maxPercent,
                                    onClose }: EpochImageDialogProps) {
   const ref = useRef<HTMLDialogElement | null>(null)
   const downOnBackdrop = useRef(false)
@@ -47,11 +48,11 @@ export function EpochImageDialog({ sourceUuid, epoch, referenceUrl,
     const ac = new AbortController()
     setInfo(null); setErr(null)
     getEpochImage(sourceUuid, epoch.survey, epoch.band, epoch.mjd,
-                  { objectid: epoch.objectid, stretch, percent }, ac.signal)
+                  { objectid: epoch.objectid, stretch, min_percent: minPercent, max_percent: maxPercent }, ac.signal)
       .then(setInfo)
       .catch((e) => { if (!isAbort(e)) setErr(e instanceof Error ? e.message : String(e)) })
     return () => ac.abort()
-  }, [sourceUuid, epoch, stretch, percent, attempt])
+  }, [sourceUuid, epoch, stretch, minPercent, maxPercent, attempt])
 
   const survey = SURVEY_LABEL[epoch.survey] ?? epoch.survey
   const date = new Date((epoch.mjd - MJD_UNIX_EPOCH) * 86400000).toISOString().slice(0, 10)

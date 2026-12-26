@@ -23,6 +23,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import { getZtforce, getZtforceQueue, isAbort, runZtforce, setZtforcePaused } from '../api/client'
 import type { ZtforceQueue, ZtforceResult } from '../api/types'
+import { PS1_PHOTOMETRY, type Ps1Photometry } from '../charts/reductions'
 
 /** Matches `Light_Curve._bin_stack`'s default window. The windows on offer
  *  come from the API; 0 is "every epoch", which is what you want when checking
@@ -41,6 +42,11 @@ export interface ZtforcePanelProps {
   onResult: (result: ZtforceResult | null) => void
   window: number
   onWindow: (w: number) => void
+  /** Which Pan-STARRS magnitude the chart draws; a display control like the window. */
+  photometry: Ps1Photometry
+  onPhotometry: (p: Ps1Photometry) => void
+  /** What `auto` resolves to for this source, shown beside it; null if unknown. */
+  autoPhotometry: 'kron' | 'psf' | null
 }
 
 const labelFor = (w: number) =>
@@ -51,8 +57,8 @@ const duration = (s: number) =>
 
 const active = (r: ZtforceResult | null) => r?.status === 'queued' || r?.status === 'running'
 
-export function ZtforcePanel({ sourceUuid, onResult, window: binWindow,
-                              onWindow }: ZtforcePanelProps) {
+export function ZtforcePanel({ sourceUuid, onResult, window: binWindow, onWindow,
+                              photometry, onPhotometry, autoPhotometry }: ZtforcePanelProps) {
   const [result, setResult] = useState<ZtforceResult | null>(null)
   const [queue, setQueue] = useState<ZtforceQueue | null>(null)
   const [err, setErr] = useState<string | null>(null)
@@ -167,6 +173,18 @@ export function ZtforcePanel({ sourceUuid, onResult, window: binWindow,
           {queue && <span style={muted}>or put it in “{queue.label}”</span>}
         </>
       )}
+
+      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}
+            title="Pan-STARRS magnitudes drawn above: Kron, PSF, or by morphology (Kron if extended)">
+        <span style={muted}>PS1</span>
+        {PS1_PHOTOMETRY.map((p) => (
+          <button key={p} type="button" onClick={() => onPhotometry(p)} aria-pressed={p === photometry}
+                  style={{ ...buttonStyle, padding: '1px 7px', fontWeight: p === photometry ? 700 : 400,
+                           opacity: p === photometry ? 1 : 0.6 }}>
+            {p === 'auto' && autoPhotometry ? `auto (${autoPhotometry})` : p}
+          </button>
+        ))}
+      </span>
 
       {status === 'queued' && (
         <>

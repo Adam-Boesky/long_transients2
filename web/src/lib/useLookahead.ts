@@ -16,8 +16,8 @@
  *   neighbours' slow stamps holding them queued the new source's details
  *   behind its own images. The API still finishes and caches an aborted
  *   render, so the next round finds it warm.
- * - At most MAX_IN_FLIGHT prefetches at once, so the page's own requests
- *   always find a free connection.
+ * - At most MAX_IN_FLIGHT prefetches at once: one neighbour's stamps
+ *   together, not the whole look-ahead at once.
  * - Only immutable responses (stamps, light curve) are warmed: anything else
  *   would be fetched again on arrival anyway.
  *
@@ -35,7 +35,10 @@ const MAX_SETTLED = 5000
 const FALLBACK_MS = 8000
 // How far to warm: sources ahead (Next) and behind (Prev) of the one shown.
 const AHEAD = 5
-const MAX_IN_FLIGHT = 3
+// One neighbour's six stamps at a time. Safe because the site is served over HTTP/2 (deploy/DEPLOY.md):
+// on HTTP/1.1's six connections this many would starve the page's own requests. The API still caps how
+// many background fetches reach IRSA at once.
+const MAX_IN_FLIGHT = 6
 const BEHIND = 1
 
 /** Offsets to warm, nearest first, alternating ahead and behind: 1, -1, 2, 3... */
@@ -45,7 +48,7 @@ const OFFSETS = Array.from({ length: Math.max(AHEAD, BEHIND) }, (_, i) => i + 1)
 /** `neighbour(offset)` is the source that many places from the one shown. */
 export function useLookahead(current: string | undefined, ready: boolean,
                              neighbour: (offset: number) => string | undefined,
-                             stretch: string, percent: number, bin: number = 1) {
+                             stretch: string, minPercent: number, maxPercent: number, bin: number = 1) {
   const settled = useRef(new Set<string>())
   const flights = useRef(new Map<string, Flight>())
   // A primitive, so a new array with the same sources does not restart it.
@@ -54,7 +57,7 @@ export function useLookahead(current: string | undefined, ready: boolean,
 
   useEffect(() => {
     // Stamps differ per stretch, so the owner of a URL carries it.
-    const owner = (uuid: string) => `${uuid}|${stretch}|${percent}|${bin}`
+    const owner = (uuid: string) => `${uuid}|${stretch}|${minPercent}|${maxPercent}|${bin}`
     // Until the source on screen has settled, only its own requests stay.
     const keep = new Set([...(ready ? order : []), ...(current ? [current] : [])].map(owner))
     for (const [url, f] of flights.current) {
@@ -95,7 +98,7 @@ export function useLookahead(current: string | undefined, ready: boolean,
       for (const uuid of order) {
         let urls = [lightCurveUrl(uuid)]
         try {
-          const c = await getCutouts(uuid, { stretch, percent, bin })
+          const c = await getCutouts(uuid, { stretch, min_percent: minPercent, max_percent: maxPercent, bin })
           urls = urls.concat(Object.values(c.images).flatMap((bands) => Object.values(bands)))
         } catch { /* the page reports it if this source is opened */ }
         if (stale) return
@@ -105,7 +108,7 @@ export function useLookahead(current: string | undefined, ready: boolean,
     }
     const timer = globalThis.setTimeout(() => void run(), ready ? 0 : FALLBACK_MS)
     return () => { stale = true; globalThis.clearTimeout(timer) }
-  }, [current, ready, orderKey, stretch, percent, bin])  // eslint-disable-line react-hooks/exhaustive-deps
+  }, [current, ready, orderKey, stretch, minPercent, maxPercent, bin])  // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => () => {
     for (const f of flights.current.values()) f.ac.abort()

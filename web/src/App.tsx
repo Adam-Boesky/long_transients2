@@ -11,6 +11,7 @@ import { getCatalogSchema, isAbort } from './api/client'
 import type { CatalogSchema } from './api/types'
 import { AppShell, MemberGate } from './components/chrome'
 import { ClassifyPage } from './pages/ClassifyPage'
+import { ManagementPage } from './pages/ManagementPage'
 import { ProgressPage } from './pages/ProgressPage'
 import { TablePage } from './pages/TablePage'
 
@@ -47,6 +48,8 @@ export default function App() {
                element={<TablePage member={member} />} />
         <Route path="/progress"
                element={<ProgressPage />} />
+        <Route path="/management"
+               element={<ManagementPage />} />
         <Route path="*" element={<Navigate to="/classify" replace />} />
       </Route>
     </Routes>

@@ -13,9 +13,9 @@ import { FOLLOWUP_STATUSES } from '../api/types'
 import { CoordListDialog } from './CoordListDialog'
 import type { FollowupStatus } from '../api/types'
 import {
-  DUPLICATE_MODES, LABEL_STATES, UNIFIED_CLASSES, W1W2_MODES, useFilters,
+  DUPLICATE_MODES, LABEL_STATES, MORPHOLOGY_MODES, UNIFIED_CLASSES, W1W2_MODES, useFilters,
 } from '../lib/filterState'
-import type { CatalogFilter, DuplicateMode, LabelState, W1W2Mode } from '../lib/filterState'
+import type { CatalogFilter, DuplicateMode, LabelState, MorphologyMode, W1W2Mode } from '../lib/filterState'
 import {
   CardTitle, Label, SegmentedControl, TONE, TriChecklist, field,
 } from './ui'
@@ -24,18 +24,17 @@ import {
  *
  * These are the separate enriched tables the filter stage emits, tagged in
  * the database as `catalog_tier`: `0_enriched` is the sources detected in
- * both surveys, `1_enriched` the ZTF-only ones, and `1_wide_association` the
- * ZTF-only detections with a PS1 source 1-3" away. As in the Streamlit app you
+ * both surveys, `1` the ZTF-only ones, and `2` the PanSTARRS-only ones. As in the Streamlit app you
  * work through one at a time, because they are different populations and
  * mixing them makes the run hard to reason about.
  */
 
 // A partition, matching `api.catalog_filters.CATALOG_TIERS`: the views are
 // mutually exclusive, which is what a segmented control promises.
-const CATALOGS: readonly CatalogFilter[] = ['in_ztf', 'in_ztf_wide', 'in_both', 'all']
+const CATALOGS: readonly CatalogFilter[] = ['in_both', 'in_ztf', 'in_pstarr', 'all']
 
 const CATALOG_LABEL: Record<CatalogFilter, string> = {
-  in_ztf: 'in_ztf', in_ztf_wide: 'in_ztf_wide', in_both: 'in_both', all: 'everything',
+  in_both: 'in_both', in_ztf: 'in_ztf', in_pstarr: 'in_pstarr', all: 'everything',
 }
 
 /** "nobody has set one", in both checklists. Matches
@@ -88,7 +87,8 @@ export function Sidebar(p: SidebarProps) {
     classFilter, setClassFilter, matchFilter, setMatchFilter, matchCatalogs,
     labelState, setLabelState,
     w1w2, setW1w2, w1w2KeepMissing, setW1w2KeepMissing, clearFilters,
-    duplicates, setDuplicates, hasGroups, coordList, coordListId, setCoordList,
+    duplicates, setDuplicates, hasGroups, morphology, setMorphology, hasMorphology,
+    coordList, coordListId, setCoordList,
     labels, labelColors, labelCounts, reloadLabels, addBucket,
   } = useFilters()
   const [coordDialog, setCoordDialog] = useState(false)
@@ -133,6 +133,7 @@ export function Sidebar(p: SidebarProps) {
               || Object.keys(matchFilter).length > 0
               || w1w2 !== W1W2_MODES[0]
               || duplicates !== DUPLICATE_MODES[0]
+              || morphology !== MORPHOLOGY_MODES[0]
   const filtersSection = (
       <section style={{ border: '1px solid var(--border-strong)',
                         borderRadius: 7, padding: '10px 10px 12px',
@@ -179,6 +180,13 @@ export function Sidebar(p: SidebarProps) {
             <Label>Duplicates</Label>
             <SegmentedControl options={[...DUPLICATE_MODES]} value={duplicates}
                               onChange={(v) => setDuplicates(v as DuplicateMode)} />
+          </div>
+        )}
+        {hasMorphology && (
+          <div style={{ marginTop: 10 }}>
+            <Label>Morphology</Label>
+            <SegmentedControl options={[...MORPHOLOGY_MODES]} value={morphology}
+                              onChange={(v) => setMorphology(v as MorphologyMode)} />
           </div>
         )}
         <div style={{ marginTop: 10 }}>

@@ -39,8 +39,11 @@ export interface CutoutGridProps {
   regions?: QueryRegion[] | null
   stretch?: string
   onStretch?: (s: string) => void
-  percent?: number
-  onPercent?: (p: number) => void
+  /** Lower and upper percentiles of the stamp's pixels the stretch runs between. */
+  minPercent?: number
+  maxPercent?: number
+  onMinPercent?: (p: number) => void
+  onMaxPercent?: (p: number) => void
   /** PanSTARRS stamps summed over bin x bin blocks (4: ZTF-like 1" pixels). A
    *  faint source's light is spread over ~20 of PS1's 0.25" pixels, so it is
    *  invisible at any stretch until the pixels are added up. */
@@ -55,7 +58,9 @@ export interface CutoutGridProps {
 }
 
 const STRETCHES = ['linear', 'sqrt', 'log', 'asinh']
-const PERCENTS = [95, 99, 99.5, 99.9, 100]
+// Percentiles of the stamp's pixels the stretch runs between: at or below Min is the first colour, at or above Max the last.
+const MIN_PERCENTS = [0, 0.05, 0.25, 0.5, 1, 2.5, 5, 10]
+const MAX_PERCENTS = [90, 95, 97.5, 99, 99.5, 99.75, 99.9, 99.95, 100]
 
 // `prefix` is the catalog column prefix: `ZTF_gPSFMag`, `PSTARR_rKronMagErr`.
 // PanSTARRS first: it is the deeper, higher-resolution reference, so it is
@@ -126,8 +131,8 @@ interface Magnified {
 }
 
 export function CutoutGrid({ images, loading, catalog, pixelArcsec,
-                            stretch, onStretch, percent, links,
-                            onPercent, bin, onBin, regions, onSettled }: CutoutGridProps) {
+                            stretch, onStretch, minPercent, maxPercent, links,
+                            onMinPercent, onMaxPercent, bin, onBin, regions, onSettled }: CutoutGridProps) {
   // Which stamp the enlarge dialog is showing, if any. Enlarging one at a
   // time beats a full-screen view of all six: the thing you want a closer
   // look at is a single band, with the other five still there to compare.
@@ -165,17 +170,24 @@ export function CutoutGrid({ images, loading, catalog, pixelArcsec,
     <div style={{ display: 'grid', gap: 8 }}>
       <div style={{ display: 'flex', gap: 8, alignItems: 'center',
                     fontSize: 12, opacity: 0.85 }}>
-        {onStretch && onPercent && (
+        {onStretch && onMinPercent && onMaxPercent && (
           <>
             <span style={{ opacity: 0.7 }}>Stretch</span>
             <select value={stretch} onChange={(e) => onStretch(e.target.value)}
                     style={{ font: 'inherit' }}>
               {STRETCHES.map((s) => <option key={s} value={s}>{s}</option>)}
             </select>
-            <select value={percent}
-                    onChange={(e) => onPercent(Number(e.target.value))}
+            <span style={{ opacity: 0.7 }} title="Pixels at or below this percentile of the stamp get the darkest colour">Min</span>
+            <select value={minPercent}
+                    onChange={(e) => onMinPercent(Number(e.target.value))}
                     style={{ font: 'inherit' }}>
-              {PERCENTS.map((p) => <option key={p} value={p}>{p}%</option>)}
+              {MIN_PERCENTS.map((p) => <option key={p} value={p}>{p}%</option>)}
+            </select>
+            <span style={{ opacity: 0.7 }} title="Pixels at or above this percentile of the stamp get the brightest colour; 100% is the brightest pixel, so nothing saturates">Max</span>
+            <select value={maxPercent}
+                    onChange={(e) => onMaxPercent(Number(e.target.value))}
+                    style={{ font: 'inherit' }}>
+              {MAX_PERCENTS.map((p) => <option key={p} value={p}>{p}%</option>)}
             </select>
           </>
         )}
@@ -557,15 +569,15 @@ function Cutout({ url, band, loading, arcsecPerPixel, drawn, onSettled }:
   }
   useEffect(() => {
     if (state !== 'error' || !src) return
-    let live = true
-    void explainImageFailure(src).then((why) => {
-      if (!live) return
+    // Aborted when the stamp changes or leaves: see `explainImageFailure`.
+    const ac = new AbortController()
+    explainImageFailure(src, ac.signal).then((why) => {
       // The re-ask succeeded, so the server has the stamp now: show it.
       if (why === null && !autoRetried) {
         setAutoRetried(true); setState('idle'); setAttempt((n) => n + 1)
       } else setReason(why ?? UNDECODABLE)
-    })
-    return () => { live = false }
+    }).catch(() => { /* aborted */ })
+    return () => ac.abort()
   }, [state, src, autoRetried])
 
   // Loaded, or failed with nothing left trying (see the follow-up above).
@@ -576,9 +588,21 @@ function Cutout({ url, band, loading, arcsecPerPixel, drawn, onSettled }:
 
   // A cached image can also finish before React attaches `onLoad` at all, so
   // the ref checks whether it is already complete on mount.
+  //
+  // When the element goes away (a new source, a new stretch) with its load
+  // still running, the load is cancelled. A browser keeps downloading an
+  // image whose element was removed, and a slow stamp takes seconds: six of
+  // them from the source just left held all six of the page's connections,
+  // so the next source's details and cards waited for the previous images.
+  // The server finishes and caches the render either way.
+  const imgEl = useRef<HTMLImageElement | null>(null)
   const attach = useCallback((img: HTMLImageElement | null) => {
-    if (img && img.complete && img.naturalWidth > 0) {
-      setState('ok'); setNaturalPx(img.naturalWidth)
+    if (img) {
+      imgEl.current = img
+      if (img.complete && img.naturalWidth > 0) { setState('ok'); setNaturalPx(img.naturalWidth) }
+    } else if (imgEl.current) {
+      if (!imgEl.current.complete) imgEl.current.removeAttribute('src')
+      imgEl.current = null
     }
   }, [])
 

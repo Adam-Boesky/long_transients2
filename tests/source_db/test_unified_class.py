@@ -5,16 +5,13 @@ import pandas as pd
 import pytest
 
 from source_db.unified_class import (
-    GROUPS, INPUT_COLUMNS, agn_db_groups, simbad_group, stern12_pass,
-    unified_classes,
+    GROUPS, INPUT_COLUMNS, agn_db_groups, simbad_group, unified_classes,
 )
 
 BLANK = {'tns_matched': False, 'tns_designation': '', 'tns_type': '',
-         'wise_matched': False, 'wise_w1mpro': None, 'wise_w2mpro': None,
-         'wise_cc_flags': '', 'wise_w2snr': None, 'wise_nb': None,
          'agn_db_matched': False, 'agn_db_best_class_all': '',
          'sdss_matched': False, 'sdss_classes': '',
-         'desi_matched': False, 'desi_spectype': '',
+         'desi_matched': False, 'desi_spectypes': '',
          'simbad_matched': False, 'simbad_otype_path': '',
          'simbad_is_candidate': False}
 
@@ -57,32 +54,26 @@ def test_tns_typed_agn_names_the_host_not_an_event():
                     tns_type='AGN') == 'AGN'
 
 
-# ── WISE votes only on a full Stern+12 pass ───────────────────────────────────
+# ── X-Ray: an eROSITA source nobody has typed ─────────────────────────────────
 
-def _wise(**over):
-    base = dict(wise_matched=True, wise_w1mpro=16.0, wise_w2mpro=15.0,
-                wise_cc_flags='0000', wise_w2snr=20.0, wise_nb=1)
-    return {**base, **over}
+def _xray(**over) -> str:
+    return unified_classes(pd.DataFrame([{**BLANK, 'erosita_matched': True, **over}]))[0]
 
 
-def test_a_full_stern12_pass_votes_agn():
-    assert classify(**_wise()) == 'AGN'
+def test_an_untyped_erosita_source_is_xray():
+    assert _xray() == 'X-Ray'
+    assert _xray(sdss_matched=True, sdss_classes='') == 'X-Ray'      # seen but untyped elsewhere
 
 
-@pytest.mark.parametrize('spoil', [
-    {'wise_w2mpro': 15.6},        # colour 0.4, below the cut
-    {'wise_w2snr': 4.0},          # too noisy
-    {'wise_nb': 5},               # blended
-    {'wise_cc_flags': 'DD00'},    # contaminated in W1/W2
-])
-def test_a_failed_condition_votes_for_nothing(spoil):
-    """Colour alone is not the criterion, and a blue colour is not a class."""
-    assert classify(**_wise(**spoil)) == 'Unmatched'
+def test_a_typed_erosita_source_keeps_its_class():
+    assert _xray(sdss_matched=True, sdss_classes='["QSO"]') == 'AGN'
 
 
-def test_cc_flags_only_in_w3_w4_still_passes():
-    """Only the first two characters matter."""
-    assert classify(**_wise(wise_cc_flags='00DD')) == 'AGN'
+def test_wise_colours_do_not_vote():
+    """A colour cut is not a catalogue's verdict; the site filters on W1 - W2 separately."""
+    red = pd.DataFrame([{**BLANK, 'wise_matched': True, 'wise_w1mpro': 16.0, 'wise_w2mpro': 15.0,
+                         'wise_cc_flags': '0000', 'wise_w2snr': 20.0, 'wise_nb': 1}])
+    assert unified_classes(red)[0] == 'Unmatched'
 
 
 # ── reconciliation ────────────────────────────────────────────────────────────
@@ -108,7 +99,7 @@ def test_agn_beats_galaxy():
 
 def test_spectra_disagreeing_is_a_real_conflict():
     assert classify(sdss_matched=True, sdss_classes='["QSO"]',
-                    desi_matched=True, desi_spectype='GALAXY') == 'Multiple Classes'
+                    desi_matched=True, desi_spectypes='["GALAXY"]') == 'Multiple Classes'
 
 
 def test_every_sdss_spectrum_votes():
@@ -156,6 +147,7 @@ def test_every_row_gets_a_known_group():
     assert set(unified_classes(rows)) <= set(GROUPS)
 
 
-def test_stern12_needs_a_wise_match():
-    row = pd.DataFrame([{**BLANK, **_wise(wise_matched=False)}])
-    assert not stern12_pass(row)[0]
+
+def test_desi_spectra_that_disagree_each_claim_their_class():
+    assert classify(desi_matched=True, desi_spectypes='["GALAXY", "QSO"]') == 'Multiple Classes'
+    assert classify(desi_matched=True, desi_spectypes='["STAR"]') == 'Star'

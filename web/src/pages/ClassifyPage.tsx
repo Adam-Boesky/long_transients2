@@ -30,8 +30,10 @@ import type {
 } from '../api/types'
 import { LightCurveChart, type EpochClick } from '../charts/LightCurveChart'
 import { AgnDbDialog } from '../components/AgnDbDialog'
+import { SimbadDialog } from '../components/SimbadDialog'
 import { EpochImageDialog } from '../components/EpochImageDialog'
 import { DEFAULT_BIN_WINDOW, ZtforcePanel } from '../components/ZtforcePanel'
+import { withPs1Kron, type Ps1Photometry } from '../charts/reductions'
 import { useSourceWindow } from '../lib/useSourceWindow'
 import { useFilters } from '../lib/filterState'
 import { FilterBuilder } from '../components/FilterBuilder'
@@ -97,13 +99,16 @@ export function ClassifyPage({ member, schema }:
   const stampsFor = useRef<string | undefined>(undefined)          // the source the grid's stamps belong to
   // The light-curve point whose exposure is open, if any.
   const [epoch, setEpoch] = useState<(EpochClick & { objectid?: string | null }) | null>(null)
-  const [agnDbOpen, setAgnDbOpen] = useState(false)
+  // The catalogue whose full record is open in a dialog, if any.
+  const [recordOpen, setRecordOpen] = useState<'AGN-DB' | 'SIMBAD' | null>(null)
   const [ztf, setZtf] = useState<ZtforceResult | null>(null)
   const [ztfWindow, setZtfWindow] = useState(DEFAULT_BIN_WINDOW)
+  const [ps1Photometry, setPs1Photometry] = useState<Ps1Photometry>('auto')
   // Display stretch for the postage stamps. The renderer takes these as
   // query params, so changing one just points the <img> somewhere else.
   const [stretch, setStretch] = useState('log')
-  const [percent, setPercent] = useState(99.5)
+  const [minPercent, setMinPercent] = useState(0.25)
+  const [maxPercent, setMaxPercent] = useState(99.75)
   // PanSTARRS stamps binned 4x4 by default: see CutoutGrid's `bin`.
   const [bin, setBin] = useState(4)
   const [comment, setComment] = useState('')
@@ -284,10 +289,10 @@ export function ClassifyPage({ member, schema }:
     // Blank the grid only for a new source. A stretch or binning change keeps the stamps on screen until the new
     // addresses land, and a stamp whose address did not change (ZTF under the PS1 binning toggle) never reloads.
     if (stampsFor.current !== uuid) { setCutouts(null); stampsFor.current = uuid }
-    getCutouts(uuid, { stretch, percent, bin }, ac.signal).then(setCutouts)
+    getCutouts(uuid, { stretch, min_percent: minPercent, max_percent: maxPercent, bin }, ac.signal).then(setCutouts)
       .catch((e) => { if (!isAbort(e)) console.error(e) })
     return () => ac.abort()
-  }, [uuid, stretch, percent, bin])
+  }, [uuid, stretch, minPercent, maxPercent, bin])
 
   useEffect(() => {
     if (!uuid) return
@@ -336,7 +341,7 @@ export function ClassifyPage({ member, schema }:
   // `AHEAD`/`BEHIND` in useLookahead). This, not raw query speed, is what
   // makes flipping feel instant.
   useLookahead(uuid, cutouts !== null && stampsSettled === cutouts,
-               (offset) => win.at(position + offset)?.source_uuid, stretch, percent, bin)
+               (offset) => win.at(position + offset)?.source_uuid, stretch, minPercent, maxPercent, bin)
 
   /** The optical curve with the ztforce run folded in as another survey.
    *  `ztforce` is already in OPTICAL_SURVEYS and has a marker in the palette,
@@ -355,17 +360,24 @@ export function ClassifyPage({ member, schema }:
   // the source window refreshes, which is not a reason to drop the panel.
   const epochFor = useRef(uuid)
   useEffect(() => {
-    if (uuid && uuid !== epochFor.current) { epochFor.current = uuid; setEpoch(null); setAgnDbOpen(false) }
+    if (uuid && uuid !== epochFor.current) { epochFor.current = uuid; setEpoch(null); setRecordOpen(null) }
   }, [uuid])
 
+  // `auto`: Kron for an extended source, PSF for a point source (or where the release has no morphology).
+  const pointSource = detail?.catalog?.point_source
+  const autoPhotometry = pointSource === null || pointSource === undefined ? null : isTrue(pointSource) ? 'psf' : 'kron'
+  const ps1Kron = ps1Photometry === 'kron' || (ps1Photometry === 'auto' && autoPhotometry === 'kron')
+  const lcOptical = useMemo(() => (ps1Kron ? withPs1Kron(lc) : lc), [lc, ps1Kron])
+
   const lcWithZtforce = useMemo<LightCurve | null>(() => {
+    const lc = lcOptical
     const binned = ztf?.stacks?.[String(ztfWindow)]
     if (!ztf || !binned || Object.keys(binned).length === 0) return lc
     const base: LightCurve = lc ?? {
       source_uuid: ztf.source_uuid, n_epochs: 0, surveys: {},
     }
     return { ...base, surveys: { ...base.surveys, ztforce: binned } }
-  }, [lc, ztf, ztfWindow])
+  }, [lcOptical, ztf, ztfWindow])
 
   // Hold the main column at its last settled height while the next source
   // loads. A filter edit swaps the source, the column empties for a moment,
@@ -649,19 +661,24 @@ export function ClassifyPage({ member, schema }:
                 thing you want to know. */}
             <div style={{ display: 'flex', gap: 10, alignItems: 'center',
                           flexWrap: 'wrap', marginBottom: 10, opacity: 0.9 }}>
-              <span style={{ opacity: 0.75 }}>
-                RA, Dec {shown.ra?.toFixed(5)}, {shown.dec?.toFixed(5)}
+              <span style={{ ...headerBox, fontWeight: 700, color: '#000',
+                             fontVariantNumeric: 'tabular-nums' }}>
+                ({shown.ra?.toFixed(5)}, {shown.dec?.toFixed(5)})
               </span>
+              <Morphology catalog={detail?.catalog ?? null} />
               <Classifications classes={detail?.classes ?? null}
                                redshifts={detail?.redshifts ?? null}
                                classRedshifts={detail?.class_redshifts ?? null}
+                               flaggedClasses={detail?.flagged_classes ?? null}
+                               redshiftKinds={detail?.redshift_kinds ?? null}
                                loading={detail === null}
-                               onOpen={detail?.catalog?.agn_db_id != null
-                                 ? { 'AGN-DB': () => setAgnDbOpen(true) } : {}} />
-              {agnDbOpen && uuid && detail?.ra != null && detail.dec != null && (
-                <AgnDbDialog sourceUuid={uuid} ra={detail.ra} dec={detail.dec}
-                             onClose={() => setAgnDbOpen(false)} />
-              )}
+                               onOpen={{
+                                 ...(detail?.catalog?.agn_db_id != null ? { 'AGN-DB': () => setRecordOpen('AGN-DB') } : {}),
+                                 ...(detail?.catalog?.simbad_main_id ? { SIMBAD: () => setRecordOpen('SIMBAD') } : {}),
+                               }} />
+              {recordOpen && uuid && detail?.ra != null && detail.dec != null && (recordOpen === 'AGN-DB'
+                ? <AgnDbDialog sourceUuid={uuid} ra={detail.ra} dec={detail.dec} onClose={() => setRecordOpen(null)} />
+                : <SimbadDialog sourceUuid={uuid} ra={detail.ra} dec={detail.dec} onClose={() => setRecordOpen(null)} />)}
               <GaiaTag catalog={detail?.catalog ?? null} />
               <XRayTag catalog={detail?.catalog ?? null} />
               {/* With the other classifications: it answers the same question
@@ -687,7 +704,8 @@ export function ClassifyPage({ member, schema }:
                           pixelArcsec={cutouts?.pixel_arcsec ?? null}
                           regions={cutouts?.regions ?? null}
                           stretch={stretch} onStretch={setStretch}
-                          percent={percent} onPercent={setPercent}
+                          minPercent={minPercent} onMinPercent={setMinPercent}
+                          maxPercent={maxPercent} onMaxPercent={setMaxPercent}
                           bin={bin} onBin={setBin}
                           links={imageLinks(shown.ra, shown.dec)}
                           onSettled={onStampsSettled} />
@@ -700,12 +718,14 @@ export function ClassifyPage({ member, schema }:
                 <EpochImageDialog sourceUuid={uuid} epoch={epoch}
                                   referenceUrl={cutouts?.images?.[epoch.survey]?.[epoch.band] ?? null}
                                   referencePixelArcsec={cutouts?.pixel_arcsec?.[epoch.survey] ?? null}
-                                  stretch={stretch} percent={percent}
+                                  stretch={stretch} minPercent={minPercent} maxPercent={maxPercent}
                                   onClose={() => setEpoch(null)} />
               )}
               <ZtforcePanel key={uuid ?? 'none'} sourceUuid={uuid ?? null}
                             onResult={setZtf}
-                            window={ztfWindow} onWindow={setZtfWindow} />
+                            window={ztfWindow} onWindow={setZtfWindow}
+                            photometry={ps1Photometry} onPhotometry={setPs1Photometry}
+                            autoPhotometry={autoPhotometry} />
               {/* 2:1, matching the analysis page's 8-and-4 of its 26-column
                   grid. The colour histogram answers the question the WISE
                   curve raises, so they belong side by side. */}
@@ -756,11 +776,39 @@ function XRayTag({ catalog }: { catalog: Record<string, unknown> | null }) {
   )
 }
 
+/** The filter's morphology for the object and each band's vote behind it:
+ *  "Extended (g/r/i: E/P/E)". A band votes E when its `{b}_extendedness` (the
+ *  Kron-over-PSF excess in sigma) exceeds the filter's PSF_KRON_NSIGMA, P when it
+ *  is measured and does not, and "–" when it has no Kron to judge by. Absent for
+ *  releases without the `point_source` column. */
+const EXTENDED_NSIGMA = 3      // Filtering.filters.PSF_KRON_VOTE_NSIGMA
+/** The plain boxes at the start of the header row: the position and the morphology. Square-cornered and neutral,
+ *  so they read as facts about the object and not as one of the catalogue pills beside them. */
+const headerBox: React.CSSProperties = {
+  padding: '3px 9px', borderRadius: 6, fontSize: 13, whiteSpace: 'nowrap',
+  background: 'var(--bg-soft)', border: '1px solid var(--border)',
+}
+function Morphology({ catalog }: { catalog: Record<string, unknown> | null }) {
+  if (!catalog || catalog.point_source === null || catalog.point_source === undefined) return null
+  const votes = ['g', 'r', 'i'].map((b) => {
+    const e = catalog[`${b}_extendedness`]
+    return typeof e === 'number' && Number.isFinite(e) ? (e > EXTENDED_NSIGMA ? 'E' : 'P') : '–'
+  })
+  return (
+    <span title="Per band: E extended, P point-like, – no Kron magnitude to judge by"
+          style={{ ...headerBox, display: 'inline-flex', gap: 6, alignItems: 'baseline' }}>
+      <b style={{ color: '#000' }}>{isTrue(catalog.point_source) ? 'Point' : 'Extended'}</b>
+      <span style={{ opacity: 0.7 }}>(g/r/i: {votes.join('/')})</span>
+    </span>
+  )
+}
+
 /** Whether Gaia has this source, and whether it published a pm/parallax for it.
  *
- * Read from the `gaia_*` columns `filter_fields.annotate_gaia` writes. A match
- * with no astrometry (a 2p solution) passes the pm/parallax cuts by default, so
- * it is flagged "(no fit)". Absent for releases built before those columns.
+ * Read from the `gaia_*` columns the candidate export writes. Shows the offset
+ * from the Gaia source: a star Gaia has only a position for (a 2p solution, no
+ * pm or parallax, so it passes those cuts) shows "(no pm)", and an offset near
+ * 1" there is a star that moved. Absent for releases built before those columns.
  */
 function GaiaTag({ catalog }: { catalog: Record<string, unknown> | null }) {
   if (!catalog || !isTrue(catalog.gaia_matched)) return null
@@ -772,6 +820,8 @@ function GaiaTag({ catalog }: { catalog: Record<string, unknown> | null }) {
   const sep = num('gaia_sep_arcsec')
   const poe = num('gaia_parallax_over_error')
   const pmSig = num('gaia_pm_sig')
+  const pm = num('gaia_pm')
+  const pmErr = pm !== null && pmSig !== null && pmSig > 0 ? pm / pmSig : null
   const help = [
     sep !== null ? `${sep.toFixed(2)}" from Gaia source` : null,
     fit ? `parallax/σ ${poe?.toFixed(1) ?? '–'}, pm/σ ${pmSig?.toFixed(1) ?? '–'}`
@@ -784,7 +834,11 @@ function GaiaTag({ catalog }: { catalog: Record<string, unknown> | null }) {
                    background: 'var(--class-bg)',
                    border: '1px solid var(--class-border)' }}>
       <b style={{ color: 'var(--class)' }}>Gaia</b>
-      {!fit && <span style={{ opacity: 0.75 }}>(no fit)</span>}
+      {sep !== null && <span>{sep.toFixed(2)}″</span>}
+      {fit && pm !== null && (
+        <span>pm {pm.toFixed(1)}{pmErr !== null ? ` ± ${pmErr.toFixed(1)}` : ''} mas/yr</span>
+      )}
+      {!fit && <span style={{ opacity: 0.75 }}>(no pm)</span>}
     </span>
   )
 }
@@ -826,6 +880,11 @@ async function copyText(text: string): Promise<boolean> {
 
 
 
+/** Chip wording for `redshift_kinds`. */
+const Z_KIND_SHORT: Record<string, string> = {
+  spectroscopic: 'spec-z', photometric: 'photo-z', 'method not stated': 'method not stated',
+}
+
 /** What the cross-matched catalogs call this source.
  *
  * Derived server-side (`api/derive.classes_of`) so this and the table cannot
@@ -834,10 +893,13 @@ async function copyText(text: string): Promise<boolean> {
  * entirely, and is why the empty case says "no known classifications"
  * rather than showing nothing at all.
  */
-function Classifications({ classes, redshifts, classRedshifts, loading, onOpen = {} }:
+function Classifications({ classes, redshifts, classRedshifts, flaggedClasses, redshiftKinds, loading, onOpen = {} }:
                          { classes: Record<string, string[]> | null
                            redshifts: Record<string, number> | null
                            classRedshifts: Record<string, Record<string, number>> | null
+                           /** Classes resting only on spectra with a redshift warning: marked, not hidden. */
+                           flaggedClasses: Record<string, string[]> | null
+                           redshiftKinds: Record<string, string> | null
                            loading: boolean
                            /** Catalogs whose chip opens their full record, e.g. AGN-DB's dialog. */
                            onOpen?: Partial<Record<string, () => void>> }) {
@@ -858,26 +920,36 @@ function Classifications({ classes, redshifts, classRedshifts, loading, onOpen =
         // absent far more often than the class is -- rendered only when
         // present rather than as an empty "(z=)".
         const z = redshifts?.[catalog]
-        // SDSS: every spectrum of the source counts, so each class carries
+        // SDSS, DESI: every spectrum of the source counts, so each class carries
         // its own redshift.
         const perClass = classRedshifts?.[catalog]
+        const flagged = new Set(flaggedClasses?.[catalog] ?? [])
+        const warn = (v: string) => flagged.has(v) && (
+          <span title={`every ${catalog} spectrum giving ${v} carries a redshift warning (ZWARN ≠ 0)`}
+                style={{ color: 'var(--warn, #c77700)', fontWeight: 400, marginLeft: 2, cursor: 'help' }}>⚠</span>
+        )
+        const kind = redshiftKinds?.[catalog]
+        const zKind = kind ? (Z_KIND_SHORT[kind] ?? kind) : null
         const open = onOpen[catalog]
-        // A chip with a full record behind it is a button, so it is reachable by keyboard too.
+        // A chip with a full record behind it is a button, so it is reachable by keyboard too, and looks pressable:
+        // an accent border, a raised edge and a trailing chevron (`.chip-open` darkens it on hover).
         const Chip = open ? 'button' : 'span'
         return (
           <Chip key={catalog} type={open ? 'button' : undefined} onClick={open}
-                title={open ? `Everything ${catalog} has on this source` : undefined}
+                className={open ? 'chip-open' : undefined}
+                title={open ? `Everything ${catalog} has on this source, and where each piece came from` : undefined}
                 style={{ display: 'inline-flex', gap: 5, alignItems: 'baseline',
                          padding: '2px 8px', borderRadius: 999, fontSize: 12,
                          background: 'var(--class-bg)', color: 'inherit', fontFamily: 'inherit', lineHeight: 'inherit',
-                         border: '1px solid var(--class-border)',
+                         border: `1px solid ${open ? 'var(--class)' : 'var(--class-border)'}`,
+                         boxShadow: open ? '0 1px 0 var(--class)' : undefined,
                          cursor: open ? 'pointer' : undefined }}>
             <span style={{ opacity: 0.6 }}>{catalog}</span>
             <b style={{ color: 'var(--class)' }}>
               {perClass
                 ? values.map((v, i) => (
                     <span key={v}>
-                      {i > 0 && ' / '}{v}
+                      {i > 0 && ' / '}{v}{warn(v)}
                       {typeof perClass[v] === 'number' && (
                         <span style={{ fontWeight: 400, opacity: 0.75 }}>
                           {' '}(z={perClass[v].toFixed(4)})
@@ -885,13 +957,17 @@ function Classifications({ classes, redshifts, classRedshifts, loading, onOpen =
                       )}
                     </span>
                   ))
-                : values.join(' / ')}
+                : values.map((v, i) => <span key={v}>{i > 0 && ' / '}{v}{warn(v)}</span>)}
             </b>
             {!perClass && typeof z === 'number' && Number.isFinite(z) && (
               // 4 decimals to match the `:.4f` the analysis-page info panel
               // already uses for the AGN-DB and SIMBAD redshifts.
-              <span style={{ opacity: 0.75 }}>(z={z.toFixed(4)})</span>
+              <span style={{ opacity: 0.75 }} title={kind ? `${kind} redshift` : 'the catalogue does not say how this redshift was measured'}>
+                (z={z.toFixed(4)}{zKind ? `, ${zKind}` : ''})
+              </span>
             )}
+            {perClass && zKind && <span style={{ opacity: 0.75 }} title={`${kind} redshifts`}>{zKind}</span>}
+            {open && <span aria-hidden style={{ color: 'var(--class)', fontWeight: 700, marginLeft: 1 }}>›</span>}
           </Chip>
         )
       })}

@@ -7,6 +7,7 @@ from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 
+from api import stamp_cache
 from api.db import get_science
 from source_db.constants import QUERY_REGIONS
 from source_db.cutouts import epochs, fetch, render
@@ -51,6 +52,8 @@ def _parse_origin(survey: str, origin: str):
 def get_cutouts(source_uuid: str,
                 stretch: str = Query(render.DEFAULT_STRETCH),
                 percent: float = Query(render.DEFAULT_PERCENT, gt=0, le=100),
+                min_percent: float | None = Query(None, ge=0, lt=100),
+                max_percent: float | None = Query(None, gt=0, le=100),
                 bin: int = Query(1, ge=1, le=8),
                 sci: sqlite3.Connection = Depends(get_science)):
     """Image URLs for the source, by survey and band.
@@ -66,12 +69,13 @@ def get_cutouts(source_uuid: str,
         raise HTTPException(404, f'no source {source_uuid}')
     if stretch not in render.STRETCHES:
         raise HTTPException(422, f'stretch must be one of {render.STRETCHES}')
+    percent, min_percent, max_percent = _percents(percent, min_percent, max_percent)
 
     images: dict[str, dict[str, str]] = {}
     if row['ra'] is None or row['dec'] is None:
         return {'source_uuid': source_uuid, 'images': images, 'regions': QUERY_REGIONS}
 
-    qs = f'?stretch={quote(stretch)}&percent={percent}'
+    qs = f'?stretch={quote(stretch)}&percent={percent}' + _percent_qs(min_percent, max_percent)
     have = _origins(sci, source_uuid)
     for survey in SURVEYS:
         bands = sorted(b for s, b in have if s == survey)
@@ -99,6 +103,8 @@ def get_cutouts(source_uuid: str,
 def get_cutout_png(source_uuid: str, survey: str, band: str, request: Request,
                    stretch: str = Query(render.DEFAULT_STRETCH),
                    percent: float = Query(render.DEFAULT_PERCENT, gt=0, le=100),
+                   min_percent: float | None = Query(None, ge=0, lt=100),
+                   max_percent: float | None = Query(None, gt=0, le=100),
                    bin: int = Query(1, ge=1, le=8),
                    sci: sqlite3.Connection = Depends(get_science)):
     """One rendered postage stamp.
@@ -118,6 +124,7 @@ def get_cutout_png(source_uuid: str, survey: str, band: str, request: Request,
         raise HTTPException(404, f'unknown band {band}')
     if stretch not in render.STRETCHES:
         raise HTTPException(422, f'stretch must be one of {render.STRETCHES}')
+    percent, min_percent, max_percent = _percents(percent, min_percent, max_percent)
 
     # The fingerprint folds in the position and the stack file, so a rebuild
     # that moves a source misses the cache instead of serving its old sky.
@@ -127,11 +134,12 @@ def get_cutout_png(source_uuid: str, survey: str, band: str, request: Request,
     ra, dec, origin = ident
     k = bin if survey == 'panstarrs' else 1                  # ZTF pixels are 1" already
     path = render.cache_path(source_uuid, survey, band, stretch, percent,
-                             render.source_fingerprint(ra, dec, origin), bin=k)
+                             render.source_fingerprint(ra, dec, origin), bin=k,
+                             min_percent=min_percent, max_percent=max_percent)
     try:
         with fetch.priority(background=_is_prefetch(request)):
             png = render.cached_or_render(
-                path, lambda: _render_cutout(survey, band, ra, dec, origin, stretch, percent, k))
+                path, lambda: _render_cutout(survey, band, ra, dec, origin, stretch, percent, k, min_percent, max_percent))
     except urllib.error.URLError as e:
         raise HTTPException(502, f'{survey} image service did not answer: {e}')
     if png is None:
@@ -141,6 +149,47 @@ def get_cutout_png(source_uuid: str, survey: str, band: str, request: Request,
                     # The pixels for a given source and stretch never change,
                     # so the browser should never ask twice.
                     headers={'Cache-Control': 'public, max-age=31536000, immutable'})
+
+
+def _science_file(sci: sqlite3.Connection) -> str:
+    """The file behind this request's connection, so a job reads the same database the page does."""
+    return sci.execute('PRAGMA database_list').fetchone()['file']
+
+
+@router.get('/stamps/cache')
+def get_stamp_cache(sci: sqlite3.Connection = Depends(get_science)):
+    """Each catalog's stamp-caching job and how many of its objects are cached (`api.stamp_cache`)."""
+    return stamp_cache.status(_science_file(sci))
+
+
+@router.post('/stamps/cache/{catalog}')
+def start_stamp_cache(catalog: str, sci: sqlite3.Connection = Depends(get_science)):
+    """Start pre-rendering every stamp of the catalog in the background."""
+    if catalog not in stamp_cache.CATALOGS:
+        raise HTTPException(404, f'unknown catalog {catalog}')
+    stamp_cache.start(catalog, _science_file(sci))
+    return stamp_cache.status(_science_file(sci))
+
+
+@router.delete('/stamps/cache/{catalog}')
+def stop_stamp_cache(catalog: str, sci: sqlite3.Connection = Depends(get_science)):
+    """Stop the catalog's job; what it cached stays."""
+    if catalog not in stamp_cache.CATALOGS:
+        raise HTTPException(404, f'unknown catalog {catalog}')
+    stamp_cache.stop(catalog)
+    return stamp_cache.status(_science_file(sci))
+
+
+def _percents(percent: float, min_percent: float | None, max_percent: float | None):
+    """The stretch's percentile limits in their canonical form (`render.canonical_percents`); 422 unless min < max."""
+    lo, hi = render.percent_limits(percent, min_percent, max_percent)
+    if not lo < hi:
+        raise HTTPException(422, f'min_percent ({lo}) must be below max_percent ({hi})')
+    return render.canonical_percents(percent, min_percent, max_percent)
+
+
+def _percent_qs(min_percent: float | None, max_percent: float | None) -> str:
+    return '' if min_percent is None else f'&min_percent={min_percent}&max_percent={max_percent}'
 
 
 def _is_prefetch(request: Request) -> bool:
@@ -214,6 +263,8 @@ def get_epoch(source_uuid: str, survey: str, band: str,
               objectid: str | None = Query(None, description='ZTF DR objectid of the epoch'),
               stretch: str = Query(render.DEFAULT_STRETCH),
               percent: float = Query(render.DEFAULT_PERCENT, gt=0, le=100),
+              min_percent: float | None = Query(None, ge=0, lt=100),
+              max_percent: float | None = Query(None, gt=0, le=100),
               sci: sqlite3.Connection = Depends(get_science)):
     """Which exposure a light-curve point came from, and where its image is.
 
@@ -222,10 +273,11 @@ def get_epoch(source_uuid: str, survey: str, band: str,
     """
     if stretch not in render.STRETCHES:
         raise HTTPException(422, f'stretch must be one of {render.STRETCHES}')
+    percent, min_percent, max_percent = _percents(percent, min_percent, max_percent)
     ra, dec = _position(sci, source_uuid)
     pointing = _ztf_pointing(sci, source_uuid, band, objectid) if survey == 'ztf' else None
     exp = _exposure(survey, band, ra, dec, mjd, pointing)
-    qs = f'?mjd={mjd!r}&stretch={quote(stretch)}&percent={percent}'
+    qs = f'?mjd={mjd!r}&stretch={quote(stretch)}&percent={percent}' + _percent_qs(min_percent, max_percent)
     if objectid:
         qs += f'&objectid={quote(objectid)}'
     return {
@@ -243,13 +295,17 @@ def get_epoch_png(source_uuid: str, survey: str, band: str,
                   objectid: str | None = Query(None),
                   stretch: str = Query(render.DEFAULT_STRETCH),
                   percent: float = Query(render.DEFAULT_PERCENT, gt=0, le=100),
+                  min_percent: float | None = Query(None, ge=0, lt=100),
+                  max_percent: float | None = Query(None, gt=0, le=100),
                   sci: sqlite3.Connection = Depends(get_science)):
     """One exposure's cutout, on the same grid as the reference stamp."""
     if stretch not in render.STRETCHES:
         raise HTTPException(422, f'stretch must be one of {render.STRETCHES}')
+    percent, min_percent, max_percent = _percents(percent, min_percent, max_percent)
     ra, dec = _position(sci, source_uuid)
     path = render.cache_path(source_uuid, f'{survey}-epoch', band, stretch, percent,
-                             f'{ra:.6f},{dec:.6f},{mjd:.6f}')
+                             f'{ra:.6f},{dec:.6f},{mjd:.6f}',
+                             min_percent=min_percent, max_percent=max_percent)
 
     def produce() -> bytes:
         pointing = _ztf_pointing(sci, source_uuid, band, objectid) if survey == 'ztf' else None
@@ -262,7 +318,7 @@ def get_epoch_png(source_uuid: str, survey: str, band: str,
             raise HTTPException(502, f'{survey} image service did not answer: {e}')
         if img is None:
             raise HTTPException(404, f'{exp.image_id} has no pixels at this position')
-        return render.render_png(img, stretch, percent)
+        return render.render_png(img, stretch, percent, min_percent=min_percent, max_percent=max_percent)
 
     png = render.cached_or_render(path, produce)
     return Response(content=png, media_type='image/png',
@@ -270,9 +326,10 @@ def get_epoch_png(source_uuid: str, survey: str, band: str,
 
 
 def _render_cutout(survey: str, band: str, ra: float, dec: float, origin,
-                   stretch: str, percent: float, bin: int = 1) -> bytes | None:
+                   stretch: str, percent: float, bin: int = 1,
+                   min_percent: float | None = None, max_percent: float | None = None) -> bytes | None:
     img = (render.fetch_ztf(*origin, band, ra, dec) if survey == 'ztf'
            else render.fetch_ps1(ra, dec, origin))
     if img is None or img.size == 0:
         return None
-    return render.render_png(img, stretch, percent, bin)
+    return render.render_png(img, stretch, percent, bin, min_percent, max_percent)

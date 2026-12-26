@@ -44,5 +44,5 @@ QUERY_REGIONS = (
 
 # Stern et al. (2012, ApJ 753, 30): W1 - W2 >= 0.8 (Vega) selects AGN. The
 # colour is only part of the criterion -- it also requires W2 SNR >= 10,
-# blend flag nb <= 2 and clean cc_flags; see `source_db.unified_class`.
+# blend flag nb <= 2 and clean cc_flags.
 STERN_W1W2_CUT = 0.8

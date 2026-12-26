@@ -4,52 +4,28 @@
  *  AGN-DB's own adopted values come first, then one collapsible section per catalogue with every
  *  value that catalogue supplied. A native modal `<dialog>`, like the other dialogs. Any column the
  *  layout does not place is listed at the end as stored, so nothing in the row is hidden. */
-import { useEffect, useRef, useState, type ReactNode } from 'react'
-import { getAgnDb, isAbort } from '../api/client'
+import { useCallback } from 'react'
+import { getAgnDb } from '../api/client'
 import type { AgnDbRecord } from '../api/types'
 import {
   AGN_DB_CATALOG_TABLE, AGN_DB_PAPER, BEST_Z_KIND, CATALOGS, CLASS_LABELS, CLASS_SCHEMES, HARDNESS_RATIOS,
   MAGNITUDES, MATCH_TIERS, RADIO_IR_BANDS, REDSHIFTS, STAR_FLAGS, XRAY_BANDS, catalogName, fromLog,
   members, offsetArcsec, quantity, type Fields, type Quantity,
 } from '../lib/agnDb'
+import { Facts, Fold, None, Note, RecordDialog, Section, Table } from './RecordDialog'
 
 export function AgnDbDialog({ sourceUuid, ra, dec, onClose }:
                             { sourceUuid: string; ra: number; dec: number; onClose: () => void }) {
-  const ref = useRef<HTMLDialogElement | null>(null)
-  const [record, setRecord] = useState<AgnDbRecord | null>(null)
-  const [error, setError] = useState<string | null>(null)
-
-  useEffect(() => {
-    const d = ref.current
-    if (d && !d.open) d.showModal()
-  }, [])
-  useEffect(() => {
-    const ac = new AbortController()
-    getAgnDb(sourceUuid, ac.signal).then(setRecord)
-      .catch((e) => { if (!isAbort(e)) setError(e instanceof Error ? e.message : String(e)) })
-    return () => ac.abort()
-  }, [sourceUuid])
-
+  const load = useCallback((signal: AbortSignal) => getAgnDb(sourceUuid, signal), [sourceUuid])
   return (
-    <dialog ref={ref} onClose={onClose}
-            onClick={(e) => { if (e.target === ref.current) ref.current?.close() }}
-            style={{ padding: 0, border: '1px solid var(--border)', borderRadius: 8, background: 'var(--bg)',
-                     color: 'inherit', width: 'min(980px, 96vw)', maxHeight: '92vh' }}>
-      <div style={{ padding: 16, font: '13px system-ui', display: 'grid', gap: 14 }}>
-        <div style={{ display: 'flex', gap: 12, alignItems: 'baseline', flexWrap: 'wrap' }}>
-          <b style={{ fontSize: 15 }}>AGN-DB</b>
-          {record && <span style={{ fontFamily: 'ui-monospace, monospace' }}>
-            {String(record.fields['AGN-DB_name'] ?? '')} <span style={{ opacity: 0.6 }}>(ID {record.agn_db_id})</span></span>}
-          <span style={{ opacity: 0.6 }}>
-            Peca et al. 2026, <a href={AGN_DB_PAPER} target="_blank" rel="noreferrer">arXiv:2609.04322</a>
-          </span>
-          <button autoFocus onClick={() => ref.current?.close()} style={{ marginLeft: 'auto', padding: '3px 10px' }}>Close</button>
-        </div>
-        {error && <div style={{ color: 'var(--danger, #d33)' }}>Could not load the AGN-DB row: {error}</div>}
-        {!record && !error && <div style={{ opacity: 0.6 }}>Loading…</div>}
-        {record && <Record fields={record.fields} ra={ra} dec={dec} />}
-      </div>
-    </dialog>
+    <RecordDialog<AgnDbRecord> title="AGN-DB" load={load} onClose={onClose}
+      header={(r) => <>
+        <span style={{ fontFamily: 'ui-monospace, monospace' }}>
+          {String(r.fields['AGN-DB_name'] ?? '')} <span style={{ opacity: 0.6 }}>(ID {r.agn_db_id})</span></span>
+        <span style={{ opacity: 0.6 }}>Peca et al. 2026, <a href={AGN_DB_PAPER} target="_blank" rel="noreferrer">arXiv:2609.04322</a></span>
+      </>}>
+      {(r) => <Record fields={r.fields} ra={ra} dec={dec} />}
+    </RecordDialog>
   )
 }
 
@@ -154,8 +130,12 @@ function Record({ fields, ra, dec }: { fields: Fields; ra: number; dec: number }
       if (shown.length) zErrors.push(`${r.label.toLowerCase()} ${shown.join(', ')}`)
     }
     if (!r.bounds) continue
-    const lo = (take(`min_${r.key}_all`) as unknown[] | undefined) ?? [], hi = (take(`max_${r.key}_all`) as unknown[] | undefined) ?? []
-    lo.forEach((l, i) => { if (l != null && hi[i] != null) zRanges.push(`${fmt(l, 3)} – ${fmt(hi[i], 3)}`) })
+    // Each bounds array keeps only the catalogues that gave that bound, so a lower and an upper
+    // bound at the same index need not belong together: listed separately, never paired.
+    const bound = (k: string) => ((take(k) as unknown[] | undefined) ?? []).filter((v) => v != null).map((v) => fmt(v, 3))
+    const lo = bound(`min_${r.key}_all`), hi = bound(`max_${r.key}_all`)
+    if (lo.length) zRanges.push(`lower ${lo.join(', ')}`)
+    if (hi.length) zRanges.push(`upper ${hi.join(', ')}`)
   }
 
   // ── measurements ──
@@ -198,7 +178,7 @@ function Record({ fields, ra, dec }: { fields: Fields; ra: number; dec: number }
           ['Best class', best.length ? best.map((c) => `${CLASS_LABELS[c.label] ?? c.label}, from ${catalogName(c.catalog)}`).join('; ') : '—'],
           ['Best redshift', bestZ === null ? '—' : `${bestZ.toFixed(4)}${bestKind !== null ? ` (${BEST_Z_KIND[bestKind] ?? `kind ${bestKind}`}, averaged over its catalogues)` : ''}`],
           ...(zErrors.length ? [['Redshift uncertainties', `${zErrors.join('; ')} (AGN-DB does not record which catalogue each comes from)`] as [string, string]] : []),
-          ...(zRanges.length ? [['Photometric-z ranges', `${zRanges.join('; ')} (AGN-DB does not record which catalogue each comes from)`] as [string, string]] : []),
+          ...(zRanges.length ? [['Photometric-z confidence bounds', `${zRanges.join('; ')} (confidence level not stated; AGN-DB does not record which catalogue each comes from)`] as [string, string]] : []),
           ['Flags', flags.length ? flags.join('; ') : 'None set.'],
         ]} />
         {adopted.length > 0 && (
@@ -236,18 +216,16 @@ function CatalogSection({ id, share: s, ra, dec }: { id: number | null; share: C
   const summary = [
     offsets.length ? offsets.join(', ') : null,
     kinds.length ? kinds.join(', ') : null,
-    s.zs.length ? `z = ${fmt(s.zs[0].z, 4)}` : null,
+    s.zs.length ? s.zs.map((z) => `z = ${fmt(z.z, 4)} (${Z_KIND_SHORT[z.kind] ?? z.kind})`).join(', ') : null,
     s.meas.length ? `${s.meas.length} measurement${s.meas.length === 1 ? '' : 's'}` : null,
   ].filter(Boolean).join(' · ')
 
   return (
-    <details style={{ border: '1px solid var(--border)', borderRadius: 6 }}>
-      <summary style={{ cursor: 'pointer', padding: '6px 10px', display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'baseline' }}>
+    <Fold summary={<>
         <b>{id === null ? 'Values AGN-DB could not attribute to a catalogue' : catalogName(id)}</b>
         {info && <span style={{ opacity: 0.6 }}>{info.reference}</span>}
         <span style={{ opacity: 0.6, marginLeft: 'auto' }}>{summary}</span>
-      </summary>
-      <div style={{ padding: '4px 10px 10px', display: 'grid', gap: 10 }}>
+      </>}>
         <Facts items={[
           ...(id !== null ? [['AGN-DB catalogue ID', `${id}${info ? `, added in AGN-DB v${info.added}` : ''}`] as [string, string]] : []),
           [offsets.length > 1 ? 'Its positions, from this source' : 'Its position, from this source', offsets.length ? offsets.join(', ') : 'not listed'],
@@ -266,56 +244,16 @@ function CatalogSection({ id, share: s, ra, dec }: { id: number | null; share: C
                  rows={s.meas.map((m) => [m.label, m.where || '—', m.value, m.err])} />
         )}
         {!s.classes.length && !s.zs.length && !s.meas.length && <None text="AGN-DB keeps no values from this catalogue beyond its position." />}
-      </div>
-    </details>
+    </Fold>
   )
-}
-
-// ── layout pieces ────────────────────────────────────────────────────────────
-
-function Section({ title, children }: { title: string; children: ReactNode }) {
-  return (
-    <section style={{ display: 'grid', gap: 6 }}>
-      <div style={{ fontWeight: 600, fontSize: 12, letterSpacing: 0.3, textTransform: 'uppercase', opacity: 0.7 }}>{title}</div>
-      {children}
-    </section>
-  )
-}
-
-function Facts({ items }: { items: [string, string][] }) {
-  return (
-    <div style={{ display: 'grid', gridTemplateColumns: 'max-content 1fr', gap: '3px 14px' }}>
-      {items.map(([k, v]) => [<span key={`${k}-k`} style={{ opacity: 0.6 }}>{k}</span>, <span key={`${k}-v`}>{v}</span>])}
-    </div>
-  )
-}
-
-function Table({ head, rows, mono }: { head: string[]; rows: ReactNode[][]; mono?: boolean }) {
-  return (
-    <div style={{ overflowX: 'auto' }}>
-      <table style={{ borderCollapse: 'collapse', width: '100%', fontVariantNumeric: 'tabular-nums',
-                      fontFamily: mono ? 'ui-monospace, monospace' : undefined, fontSize: mono ? 12 : undefined }}>
-        <thead><tr>{head.map((h) => <th key={h} style={cell(true)}>{h}</th>)}</tr></thead>
-        <tbody>{rows.map((r, i) => <tr key={i}>{r.map((c, j) => <td key={j} style={cell(false)}>{c}</td>)}</tr>)}</tbody>
-      </table>
-    </div>
-  )
-}
-
-const cell = (head: boolean) => ({
-  textAlign: 'left' as const, padding: '3px 8px', borderBottom: '1px solid var(--border)', verticalAlign: 'top' as const,
-  ...(head ? { fontWeight: 600, opacity: 0.7, whiteSpace: 'nowrap' as const } : {}),
-})
-
-function None({ text = 'Not reported.' }: { text?: string }) {
-  return <div style={{ opacity: 0.55, fontStyle: 'italic' }}>{text}</div>
-}
-
-function Note({ children }: { children: ReactNode }) {
-  return <div style={{ opacity: 0.6, fontSize: 12 }}>{children}</div>
 }
 
 // ── number formatting ────────────────────────────────────────────────────────
+
+/** Redshift kinds (REDSHIFTS labels) as the one-line catalogue summary words them. */
+const Z_KIND_SHORT: Record<string, string> = {
+  Spectroscopic: 'spec-z', Photometric: 'photo-z', 'Generic (method not stated)': 'method not stated',
+}
 
 /** A class label without its parenthetical, for the one-line catalogue summary. */
 const shortClass = (label: string) => (CLASS_LABELS[label] ?? label).replace(/\s*\(.*\)$/, '')

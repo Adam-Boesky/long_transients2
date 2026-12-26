@@ -158,6 +158,16 @@ def running(con: sqlite3.Connection) -> list[sqlite3.Row]:
     ).fetchall()
 
 
+def queue_rows(con: sqlite3.Connection, limit: int = 500) -> list[sqlite3.Row]:
+    """Running, queued (in the order they will run) and failed runs."""
+    return con.execute(
+        'SELECT source_uuid, ra, dec, status, origin, requested_at, started_at, error FROM runs '
+        "WHERE status IN ('running', 'queued', 'error') "
+        "ORDER BY CASE status WHEN 'running' THEN 0 WHEN 'queued' THEN 1 ELSE 2 END, priority DESC, requested_at LIMIT ?",
+        (limit,),
+    ).fetchall()
+
+
 def is_paused(con: sqlite3.Connection) -> bool:
     row = con.execute("SELECT value FROM settings WHERE key = 'paused'").fetchone()
     return row is not None and row['value'] == '1'
@@ -256,6 +266,24 @@ def request_now(con: sqlite3.Connection, source_uuid: str, ra: float, dec: float
                 'requested_at = CASE WHEN status = ? THEN requested_at ELSE ? END WHERE source_uuid = ?',
                 ('queued', _now(), source_uuid),
             )
+    finally:
+        con.execute('COMMIT')
+
+
+def cancel(con: sqlite3.Connection, source_uuid: str) -> bool:
+    """Take a queued or failed run out of the queue: dropped if it never had a result, returned to
+    its stored result otherwise. False if the source is not queued or failed (a running one finishes).
+    A source still labelled "Run ztforce" is queued again by the next label sync."""
+    con.execute('BEGIN IMMEDIATE')
+    try:
+        row = get(con, source_uuid)
+        if row is None or row['status'] not in ('queued', 'error'):
+            return False
+        if row['stacks'] is None:
+            con.execute('DELETE FROM runs WHERE source_uuid = ?', (source_uuid,))
+        else:
+            con.execute("UPDATE runs SET status = 'done', priority = 0, error = NULL WHERE source_uuid = ?", (source_uuid,))
+        return True
     finally:
         con.execute('COMMIT')
 

@@ -9,7 +9,7 @@
  * Doing them here rather than at write time keeps the raw measurements
  * recoverable, and keeps these knobs in the UI where they belong.
  */
-import type { BandSeries } from '../api/types'
+import type { BandSeries, LightCurve } from '../api/types'
 
 /** ZTF Explanatory Supplement 10.3, plus bit 15 (32768): cloud- or
  *  moon-affected epochs (DR23 release notes 9b). */
@@ -241,4 +241,32 @@ export function reduceSeries(
     return binVisits(survey, series)
   }
   return reorder(survey, series, series.mjd.map((_, i) => i))
+}
+
+/** Which Pan-STARRS magnitude the optical chart draws. `auto` is Kron for an
+ *  extended source and PSF for a point source. */
+export const PS1_PHOTOMETRY = ['auto', 'kron', 'psf'] as const
+export type Ps1Photometry = (typeof PS1_PHOTOMETRY)[number]
+
+/** The light curve with Pan-STARRS drawn on its Kron magnitudes: every array of
+ *  a band is cut to the epochs that have one, and a band with none is dropped.
+ *  A curve with no `kron_mag` at all (a build from before it was pulled, or a
+ *  source PS1 never measured a Kron flux for) is left on PSF. */
+export function withPs1Kron(lc: LightCurve | null): LightCurve | null {
+  const ps1 = lc?.surveys?.panstarrs
+  if (!lc || !ps1 || !Object.values(ps1).some((s) => s.kron_mag)) return lc
+  const bands: Record<string, BandSeries> = {}
+  for (const [band, series] of Object.entries(ps1)) {
+    const kron = series.kron_mag, kerr = series.kron_magerr
+    if (!kron || !kerr) continue
+    const keep = kron.flatMap((m, i) => (m != null && Number.isFinite(m) ? [i] : []))
+    const out: Record<string, unknown> = {}
+    for (const [k, v] of Object.entries(series)) {
+      if (Array.isArray(v)) out[k] = keep.map((i) => v[i])
+    }
+    out.mag = keep.map((i) => kron[i] as number)
+    out.magerr = keep.map((i) => kerr[i] as number)
+    bands[band] = out as unknown as BandSeries
+  }
+  return { ...lc, surveys: { ...lc.surveys, panstarrs: bands } }
 }

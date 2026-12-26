@@ -240,10 +240,31 @@ def bin_image(img: np.ndarray, k: int) -> np.ndarray:
     return out
 
 
+def percent_limits(percent: float = DEFAULT_PERCENT, min_percent: Optional[float] = None,
+                   max_percent: Optional[float] = None) -> tuple:
+    """(lower, upper) percentiles of the stamp's pixels the stretch runs between: pixels at or below the lower one get
+    the first colour, at or above the upper one the last. `percent` is the symmetric form, the middle `percent` of the
+    pixels ((100 - percent) / 2 cut from each end: 99.5 is 0.25 to 99.75); `min_percent` / `max_percent` set an end."""
+    cut = (100.0 - percent) / 2
+    return (cut if min_percent is None else min_percent, 100.0 - cut if max_percent is None else max_percent)
+
+
+def canonical_percents(percent: float, min_percent: Optional[float], max_percent: Optional[float]) -> tuple:
+    """(percent, min_percent, max_percent) with a symmetric pair written as `percent` alone, so the same limits always
+    have the same cache key (0.25 to 99.75 is the precomputed default, 99.5)."""
+    if min_percent is None and max_percent is None:
+        return percent, None, None
+    lo, hi = percent_limits(percent, min_percent, max_percent)
+    if abs(lo + hi - 100.0) < 1e-9:
+        return round(hi - lo, 6), None, None
+    return percent, lo, hi
+
+
 def render_png(img: np.ndarray, stretch: str = DEFAULT_STRETCH,
-               percent: float = DEFAULT_PERCENT, bin: int = 1) -> bytes:
-    """Scale to bytes with `simple_norm` and encode as a paletted PNG; `bin` > 1 sums the image over bin x bin
-    blocks first (`bin_image`)."""
+               percent: float = DEFAULT_PERCENT, bin: int = 1,
+               min_percent: Optional[float] = None, max_percent: Optional[float] = None) -> bytes:
+    """Scale to bytes with `simple_norm` between the stamp's percentiles (`percent_limits`) and encode as a paletted
+    PNG; `bin` > 1 sums the image over bin x bin blocks first (`bin_image`)."""
     img = bin_image(img, bin)
     from astropy.visualization import simple_norm
     from PIL import Image
@@ -253,7 +274,11 @@ def render_png(img: np.ndarray, stretch: str = DEFAULT_STRETCH,
     # non-finite values when it takes the percentile, so substituting zeros
     # first would drag the limits toward zero and change the stretch on any
     # cutout with blank edges.
-    norm = simple_norm(data, stretch, percent=percent)
+    if min_percent is None and max_percent is None:
+        norm = simple_norm(data, stretch, percent=percent)
+    else:
+        lo, hi = percent_limits(percent, min_percent, max_percent)
+        norm = simple_norm(data, stretch, min_percent=lo, max_percent=hi)
     scaled = np.nan_to_num(np.asarray(norm(np.nan_to_num(data)), dtype=np.float64))
     # Index the palette the way matplotlib's `Colormap.__call__` does --
     # multiply by the entry count and truncate, with 1.0 pulled back into the
@@ -312,15 +337,19 @@ def source_fingerprint(ra: float, dec: float, origin: object) -> str:
 
 
 def cache_path(source_uuid: str, survey: str, band: str, stretch: str,
-               percent: float, fingerprint: str = '', bin: int = 1) -> Path:
+               percent: float, fingerprint: str = '', bin: int = 1,
+               min_percent: Optional[float] = None, max_percent: Optional[float] = None) -> Path:
+    percent, min_percent, max_percent = canonical_percents(percent, min_percent, max_percent)
+    limits = min_percent is not None
     raw = (f'v{RENDER_VERSION}|{source_uuid}|{survey}|{band}'
-           f'|{stretch}|{percent}|{fingerprint}' + (f'|bin{bin}' if bin > 1 else ''))     # unbinned keys unchanged: the precomputed cache stays valid
+           f'|{stretch}|{percent}|{fingerprint}' + (f'|bin{bin}' if bin > 1 else '')      # unbinned keys unchanged: the precomputed cache stays valid
+           + (f'|lo{min_percent}|hi{max_percent}' if limits else ''))
     key = hashlib.sha1(raw.encode()).hexdigest()
     # Default-stretch renders are the precomputed hot path -- roughly twelve
     # hours to rebuild at full scale -- so they live in their own subtree and
     # eviction clears everything else first. Two-character fan-out below
     # that, because a flat directory of a million PNGs is slow to stat.
-    tier = DEFAULT_TIER if is_default(stretch, percent) and bin <= 1 else ALT_TIER
+    tier = DEFAULT_TIER if is_default(stretch, percent) and bin <= 1 and not limits else ALT_TIER
     return CACHE_DIR / tier / key[:2] / f'{key}.png'
 
 

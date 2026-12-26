@@ -297,6 +297,30 @@ def _write_agn_db(con: sqlite3.Connection, out_dir: Path, wanted: set[str] | Non
     return len(batch)
 
 
+def _write_simbad(con: sqlite3.Connection, out_dir: Path, wanted: set[str] | None) -> int:
+    """The full SIMBAD record of every source the enrichment matched in SIMBAD (`simbad_main_id`), from the record cache,
+    fetching the objects it lacks from SIMBAD's TAP service. Skipped, with a note, if SIMBAD cannot be reached."""
+    from Source_Analysis.catalogs import simbad
+    import pyarrow.parquet as pq
+    path = Path(out_dir) / 'sources.parquet'
+    if 'simbad_main_id' not in pq.read_schema(path).names:
+        print('  simbad: no simbad_main_id column; skipped')
+        return 0
+    src = pd.read_parquet(path, columns=['source_uuid', 'simbad_main_id']).dropna(subset=['simbad_main_id'])
+    if wanted is not None:
+        src = src[src.source_uuid.isin(wanted)]
+    try:
+        recs = simbad.records(src.simbad_main_id.tolist())
+    except RuntimeError as e:                                      # SIMBAD down: the build goes on without the dialog's data
+        print(f'  simbad: records unavailable ({e}); skipped')
+        return 0
+    batch = [(str(u), gzip.compress(orjson.dumps({'source_uuid': str(u), 'main_id': m, 'record': recs[m]})))
+             for u, m in zip(src.source_uuid, src.simbad_main_id) if m in recs]
+    con.executemany('INSERT OR REPLACE INTO simbad (source_uuid, payload) VALUES (?,?)', batch)
+    con.commit()
+    return len(batch)
+
+
 def build(out_dir: Path = DEFAULT_OUT_DIR, limit: int | None = None,
           db_path: Path | None = None) -> Path:
     path = Path(db_path) if db_path else Path(out_dir) / SCIENCE_DB
@@ -322,6 +346,8 @@ def build(out_dir: Path = DEFAULT_OUT_DIR, limit: int | None = None,
 
     n_agn = _write_agn_db(con, out_dir, wanted)
     print(f'  agn_db: {n_agn:,} sources with their full AGN-DB row')
+    n_simbad = _write_simbad(con, out_dir, wanted)
+    print(f'  simbad: {n_simbad:,} sources with their full SIMBAD record')
 
     # Denormalise the light-curve and spectrum summaries onto `sources` so the
     # candidate list can sort and filter on them without touching the blobs.
@@ -349,6 +375,7 @@ def build(out_dir: Path = DEFAULT_OUT_DIR, limit: int | None = None,
         ('n_spectra', str(n_spec)),
         ('n_sources_with_cutouts', str(n_cut)),
         ('n_sources_with_agn_db', str(n_agn)),
+        ('n_sources_with_simbad', str(n_simbad)),
     ])
     con.commit()
     # No VACUUM: the file is unlinked and recreated every build, so there is

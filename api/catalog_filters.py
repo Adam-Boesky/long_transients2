@@ -159,12 +159,12 @@ def _mean_abs_dmag_sigma_sql(available: set[str]) -> str:
 # to disagree about what `in_ztf` means.
 #
 # A partition, not overlapping sets: these are offered as a segmented control,
-# which promises mutually exclusive views. `in_ztf_wide` is the ZTF-only
-# detections with a PS1 source 1-3" away, compared with that source.
+# which promises mutually exclusive views. `in_pstarr` is the PanSTARRS-only
+# detections, compared with the ZTF limiting magnitude.
 CATALOG_TIERS = {
     'in_both': ('0',),
     'in_ztf': ('1',),
-    'in_ztf_wide': ('1_wide_association',),
+    'in_pstarr': ('2',),
 }
 
 # Which name to show for a source, given its tier. Well defined because the
@@ -222,7 +222,7 @@ def _unified_table(parquet) -> Any | None:
     """`source_uuid` -> `unified_class`, or None if the catalog lacks inputs."""
     import duckdb
     import pyarrow as pa
-    from source_db.unified_class import INPUT_COLUMNS, unified_classes
+    from source_db.unified_class import INPUT_COLUMNS, XRAY_COLUMN, unified_classes
 
     con = duckdb.connect()
     try:
@@ -232,8 +232,9 @@ def _unified_table(parquet) -> Any | None:
         if missing:
             print(f'  unified_class: not offered, catalog lacks {missing}')
             return None
+        columns = INPUT_COLUMNS + ((XRAY_COLUMN,) if XRAY_COLUMN in have else ())
         df = con.execute(
-            f'SELECT {UUID}, {", ".join(INPUT_COLUMNS)} '
+            f'SELECT {UUID}, {", ".join(columns)} '
             f"FROM read_parquet('{parquet}')").df()
     finally:
         con.close()

@@ -59,6 +59,37 @@ ngrok http 8000
 Keep `127.0.0.1`. ngrok connects locally, so nothing else on the network can
 reach the server directly.
 
+## HTTP/2 (do not skip on a machine you browse from)
+
+A browser speaks HTTP/1.1 to plain `http://` and opens at most six connections to the site.
+Postage stamps are slow (seconds each when the image service is), so six of them hold every
+connection and the page's small requests -- the details behind the cards at the top, saves,
+the ztforce panel -- wait for the images. HTTP/2 puts everything on one connection with about
+a hundred concurrent requests, and browsers only use it over HTTPS.
+
+**Through ngrok** the browser talks to ngrok's HTTPS edge, not to uvicorn. Check that it
+negotiates HTTP/2 after any change of plan or domain:
+
+```sh
+curl -s -o /dev/null -w '%{http_version} %{http_code}\n' https://<your-domain>/api/health     # expect: 2 200
+```
+
+**On the laptop** (`./lt up`), Caddy fronts the API at `https://localhost:8443`
+(`deploy/Caddyfile`). One-time setup per machine:
+
+```sh
+brew install caddy
+./lt up            # starts the API and the proxy; Caddy creates its local certificate authority
+caddy trust        # asks for your password: adds that authority to the keychain
+```
+
+Then use `https://localhost:8443`, not `http://127.0.0.1:8000`. `./lt up` says so when the
+certificate is not trusted yet; an untrusted one still loads after a browser warning, but Chrome
+then stores nothing in its cache and the look-ahead that makes paging instant stops working.
+The address is a different origin, so the browser asks who you are once more.
+
+Without Caddy `./lt up` still serves on `http://127.0.0.1:8000` and says what is missing.
+
 ---
 
 ## Settings

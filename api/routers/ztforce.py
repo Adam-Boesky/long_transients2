@@ -23,7 +23,7 @@ from pydantic import BaseModel
 from api import ztforce_results as results
 from api import ztforce_store as store
 from api import ztforce_worker
-from api.config import ZTFORCE_CONCURRENCY, ZTFORCE_LABEL
+from api.config import ZTFORCE_CONCURRENCY, ZTFORCE_LABEL, ZTFORCE_WORKER
 from api.db import get_science
 
 router = APIRouter()
@@ -91,6 +91,14 @@ def run_ztforce_now(
     return _payload(con, source_uuid)
 
 
+@router.delete('/sources/{source_uuid}/ztforce')
+def cancel_ztforce(source_uuid: str, con: sqlite3.Connection = Depends(store.get_ztforce_store)) -> dict[str, Any]:
+    """Take this source out of the queue (queued or failed runs only); see `store.cancel`."""
+    if not store.cancel(con, source_uuid):
+        raise HTTPException(409, f'{source_uuid} is not queued or failed')
+    return _payload(con, source_uuid)
+
+
 class QueueSettings(BaseModel):
     paused: bool
 
@@ -102,6 +110,7 @@ def _queue(con: sqlite3.Connection) -> dict[str, Any]:
         'label': ZTFORCE_LABEL,
         'paused': store.is_paused(con),
         'concurrency': ZTFORCE_CONCURRENCY,
+        'worker': ZTFORCE_WORKER,                    # False: this server was started without the worker, so nothing drains
         'n_queued': n['queued'],
         'n_running': n['running'],
         'n_done': n['done'],
@@ -127,3 +136,23 @@ def set_queue(settings: QueueSettings, con: sqlite3.Connection = Depends(store.g
     if not settings.paused:
         ztforce_worker.nudge()
     return _queue(con)
+
+
+@router.get('/ztforce/queue/items')
+def get_queue_items(
+    sci: sqlite3.Connection = Depends(get_science),
+    con: sqlite3.Connection = Depends(store.get_ztforce_store),
+) -> list[dict[str, Any]]:
+    """The running, queued (in run order) and failed runs, for the Management page."""
+    rows = store.queue_rows(con)
+    marks = ','.join('?' * len(rows))
+    slugs = dict(sci.execute(f'SELECT source_uuid, coord_slug FROM sources WHERE source_uuid IN ({marks})',
+                             [r['source_uuid'] for r in rows]).fetchall())
+    return [
+        {
+            'source_uuid': r['source_uuid'], 'coord_slug': slugs.get(r['source_uuid']), 'status': r['status'],
+            'origin': r['origin'], 'requested_at': r['requested_at'], 'error': r['error'],
+            'elapsed_s': _seconds_since(r['started_at']) if r['status'] == 'running' else None,
+        }
+        for r in rows
+    ]

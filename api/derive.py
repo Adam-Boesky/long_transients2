@@ -16,7 +16,7 @@ import orjson
 # rather than `otype` because it is the readable form -- "Quasar", not "QSO".
 CLASS_SOURCES: list[tuple[str, str, bool]] = [
     ('SDSS', 'sdss_classes', True),
-    ('DESI', 'desi_spectype', False),
+    ('DESI', 'desi_spectypes', True),
     ('TNS', 'tns_type', False),
     ('SIMBAD', 'simbad_otype_label', False),
     ('AGN-DB', 'agn_db_best_class_all', True),
@@ -45,11 +45,25 @@ REDSHIFT_COLUMN = {
     'AGN-DB': 'agn_db_best_z_merged',
 }
 
+# How each catalog's redshift was measured. SDSS and DESI redshifts come from
+# their spectra; AGN-DB says which kind its best redshift is (`f_best_Z`).
+# SIMBAD and TNS do not record the method, so they are left out, not guessed.
+SPECTROSCOPIC, PHOTOMETRIC, UNSTATED = 'spectroscopic', 'photometric', 'method not stated'
+_FIXED_REDSHIFT_KIND = {'SDSS': SPECTROSCOPIC, 'DESI': SPECTROSCOPIC}
+_AGN_DB_Z_KIND = {1: SPECTROSCOPIC, 2: PHOTOMETRIC, 3: UNSTATED}
+
 # Catalogs that give one redshift per class rather than one per source: SDSS
-# keeps every spectrum of a source, and they need not agree. A JSON object,
-# class -> median redshift of that class's spectra.
+# and DESI keep every spectrum of a source, and they need not agree. A JSON
+# object, class -> median redshift of that class's spectra.
 CLASS_REDSHIFT_COLUMN = {
     'SDSS': 'sdss_class_z',
+    'DESI': 'desi_spectype_z',
+}
+
+# Classes a catalog gives only from spectra carrying a redshift warning (DESI
+# ZWARN != 0): shown, but marked. A JSON list.
+FLAGGED_CLASS_COLUMN = {
+    'DESI': 'desi_spectypes_flagged',
 }
 
 # Stands in for "this catalog has the source but has not typed it".
@@ -120,6 +134,12 @@ def redshifts_of(cat: dict) -> dict[str, float]:
     return out
 
 
+def flagged_classes_of(cat: dict) -> dict[str, list[str]]:
+    """Display prefix -> the classes of `classes_of` that rest only on spectra with a redshift warning."""
+    out = {p: sorted(set(as_list(cat.get(c)))) for p, c in FLAGGED_CLASS_COLUMN.items()}
+    return {p: v for p, v in out.items() if v}
+
+
 def class_redshifts_of(cat: dict) -> dict[str, dict[str, float]]:
     """Display prefix -> {class: redshift}, for the `CLASS_REDSHIFT_COLUMN` catalogs."""
     out: dict[str, dict[str, float]] = {}
@@ -134,6 +154,18 @@ def class_redshifts_of(cat: dict) -> dict[str, dict[str, float]]:
         zs = {str(c): z for c, v in parsed.items() if (z := _as_float(v)) is not None}
         if zs:
             out[prefix] = zs
+    return out
+
+
+def redshift_kinds_of(cat: dict) -> dict[str, str]:
+    """Display prefix -> how that catalog's redshift was measured, for the catalogs that
+    report a redshift for this source and say how."""
+    out = {p: k for p, k in _FIXED_REDSHIFT_KIND.items()
+           if p in redshifts_of(cat) or p in class_redshifts_of(cat)}
+    if 'AGN-DB' in redshifts_of(cat):
+        flag = _as_float(cat.get('agn_db_best_z_kind'))
+        if flag is not None and int(flag) in _AGN_DB_Z_KIND:
+            out['AGN-DB'] = _AGN_DB_Z_KIND[int(flag)]
     return out
 
 

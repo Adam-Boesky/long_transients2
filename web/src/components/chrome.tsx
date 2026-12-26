@@ -15,6 +15,7 @@ const NAV = [
   { to: '/classify', label: 'Classify', icon: '🔍' },
   { to: '/table', label: 'Table', icon: '▤' },
   { to: '/progress', label: 'Progress', icon: '📈' },
+  { to: '/management', label: 'Management', icon: '⚙' },
 ]
 
 export function AppShell({ member, onSignOut }:

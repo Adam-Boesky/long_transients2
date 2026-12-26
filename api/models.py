@@ -55,7 +55,7 @@ class SourceSummary(BaseModel):
     label: Optional[str] = None          # this author's label, when asked for
     n_annotations: int = 0               # how many authors have labelled it
     # Which sub-catalogue it came from, in the `catalog=` filter's own terms:
-    # 'in_both', 'in_ztf' or 'in_ztf_wide'. None for a tier outside them.
+    # 'in_both', 'in_ztf' or 'in_pstarr'. None for a tier outside them.
     catalog: Optional[str] = None
 
 
@@ -80,6 +80,11 @@ class SourceDetail(BaseModel):
     redshifts: dict[str, float] = Field(default_factory=dict)
     # Per class, for catalogs whose spectra of a source can disagree (SDSS).
     class_redshifts: dict[str, dict[str, float]] = Field(default_factory=dict)
+    # The classes of `classes` that rest only on spectra with a redshift warning (DESI ZWARN != 0).
+    flagged_classes: dict[str, list[str]] = Field(default_factory=dict)
+    # How each of those redshifts was measured ('spectroscopic', 'photometric', 'method not
+    # stated'), for the catalogs that say; absent when the catalog does not record it.
+    redshift_kinds: dict[str, str] = Field(default_factory=dict)
     annotations: list['Annotation'] = Field(default_factory=list)
     # The object's shared follow-up status; None when nobody has set one.
     followup: Optional[Followup] = None

@@ -46,6 +46,21 @@ def test_render_png_reflects_stretch_and_percentile():
     assert render.render_png(img, 'log', 99.9) != log
 
 
+def test_percentile_limits_are_the_symmetric_percent_unless_an_end_is_set(tmp_path, monkeypatch):
+    assert render.percent_limits(99.5) == (0.25, 99.75) and render.percent_limits(99.5, max_percent=100.0) == (0.25, 100.0)
+    assert render.canonical_percents(99.5, 0.25, 99.75) == (99.5, None, None)      # a symmetric pair is `percent` alone
+    assert render.canonical_percents(99.5, 0.25, 100.0) == (99.5, 0.25, 100.0)
+    rng = np.random.default_rng(0)
+    img = rng.lognormal(0.0, 1.0, (32, 32)).astype(np.float32)
+    assert render.render_png(img, 'log', 99.5, min_percent=0.25, max_percent=99.75) == render.render_png(img, 'log', 99.5)
+    assert render.render_png(img, 'log', 99.5, max_percent=100.0) != render.render_png(img, 'log', 99.5)
+    monkeypatch.setattr(render, 'CACHE_DIR', tmp_path)
+    d = render.cache_path(UUID, 'ztf', 'g', 'log', 99.5)
+    assert render.cache_path(UUID, 'ztf', 'g', 'log', 99.5, min_percent=0.25, max_percent=99.75) == d   # the precomputed default
+    a = render.cache_path(UUID, 'ztf', 'g', 'log', 99.5, min_percent=0.25, max_percent=100.0)
+    assert a != d and a.parent.parent.name == render.ALT_TIER
+
+
 @pytest.mark.parametrize('img', [
     None,
     np.zeros((0, 0), dtype=np.float32),
@@ -203,7 +218,7 @@ def test_png_is_served_from_the_cache_without_fetching(cutout_client, monkeypatc
 
     png = render.render_png(np.arange(16, dtype=np.float32).reshape(4, 4))
     fp = render.source_fingerprint(10.0, -5.0, (501, 15, 3))
-    render.store(render.cache_path(UUID, 'ztf', 'g', 'log', 99.5, fp), png)
+    render.store(render.cache_path(UUID, 'ztf', 'g', render.DEFAULT_STRETCH, render.DEFAULT_PERCENT, fp), png)
 
     r = cutout_client.get(f'/api/sources/{UUID}/cutout/ztf/g.png')
     assert r.status_code == 200
@@ -260,7 +275,7 @@ def test_png_rejects_an_unsupported_stretch(cutout_client):
 
 
 def test_render_matches_plot_cutout_pixel_for_pixel():
-    """The default stretch is the analysis code's, not an approximation.
+    """The log stretch is the analysis code's, not an approximation.
 
     `Sources.plot_cutout` draws `simple_norm(img, 'log', percent=99.5)` with
     viridis, so a stamp on the web page has to come out the same array
@@ -275,7 +290,7 @@ def test_render_matches_plot_cutout_pixel_for_pixel():
     rng = np.random.default_rng(0)
     img = rng.lognormal(3.0, 1.5, (48, 48)).astype(np.float32)
 
-    ours = np.array(Image.open(io.BytesIO(render.render_png(img))).convert('RGB'))
+    ours = np.array(Image.open(io.BytesIO(render.render_png(img, 'log'))).convert('RGB'))
     norm = simple_norm(img, 'log', percent=99.5)
     theirs = (np.asarray(colormaps['viridis'](norm(img)))[:, :, :3] * 255).astype(np.uint8)
 
@@ -296,7 +311,7 @@ def test_blank_edges_do_not_shift_the_stretch():
     img = rng.lognormal(3.0, 1.5, (48, 48)).astype(np.float32)
     img[:12, :] = np.nan
 
-    ours = np.array(Image.open(io.BytesIO(render.render_png(img))).convert('RGB'))
+    ours = np.array(Image.open(io.BytesIO(render.render_png(img, 'log'))).convert('RGB'))
     norm = simple_norm(img, 'log', percent=99.5)
     theirs = (np.asarray(colormaps['viridis'](norm(img)))[:, :, :3] * 255).astype(np.uint8)
 
@@ -379,7 +394,7 @@ def test_evict_drops_alternate_stretches_before_default_ones(tmp_path, monkeypat
     default tier is the whole precompute, hours of it at full scale.
     """
     monkeypatch.setattr(render, 'CACHE_DIR', tmp_path)
-    default = render.cache_path(UUID, 'ztf', 'g', 'log', 99.5)
+    default = render.cache_path(UUID, 'ztf', 'g', render.DEFAULT_STRETCH, render.DEFAULT_PERCENT)
     alt = render.cache_path(UUID, 'ztf', 'g', 'asinh', 99.9)
     render.store(default, b'd' * 500)
     render.store(alt, b'a' * 500)

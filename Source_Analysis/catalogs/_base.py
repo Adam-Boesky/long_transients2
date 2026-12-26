@@ -195,11 +195,6 @@ class LocalCatalog:
         dec = np.atleast_1d(np.asarray(dec, dtype=float))
         if ra.shape != dec.shape:
             raise ValueError(f'ra and dec must be the same length, got {ra.shape} and {dec.shape}')
-        p = self.prefix
-
-        cat = self.frame(filtered)
-        keep = self._payload_columns(cat, columns)
-
         n = len(ra)
         idx = np.zeros(n, dtype=int)
         sep = np.full(n, np.nan)
@@ -212,8 +207,15 @@ class LocalCatalog:
             )
             idx[finite] = f_idx
             sep[finite] = f_sep.arcsec
-        matched = np.isfinite(sep) & (sep <= radius_arcsec)
+        return self.matches(idx, sep, np.isfinite(sep) & (sep <= radius_arcsec), filtered, columns)
 
+    def matches(self, idx: np.ndarray, sep: np.ndarray, matched: np.ndarray, filtered: bool = True,
+                columns: Optional[list[str]] = None) -> pd.DataFrame:
+        """`match_nearest`'s frame for a match chosen by the caller: catalog row `idx[i]` at `sep[i]` arcsec for
+        input i, a null payload where `matched[i]` is False."""
+        p = self.prefix
+        cat = self.frame(filtered)
+        keep = self._payload_columns(cat, columns)
         out = _nullable(cat.iloc[idx][keep].reset_index(drop=True))
         out = out.mask(pd.Series(~matched, index=out.index), axis=0)
         out.insert(0, f'{p}_matched', matched)
@@ -236,19 +238,27 @@ class LocalCatalog:
         One row per (input, catalog row) pair, with the input's position in
         `input_index`, ordered by input then separation.
         """
+        p = self.prefix
+        i_in, i_cat, sep = self.pairs(ra, dec, radius_arcsec, filtered)
+        out = self.frame(filtered).iloc[i_cat].reset_index(drop=True)
+        out.insert(0, 'input_index', i_in)
+        out.insert(1, f'{p}_sep_arcsec', sep)
+        return out.sort_values(['input_index', f'{p}_sep_arcsec'], kind='stable').reset_index(drop=True)
+
+    def pairs(self, ra: Sequence[float], dec: Sequence[float], radius_arcsec: float,
+              filtered: bool = True) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Every (input, catalog row) pair within `radius_arcsec`: input index, catalog row, separation in arcsec.
+        Non-finite inputs pair with nothing."""
         ra = np.atleast_1d(np.asarray(ra, dtype=float))
         dec = np.atleast_1d(np.asarray(dec, dtype=float))
-        p = self.prefix
-        cat = self.frame(filtered)
         finite = np.flatnonzero(np.isfinite(ra) & np.isfinite(dec))
+        if not len(finite):
+            return np.zeros(0, dtype=int), np.zeros(0, dtype=int), np.zeros(0)
         # Called on the inputs, search_around_sky returns the *argument's* index first.
         i_cat, i_in, sep2d, _ = SkyCoord(ra[finite] * u.deg, dec[finite] * u.deg).search_around_sky(
             self.coords(filtered), radius_arcsec * u.arcsec
         )
-        out = cat.iloc[i_cat].reset_index(drop=True)
-        out.insert(0, 'input_index', finite[i_in])
-        out.insert(1, f'{p}_sep_arcsec', sep2d.arcsec)
-        return out.sort_values(['input_index', f'{p}_sep_arcsec'], kind='stable').reset_index(drop=True)
+        return finite[i_in], i_cat, sep2d.arcsec
 
     def within(
         self,

@@ -18,7 +18,7 @@ export interface SourceSummary {
   label: string | null
   n_annotations: number
   /** Sub-catalogue in the `catalog=` filter's terms; null outside both. */
-  catalog: 'in_both' | 'in_ztf' | 'in_ztf_wide' | null
+  catalog: 'in_both' | 'in_ztf' | 'in_pstarr' | null
 }
 
 export interface SourcePage {
@@ -87,6 +87,10 @@ export interface SourceDetail {
   /** Per class, for catalogs whose spectra of a source can disagree (SDSS):
    *  prefix -> class -> median redshift of that class's spectra. */
   class_redshifts?: Record<string, Record<string, number>>
+  /** The classes of `classes` that rest only on spectra with a redshift warning (DESI ZWARN != 0). */
+  flagged_classes?: Record<string, string[]>
+  /** How each catalog's redshift was measured, where the catalog says (SIMBAD and TNS don't). */
+  redshift_kinds?: Record<string, 'spectroscopic' | 'photometric' | 'method not stated'>
   annotations: Annotation[]
   /** The object's shared follow-up status; null when nobody has set one. */
   followup: Followup | null
@@ -122,7 +126,9 @@ export interface BandSeries {
   /** ZTF only: the DR objectid, which encodes the field/ccd/quadrant. */
   catalog_id?: (string | null)[]
   clrcoeff?: number[]
-  /** PanSTARRS only. */
+  /** PanSTARRS only. `mag` is PSF; these are the same epochs' Kron magnitudes (null where PS1 has none). */
+  kron_mag?: (number | null)[]
+  kron_magerr?: (number | null)[]
   infoFlag?: number[]
   infoFlag2?: number[]
   /** SDSS only. */
@@ -173,6 +179,31 @@ export interface AgnDbRecord {
   fields: Record<string, unknown>
 }
 
+/** A source's full SIMBAD record, as SIMBAD's TAP service gives it (`Source_Analysis.catalogs.simbad.records`): the
+ *  adopted values (`basic`), every object type with its origin, identifier and measurement with its reference, and the
+ *  papers they cite. `not_found` when SIMBAD no longer knows the identifier. */
+export interface SimbadRecordDoc {
+  source_uuid: string
+  main_id: string
+  record: SimbadRecord
+}
+
+export type SimbadRow = Record<string, string | number | null>
+
+export interface SimbadRecord {
+  not_found?: boolean
+  fetched_utc: string
+  basic?: SimbadRow
+  otypes?: SimbadRow[]
+  identifiers?: SimbadRow[]
+  velocities?: SimbadRow[]
+  fluxes?: SimbadRow[]
+  sptypes?: SimbadRow[]
+  proper_motions?: SimbadRow[]
+  parallaxes?: SimbadRow[]
+  references?: Record<string, SimbadRow>
+}
+
 export interface SourceQuery {
   offset?: number
   limit?: number
@@ -182,7 +213,7 @@ export interface SourceQuery {
    *  validates the name against the catalog schema. */
   sort?: string
   desc?: boolean
-  /** Sub-catalogue: 'in_both', 'in_ztf' or 'in_ztf_wide'; omit for all. */
+  /** Sub-catalogue: 'in_both', 'in_ztf' or 'in_pstarr'; omit for all. */
   catalog?: string
   /** An uploaded coordinate list's id: only the sources it matched. */
   coord_list?: string
@@ -421,6 +452,8 @@ export interface ZtforceQueue {
   label: string
   paused: boolean
   concurrency: number
+  /** False when the server was started without the worker: nothing drains. */
+  worker: boolean
   n_queued: number
   n_running: number
   n_done: number
@@ -533,7 +566,7 @@ export interface CoordListPreview {
   unmatched: string[]
   /** Distinct sources matched. */
   n_sources: number
-  /** Matched sources per sub-catalogue ('in_both', 'in_ztf', 'in_ztf_wide', 'other'). */
+  /** Matched sources per sub-catalogue ('in_both', 'in_ztf', 'in_pstarr', 'other'). */
   by_catalog: Record<string, number>
   /** Value columns the file declared in a header (`name ra dec stetson_J`).
    *  The list endpoints order by one with `sort=list:<column>`. */
@@ -546,4 +579,42 @@ export interface CoordListSummary extends CoordListPreview {
   name: string
   /** ISO time it was saved (UTC). */
   created: string
+}
+
+/** One running, queued or failed ztforce run, in the order the queue will take them. */
+export interface ZtforceQueueItem {
+  source_uuid: string
+  coord_slug: string | null
+  status: 'running' | 'queued' | 'error'
+  /** How it was queued: the "Run ztforce" label, or "run now". */
+  origin: 'label' | 'manual'
+  requested_at: string
+  error: string | null
+  elapsed_s: number | null
+}
+
+export type StampCatalog = 'in_both' | 'in_ztf' | 'in_pstarr'
+
+/** A catalog's stamp cache: how many objects have every stamp on disk, and its
+ *  caching job. The stamp counts and times describe the latest run and are
+ *  absent while idle. */
+export interface StampCacheJob {
+  catalog: StampCatalog
+  /** 'stopping': asked to stop, downloads already in flight are finishing. */
+  state: 'idle' | 'running' | 'stopping' | 'done' | 'stopped'
+  /** Null until the server has counted the cache. */
+  objects_total: number | null
+  objects_cached: number | null
+  /** Objects with at least one failed download in the latest run. */
+  objects_failed?: number
+  total?: number
+  /** Already on disk when the job reached them. */
+  cached?: number
+  rendered?: number
+  /** The survey has no image at that position. */
+  unavailable?: number
+  failed?: number
+  last_error?: string | null
+  started_at?: string
+  finished_at?: string | null
 }

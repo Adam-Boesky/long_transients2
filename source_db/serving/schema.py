@@ -86,6 +86,14 @@ CREATE TABLE IF NOT EXISTS agn_db (
     payload      BLOB NOT NULL
 );
 
+-- One row per source matched in SIMBAD: its full SIMBAD record (`catalogs.simbad.records`), gzipped JSON
+-- {"source_uuid", "main_id", "record"}: every object type with its origin, identifier, measurement with its
+-- reference, and the cited papers, fetched from SIMBAD's TAP service (record.fetched_utc says when).
+CREATE TABLE IF NOT EXISTS simbad (
+    source_uuid  TEXT PRIMARY KEY,
+    payload      BLOB NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS meta (
     key    TEXT PRIMARY KEY,
     value  TEXT

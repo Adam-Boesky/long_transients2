@@ -436,6 +436,17 @@ def test_redshifts_parse_text_cells():
                          'agn_db_best_z_merged': 'nan', 'tns_redshift': ''}) == {'DESI': 1.5}
 
 
+def test_redshift_kinds_say_how_each_redshift_was_measured():
+    """AGN-DB's f_best_Z names the kind; SDSS/DESI are spectra; SIMBAD/TNS don't say, so stay absent."""
+    from api.derive import redshift_kinds_of
+    cat = {'agn_db_best_z_merged': 0.43, 'agn_db_best_z_kind': 2.0, 'desi_z': 0.42,
+           'sdss_class_z': '{"QSO": 0.42}', 'simbad_z': 0.4, 'tns_redshift': 0.4}
+    assert redshift_kinds_of(cat) == {'AGN-DB': 'photometric', 'DESI': 'spectroscopic', 'SDSS': 'spectroscopic'}
+    assert redshift_kinds_of({'agn_db_best_z_merged': 0.43, 'agn_db_best_z_kind': '1'}) == {'AGN-DB': 'spectroscopic'}
+    assert redshift_kinds_of({'agn_db_best_z_merged': 0.43, 'agn_db_best_z_kind': None}) == {}
+    assert redshift_kinds_of({'agn_db_best_z_kind': 3}) == {}, 'no redshift, no kind'
+
+
 def test_table_filters_by_followup_status(client):
     """`none` is the complement of the rest, not a stored value."""
     from tests.conftest import UUIDS
@@ -593,3 +604,12 @@ def test_an_annotation_sort_is_not_served_from_a_stale_page(client):
 
 def test_table_rejects_an_unknown_annotation_sort(client):
     assert client.get('/api/table', params={'sort': 'ann:colour'}).status_code == 422
+
+
+def test_desi_lists_every_spectrums_class_and_marks_the_warned_ones():
+    from api.derive import class_redshifts_of, classes_of, flagged_classes_of
+    cat = {'desi_matched': True, 'desi_spectypes': '["GALAXY", "QSO"]', 'desi_spectypes_flagged': '["QSO"]',
+           'desi_spectype_z': '{"GALAXY": 0.2, "QSO": 0.5}'}
+    assert classes_of(cat)['DESI'] == ['GALAXY', 'QSO']
+    assert flagged_classes_of(cat) == {'DESI': ['QSO']} and flagged_classes_of({**cat, 'desi_spectypes_flagged': '[]'}) == {}
+    assert class_redshifts_of(cat)['DESI'] == {'GALAXY': 0.2, 'QSO': 0.5}

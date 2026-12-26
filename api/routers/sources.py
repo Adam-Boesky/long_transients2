@@ -19,7 +19,7 @@ from api.catalog_filters import (BAD_FILTER, CATALOG_OF_TIER, CATALOG_TIERS,
                                  one_per_object as _one_per_object)
 from api.db import get_annotations, get_coord_lists, get_science
 from api.annotation_filters import annotation_filter
-from api.derive import class_redshifts_of, classes_of, redshifts_of
+from api.derive import class_redshifts_of, classes_of, flagged_classes_of, redshift_kinds_of, redshifts_of
 from source_db.serving.filters import UUID, CatalogFilters, FilterError, restrict_to
 from api import catalog_schema
 from api.config import DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE
@@ -172,7 +172,7 @@ def list_sources(
     desc: bool = False,
     survey: str | None = None,
     catalog: str | None = Query(
-        None, description="sub-catalogue: 'in_both', 'in_ztf' or 'in_ztf_wide'; omit for all"),
+        None, description="sub-catalogue: 'in_both', 'in_ztf' or 'in_pstarr'; omit for all"),
     min_epochs: int | None = None,
     has_lightcurve: bool = False,
     has_spectrum: bool = False,
@@ -407,8 +407,8 @@ def get_source(source_uuid: str,
         n_spectra=row['n_spectra'] or 0,
         spec_surveys=_split_surveys(row['spec_surveys']),
         catalog=cat, classes=classes_of(cat),
-        redshifts=redshifts_of(cat), class_redshifts=class_redshifts_of(cat),
-        annotations=anns, followup=Followup(**fu) if fu else None)
+        redshifts=redshifts_of(cat), class_redshifts=class_redshifts_of(cat), flagged_classes=flagged_classes_of(cat),
+        redshift_kinds=redshift_kinds_of(cat), annotations=anns, followup=Followup(**fu) if fu else None)
 
 
 @router.get('/sources/{source_uuid}/lightcurve')
@@ -450,6 +450,23 @@ def get_agn_db(source_uuid: str, request: Request,
     row = sci.execute('SELECT payload FROM agn_db WHERE source_uuid=?', (source_uuid,)).fetchone()
     if row is None:
         raise HTTPException(404, f'no AGN-DB match for {source_uuid}')
+    blob = row['payload']
+    if 'gzip' in request.headers.get('accept-encoding', ''):
+        return Response(content=blob, media_type='application/json',
+                        headers={'Content-Encoding': 'gzip',
+                                 'Cache-Control': 'public, max-age=31536000, immutable'})
+    return Response(content=gzip.decompress(blob), media_type='application/json')
+
+
+@router.get('/sources/{source_uuid}/simbad')
+def get_simbad(source_uuid: str, request: Request,
+               sci: sqlite3.Connection = Depends(get_science)):
+    """The source's full SIMBAD record (object types with their origins, identifiers, measurements with references),
+    as SIMBAD's TAP service gives it; the page translates it. Same gzip passthrough as the light curves. 404 if the
+    source has no SIMBAD match."""
+    row = sci.execute('SELECT payload FROM simbad WHERE source_uuid=?', (source_uuid,)).fetchone()
+    if row is None:
+        raise HTTPException(404, f'no SIMBAD record for {source_uuid}')
     blob = row['payload']
     if 'gzip' in request.headers.get('accept-encoding', ''):
         return Response(content=blob, media_type='application/json',

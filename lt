@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # Manage the long-transients site: API, frontend, database builds, light-curve pulls.
 #
-#   ./lt up              build the frontend and serve everything from the API
+#   ./lt up              build the frontend and serve everything from the API,
+#                        over HTTPS + HTTP/2 when Caddy is installed (deploy/DEPLOY.md)
 #   ./lt dev             start the API and the Vite dev server (hot reload)
 #   ./lt down            stop the API and this project's frontend server
 #   ./lt status          what is running, and how current the database is
-#   ./lt logs [what]     tail a log (api|web|ztf|irsa|build)
+#   ./lt logs [what]     tail a log (api|web|proxy|ztf|irsa|build)
 #
 #   ./lt build           rebuild the serving DB only            (~40 min)
 #   ./lt build-all       catalog tier + light curves + serving + colours (~50 min)
@@ -22,6 +23,7 @@ WEB="$REPO/web"
 ENV_NAME="long_transients"
 API_PORT=8000
 DEV_PORT=5173     # vite dev only; `up` serves from the API itself
+HTTPS_PORT=8443   # the Caddy front: HTTPS + HTTP/2 (deploy/Caddyfile)
 LOGS="$REPO/.lt-logs"
 
 # Where the databases live. `LT_DATA_DIR` wins if exported, else the one line
@@ -61,6 +63,25 @@ start_api() {
   fi
 }
 
+# HTTPS + HTTP/2 in front of the API (deploy/Caddyfile says why). Optional: without Caddy the
+# site still serves on plain HTTP, where slow images can hold up the rest of a page.
+start_proxy() {
+  if ! command -v caddy >/dev/null 2>&1; then
+    say "no caddy -- serving HTTP/1.1 only ('brew install caddy && caddy trust', see deploy/DEPLOY.md)"; return 1
+  fi
+  if [ -n "$(pid_of 'caddy run --config')" ]; then say "proxy already up (:$HTTPS_PORT)"; return; fi
+  ( cd "$REPO" && LT_HTTPS_PORT="$HTTPS_PORT" LT_API_PORT="$API_PORT" nohup caddy run --config deploy/Caddyfile \
+      > "$LOGS/proxy.log" 2>&1 < /dev/null & disown ) 2>/dev/null
+  # -k: this only asks whether it answers; whether the certificate is trusted is checked next.
+  local i=0
+  until curl -skf -o /dev/null "https://localhost:$HTTPS_PORT/api/health"; do
+    i=$((i+1)); [ "$i" -ge 20 ] && { say "proxy FAILED to come up -- ./lt logs proxy"; return 1; }; sleep 1
+  done
+  say "proxy up    https://localhost:$HTTPS_PORT"
+  curl -sf -o /dev/null "https://localhost:$HTTPS_PORT/api/health" \
+    || say "its certificate is not trusted yet -- run 'caddy trust' once (deploy/DEPLOY.md)"
+}
+
 # Development only. There is no `preview` mode any more: the API serves
 # `web/dist` itself, so a second server for the built bundle tested a
 # configuration that is no longer the one being deployed.
@@ -93,20 +114,34 @@ build_web() {
 cmd_up() {
   build_web || return 1
   start_api || return 1
-  say "serving     http://127.0.0.1:$API_PORT   (pages and data)"
+  if start_proxy; then
+    say "serving     https://localhost:$HTTPS_PORT   (pages and data, HTTP/2 -- use this one)"
+    say "            http://127.0.0.1:$API_PORT    (the same, HTTP/1.1)"
+  else
+    say "serving     http://127.0.0.1:$API_PORT   (pages and data)"
+  fi
 }
 
 cmd_down() {
-  for pat in 'uvicorn api.main' "$VITE"; do
+  for pat in 'uvicorn api.main' 'caddy run --config' "$VITE"; do
     local p; p="$(pid_of "$pat")"
-    if [ -n "$p" ]; then pkill -f "$pat" 2>/dev/null; say "stopped $pat"; fi
+    if [ -n "$p" ]; then
+      pkill -f "$pat" 2>/dev/null
+      # Wait for it to be gone: the API finishes its open requests first, and an `up` run while it
+      # lingers sees "already up", starts nothing, and is left with no server once it exits.
+      local i=0
+      while [ -n "$(pid_of "$pat")" ]; do
+        i=$((i+1)); [ "$i" -ge 15 ] && { pkill -9 -f "$pat" 2>/dev/null; break; }; sleep 1
+      done
+      say "stopped $pat"
+    fi
   done
   say "(pullers left alone -- './lt stop-pull' for those)"
 }
 
 cmd_status() {
   echo "processes"
-  for spec in "uvicorn api.main:api" "$VITE:web" "source_db.lightcurves.ztf:ztf pull" \
+  for spec in "uvicorn api.main:api" "caddy run --config:proxy" "$VITE:web" "source_db.lightcurves.ztf:ztf pull" \
               "source_db.lightcurves.irsa:irsa pull" "build_serving_db:db build"; do
     local pat="${spec%%:*}" name="${spec#*:}" p
     p="$(pid_of "$pat")"
@@ -182,10 +217,11 @@ cmd_logs() {
   case "${1:-api}" in
     api)   tail -f "$LOGS/api.log" ;;
     web)   tail -f "$LOGS/web.log" ;;
+    proxy) tail -f "$LOGS/proxy.log" ;;
     ztf)   tail -f "$LOGS/ztf.log" ;;
     irsa)  tail -f "$LOGS/irsa.log" ;;
     build) tail -f "$LOGS/build.log" ;;
-    *)     echo "logs: api|web|ztf|irsa|build" ;;
+    *)     echo "logs: api|web|proxy|ztf|irsa|build" ;;
   esac
 }
 

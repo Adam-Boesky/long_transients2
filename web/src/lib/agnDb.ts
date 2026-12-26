@@ -154,7 +154,7 @@ export const CLASS_LABELS: Record<string, string> = {
   cluster: 'Galaxy cluster or group',
   star: 'Star',
   lens_system: 'Gravitationally lensed system',
-  unknown: 'Unknown (the catalogue reports an ambiguous class)',
+  unknown: 'Unknown (the catalogue reports an ambiguous or unknown class)',
 }
 
 /** The five classification schemes, in AGN-DB's priority order for the best class. The generic
