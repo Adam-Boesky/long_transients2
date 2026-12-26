@@ -41,7 +41,22 @@ EPSF_WIDTH_RANGE = (0.6, 1.6)                # a sound ePSF's widths, over the h
 EPSF_CORE_PX, EPSF_CORE_MIN = 3.0, -0.01     # ... and the least value within this radius of its centre, over its peak
 EPSF_ANGLES = np.arange(0.0, 180.0, 5.0)   # deg, from +x towards +y in image pixels: the directions the ePSF's width is measured along
 # (field, band, ccd, qid) -> why: images left without an ePSF on purpose, so the filter fails that band on them
-EXCLUDED_IMAGES = {(715, 'r', 4, 3): "ZTF's PSF catalogue does not describe the image: no stars below a diagonal, false ones along it"}
+BAD_ZTF_CATALOGUE = "ZTF's PSF catalogue does not describe the image: no stars below a diagonal, false ones along it"
+# MAST blanked every magnitude in these skycells (`ps1_skycells`), so the image's stars cannot be shown point-like and PS1 has nothing to compare with
+PS1_POLAR_SKYCELLS = "PS1 DR2 gives its stars no magnitudes: the image lies on skycells MAST lists as mis-registered stacks near the north pole"
+# the field's corner nearest the Galactic plane (b = -10 to -11): ~35,000 point sources per image, 12 to 24 of them clear of neighbours
+CROWDED = "too crowded for PSF stars: fewer than MIN_PSF_STARS point sources are clear of neighbours, even faint ones"
+# M33 fills the quadrant: PS1 splits its disc into ~255,000 objects, so g and r have 10 and 7 PSF stars; i (105) goes with them
+RESOLVED_GALAXY = "M33 covers the image: its resolved disc leaves too few isolated point sources, and no clean comparison with PS1"
+EXCLUDED_IMAGES = {
+    (715, 'r', 4, 3): BAD_ZTF_CATALOGUE,
+    **{(651, b, 3, 1): RESOLVED_GALAXY for b in 'gri'},
+    (284, 'r', 12, 2): CROWDED, (284, 'i', 12, 2): CROWDED, (284, 'i', 16, 1): CROWDED, (284, 'i', 16, 2): CROWDED,
+    **{(862, b, c, q): PS1_POLAR_SKYCELLS for b in 'gri' for c, q in ((1, 2), (1, 3), (2, 1), (2, 2), (2, 3), (2, 4)) if (b, c, q) != ('i', 2, 2)},   # i c02_q2 has 30 stars
+    **{(871, b, c, q): PS1_POLAR_SKYCELLS for b in 'gri' for c, q in ((14, 2), (15, 1))},
+    **{(870, b, 14, 2): PS1_POLAR_SKYCELLS for b in 'gri'},
+    (845, 'g', 16, 1): PS1_POLAR_SKYCELLS,
+}
 # the stars
 PSF_STAR_SNR_MIN = 30.0           # ZTF PSF S/N; it plateaus near 45 brighter than ~18.5 mag (DAOPhot error ~ chi), so 30 keeps every bright star
 PSF_STAR_MAG_MIN = 15.0           # brighter than this ZTF saturates
