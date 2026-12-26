@@ -65,7 +65,9 @@ def background(image: Image, box_arcsec: float = BKG_BOX_ARCSEC, filter_size: in
 
 def noise(image: Image, bkg: sep.Background) -> Tuple[np.ndarray, float]:
     """(err, gain): the background mesh's local rms map plus the gain for a Poisson term. The local map follows
-    coverage variations that a global rms misses; it tracks IRSA's `refunc` to within ~1% in the median."""
+    coverage variations that a global rms misses; it tracks IRSA's `refunc` to within ~1% in the median.
+    Per-pixel variance (DN^2): var_i = err_i^2 + max(S_i, 0) / gain, S_i the background-subtracted value. An aperture
+    sum F = sum_i S_i gets sigma_F = sqrt(sum_i var_i), which assumes uncorrelated pixels."""
     return bkg.rms().astype(np.float32), image.gain
 
 
