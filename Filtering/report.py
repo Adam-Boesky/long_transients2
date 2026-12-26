@@ -15,6 +15,7 @@ from Filtering.tally import KEPT
 SURVEY_CHECKS = {'ztf': lambda src, b, cuts: ztf_checks(src, b, src.point_source.values, cuts),
                  'ps1': lambda src, b, cuts: ps1_checks(src, b, src.point_source.values, cuts)}
 SURVEY_NAME = {'ztf': 'ZTF', 'ps1': 'PS1'}
+FORCED_STAGE, COMBINED_STAGE = 'forced ZTF', 'combined'   # a step table's stages after the first: `filter_field.rejudge_forced`, `combine_fields.merge_steps`
 
 
 def check_table(checks: List[Tuple[str, np.ndarray]], start: np.ndarray) -> pd.DataFrame:
@@ -128,41 +129,57 @@ def _flowchart(start: str, steps: List[Tuple[str, str]], end: Optional[Tuple[str
     return _flowcharts([(start, steps, end)])
 
 
+def status_table(src: pd.DataFrame, survey: str) -> pd.DataFrame:
+    """Per band, the objects whose `survey` side is usable (total), split into detected (D, S/N >= SNR_MIN) and
+    undetected (L or U)."""
+    rows = {}
+    for b in BANDS:
+        st = pd.Series(src[f'{b}_{survey}_status'].values.astype(str)).value_counts()
+        rows[b] = (len(src) - st.get('X', 0), st.get('D', 0), st.get('L', 0) + st.get('U', 0))
+    return pd.DataFrame.from_dict(rows, orient='index', columns=['total', 'detected', 'undetected']).rename_axis('band')
+
+
 def quality_flowchart(src: pd.DataFrame, survey: str, cuts: Cuts = Cuts(), table: Optional[pd.DataFrame] = None):
-    """One survey's quality checks as a flowchart: every object, then each check with g, r, i on their own (Pass:
-    passing it and every earlier check; Fraction: of every object), then the usable sides (Total) split into Detected
-    (D, S/N >= SNR_MIN) and Undetected (L or U)."""
+    """`draw_quality_flowchart` of one survey's checks over `src`."""
     table = quality_table(src, survey, cuts) if table is None else table
-    n = len(src)
+    return draw_quality_flowchart(survey, table, status_table(src, survey), len(src))
+
+
+def draw_quality_flowchart(survey: str, table: pd.DataFrame, status: pd.DataFrame, n: int):
+    """One survey's quality checks as a flowchart, from its `quality_table` and `status_table` over `n` objects: every
+    object, then each check with g, r, i on their own (Pass: passing it and every earlier check; Fraction: of every
+    object), then the usable sides (Total) split into Detected and Undetected."""
     checks = list(table.loc[BANDS[0]].index)
     steps = [(c, _rows_text([(b, int(table.loc[(b, c), 'after']), table.loc[(b, c), 'after'] / n) for b in BANDS])) for c in checks]
     w = 10
     det = [f"{'':<2}  " + '  '.join(f'{h:>{w}}' for h in ('Total', 'Detected', 'Undetected'))]
     for b in BANDS:
-        st = pd.Series(src[f'{b}_{survey}_status'].values.astype(str)).value_counts()
-        counts = (n - st.get('X', 0), st.get('D', 0), st.get('L', 0) + st.get('U', 0))
-        det.append(f'{b:<2}  ' + '  '.join(f'{int(c):>{w},}' for c in counts))
+        det.append(f'{b:<2}  ' + '  '.join(f'{int(c):>{w},}' for c in status.loc[b, ['total', 'detected', 'undetected']]))
     return _flowchart(f'{SURVEY_NAME[survey]} quality\nobjects {n:,}', steps, (f'SNR >= {SNR_MIN:g}', '\n'.join(det)))
 
 
 def catalog_flowchart(steps: pd.DataFrame):
     """The catalogs' steps after the sort, one chain per catalog side by side, from a step table (`Tally.table`, or
     `steps.csv` summed over fields): the objects sorted into the catalog, then each of its own steps (Pass: the objects
-    left after it; Fraction: of the objects sorted in). With a second stage in the table (the forced ZTF pass), the
-    in_pstarr chain ends with where that pass left its candidates."""
-    stages = list(steps.stage.unique()) if 'stage' in steps else [None]
-    of_stage = lambda stage: steps if stage is None else steps[steps.stage == stage]
+    left after it; Fraction: of the objects sorted in). With a forced ZTF stage in the table, the in_pstarr chain goes
+    on to where that pass left its candidates; with a combined stage (`combine_fields`), every chain ends with its
+    candidates over all fields and the distinct objects among them."""
+    stage = lambda name: steps[steps.stage == name] if 'stage' in steps else steps.iloc[:0]
+    first = stage(steps.stage.iloc[0]) if 'stage' in steps else steps
+    forced, combined = stage(FORCED_STAGE), stage(COMBINED_STAGE)
+    counts = lambda rows: '\n'.join(f'{label:<16}  {int(n):>9,}' for label, n in rows)
     chains = []
     for name in CATALOG.values():
-        left = of_stage(stages[0])[lambda t: t.catalog == name].set_index('step').objects   # step -> objects left, in chain order
+        left = first[first.catalog == name].set_index('step').objects                # step -> objects left, in chain order
         n_sorted = int(left.iloc[0])                                                 # the 'sorted into' row
         boxes = [(step, _rows_text([('', int(n), n / max(n_sorted, 1))])) for step, n in left.iloc[1:].items()]
-        end = None
-        if name == 'in_pstarr' and len(stages) > 1:
-            forced = of_stage(stages[1])
+        if name == 'in_pstarr' and len(forced):
             after = {c: int(forced[forced.catalog == c].objects.iloc[-1]) for c in CATALOG.values()}   # candidates of each catalog after the pass
-            rows = [('still in_pstarr', after['in_pstarr']), ('now in_both', after['in_both']), ('now in_ztf', after['in_ztf']),
-                    ('dropped', int(left.iloc[-1]) - sum(after.values()))]
-            end = ('forced ZTF photometry, then every filter again', '\n'.join(f'{label:<15}  {n:>9,}' for label, n in rows))
-        chains.append((f'sorted into {name}\n{n_sorted:,}', boxes, end))
+            boxes.append(('forced ZTF photometry, then every filter again', counts(
+                [('still in_pstarr', after['in_pstarr']), ('now in_both', after['in_both']), ('now in_ztf', after['in_ztf']),
+                 ('dropped', int(left.iloc[-1]) - sum(after.values()))])))
+        if len(combined):
+            rows, objects = combined[combined.catalog == name].objects
+            boxes.append(('overlapping fields merged', counts([('candidate rows', rows), ('distinct objects', objects)])))
+        chains.append((f'sorted into {name}\n{n_sorted:,}', boxes, None))
     return _flowcharts(chains)

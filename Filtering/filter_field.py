@@ -49,7 +49,7 @@ from Filtering.filters import (CATALOG, NOT_COMPARABLE, Cuts, annotate_limits, a
 from Filtering.envelope import annotate_sigma, fit_envelopes
 from Filtering.forced import FORCED_COLS, apply_forced, forced_targets
 from Filtering.tally import Tally
-from Filtering.report import SURVEY_CHECKS, quality_table, sort_table
+from Filtering.report import FORCED_STAGE, SURVEY_CHECKS, quality_table, sort_table
 
 # ----------------------------------------------------------------------------------------------- loading
 
@@ -231,7 +231,7 @@ def rejudge_forced(field_id: int, src: pd.DataFrame, candidates: Dict[str, pd.Da
     return src, out, phot, steps
 
 
-STAGES = ('first pass', 'forced ZTF')       # `steps.csv`: the filter over every object, then over the re-measured in_pstarr candidates
+STAGES = ('first pass', FORCED_STAGE)       # `steps.csv`: the filter over every object, then over the re-measured in_pstarr candidates
 
 
 def filter_field(field_id: int, data_dir: Optional[str] = None, cuts: Cuts = Cuts(), save: bool = True, verbose: bool = True,
