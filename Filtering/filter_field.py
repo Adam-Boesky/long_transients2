@@ -31,7 +31,7 @@ comes from `Extracting.gaia`, the bright-star mask columns from the build
     python -m Filtering.filter_field explain <field> <ra> <dec>
 """
 import os
-from typing import Dict, Optional
+from typing import Dict, Optional, Tuple
 
 import numpy as np
 import pandas as pd
@@ -45,7 +45,7 @@ from Extracting.utils import attach_columns, chord_to_arcsec, get_data_path, sky
 from Extracting.ztf_objects import field_dir
 from Filtering.filters import (CATALOG, NOT_COMPARABLE, Cuts, annotate_limits, annotate_morphology, assign_catalogs,
     band_photometry, best_filters, compared_filters, confident_filters, floor_err, floor_flux_err, floor_snr, forced_filters,
-    interesting_filters, measured_filters, passes_all, population_filters, quality_filters)
+    interesting_filters, measured_filters, passes_all, population_filters, quality_filters, GAIA_SIDES)
 from Filtering.envelope import annotate_sigma, fit_envelopes
 from Filtering.forced import FORCED_COLS, apply_forced, forced_targets
 from Filtering.tally import Tally
@@ -77,7 +77,7 @@ def load_merged(field_id: int, data_dir: Optional[str] = None) -> pd.DataFrame:
 # ----------------------------------------------------------------------------------------------- Gaia
 
 GAIA_MATCH_ARCSEC = 1.5         # match radius, the site's (source_db.constants.MATCH_RADIUS_ARCSEC)
-GAIA_CANDIDATES = 4             # Gaia sources tried, at its own epoch, for each PS1-only object
+GAIA_CANDIDATES = 4             # Gaia sources near an object, each then placed at the object's own epoch
 PS1_EPOCH = 2012.5              # epoch of a PS1 position without a stack epoch of its own
 
 # (Gaia DR4 column, output column, dtype) carried onto each matched object
@@ -94,46 +94,50 @@ GAIA_EXTRA = [('source_id', 'gaia_source_id', 'Int64'), ('parallax', 'gaia_paral
               ('classprob_dsc_combmod_star', 'gaia_classprob_star', 'float32')]
 
 
-def position_epoch(src: pd.DataFrame) -> np.ndarray:
-    """The epoch (Julian year) of each object's position: GAIA_OBS_EPOCH for a ZTF object; for a PS1-only object its
-    stack epoch (`ps1_epoch`, from the builder), PS1_EPOCH where it has none."""
-    ps1 = src.ps1_epoch.values.astype(float)
-    return np.where(src.ztf_idx.values >= 0, GAIA_OBS_EPOCH, np.where(np.isfinite(ps1), ps1, PS1_EPOCH))
+def nearest_gaia(gaia: pd.DataFrame, ra: np.ndarray, dec: np.ndarray, epoch: np.ndarray, rough_epoch: float) -> Tuple[np.ndarray, np.ndarray]:
+    """(Gaia row, separation in arcsec) of the Gaia source nearest each (ra, dec) with Gaia moved to that object's
+    `epoch`: the nearest few at `rough_epoch`, each then placed at the object's own."""
+    k = min(GAIA_CANDIDATES, len(gaia))
+    xyz = sky_xyz(ra, dec)
+    cand = cKDTree(sky_xyz(*gaia_positions(gaia, rough_epoch))).query(xyz, k=k)[1].reshape(len(ra), k)
+    gra, gdec = gaia_positions(gaia.iloc[cand.ravel()], np.repeat(epoch, k))
+    d = chord_to_arcsec(np.linalg.norm(sky_xyz(gra, gdec) - np.repeat(xyz, k, axis=0), axis=1)).reshape(len(ra), k)
+    best, rows = d.argmin(axis=1), np.arange(len(ra))
+    return cand[rows, best], d[rows, best]
 
 
 def annotate_gaia(src: pd.DataFrame, gaia: pd.DataFrame, max_arcsec: float = GAIA_MATCH_ARCSEC) -> pd.DataFrame:
-    """Nearest Gaia DR4 source within `max_arcsec`, with Gaia moved to the epoch of each object's position
-    (`position_epoch`: ~2021 for a ZTF object, ~2012 for a PS1-only one). Adds `gaia_sep_arcsec`, `gaia_g`, the proper
-    motion and parallax columns the population cut reads, and the GAIA_EXTRA columns."""
-    xyz, epoch = sky_xyz(src.ra.values, src.dec.values), position_epoch(src)
-    idx, sep = np.zeros(len(src), int), np.full(len(src), np.inf)
-    ztf, ps1 = np.flatnonzero(src.ztf_idx.values >= 0), np.flatnonzero(src.ztf_idx.values < 0)
-    if len(gaia) and len(ztf):                                             # the ZTF objects share one epoch
-        d, idx[ztf] = cKDTree(sky_xyz(*gaia_positions(gaia, GAIA_OBS_EPOCH))).query(xyz[ztf]); sep[ztf] = chord_to_arcsec(d)
-    if len(gaia) and len(ps1):                                             # PS1-only: the nearest few at PS1_EPOCH, each then placed at the object's own epoch
-        k = min(GAIA_CANDIDATES, len(gaia))
-        cand = cKDTree(sky_xyz(*gaia_positions(gaia, PS1_EPOCH))).query(xyz[ps1], k=k)[1].reshape(len(ps1), k)
-        ra, dec = gaia_positions(gaia.iloc[cand.ravel()], np.repeat(epoch[ps1], k))
-        d = chord_to_arcsec(np.linalg.norm(sky_xyz(ra, dec) - np.repeat(xyz[ps1], k, axis=0), axis=1)).reshape(len(ps1), k)
-        best = d.argmin(axis=1)
-        idx[ps1], sep[ps1] = cand[np.arange(len(ps1)), best], d[np.arange(len(ps1)), best]
-    ok = sep <= max_arcsec
-    def take(col: str, dtype='float32'):
-        """The matched Gaia row's `col` per object; missing without a match, or if the table lacks the column. Integers
-        and flags stay exact (nullable dtypes): a source_id through float32 would be another source's."""
-        if not len(gaia) or col not in gaia:
-            return np.full(len(src), np.nan, np.float32) if dtype == 'float32' else pd.array([pd.NA] * len(src), dtype=dtype)
-        if dtype == 'float32':
-            return np.where(ok, gaia[col].values[idx].astype(float), np.nan).astype(np.float32)
-        out = pd.array(gaia[col].values[idx], dtype=dtype)
-        out[~ok] = pd.NA
-        return out
-    return attach_columns(src, {'gaia_sep_arcsec': np.where(ok, sep, np.nan).astype(np.float32),
-                         'gaia_g': take('phot_g_mean_mag'),
-                         'gaia_pm': take('pm'), 'gaia_pmra': take('pmra'), 'gaia_pmdec': take('pmdec'),
-                         'gaia_pmra_err': take('pmra_error'), 'gaia_pmdec_err': take('pmdec_error'),
-                         'gaia_parallax_over_error': take('parallax_over_error'),
-                         **{out: take(col, dtype) for col, out, dtype in GAIA_EXTRA}})
+    """Nearest Gaia DR4 source within `max_arcsec` on each side an object has (GAIA_SIDES): its ZTF position with Gaia
+    at GAIA_OBS_EPOCH (`gaia_ztf_*`), and its PS1 position with Gaia at the object's PS1 stack epoch, PS1_EPOCH where
+    it has none (`gaia_ps1_*`). Each side adds `sep_arcsec`, `g`, the proper motion and parallax columns the
+    population cut reads, and the GAIA_EXTRA columns."""
+    ps1_epoch = src.ps1_epoch.values.astype(float)
+    sides = {'ztf': (src.ztf_idx.values >= 0, src.ra.values, src.dec.values, np.full(len(src), GAIA_OBS_EPOCH), GAIA_OBS_EPOCH),
+             'ps1': (np.isfinite(src.ps1_ra.values.astype(float)), src.ps1_ra.values.astype(float), src.ps1_dec.values.astype(float),
+                     np.where(np.isfinite(ps1_epoch), ps1_epoch, PS1_EPOCH), PS1_EPOCH)}
+    assert tuple(sides) == GAIA_SIDES
+    cols = {}
+    for side, (has, ra, dec, epoch, rough_epoch) in sides.items():
+        idx, sep, rows = np.zeros(len(src), int), np.full(len(src), np.inf), np.flatnonzero(has)
+        if len(gaia) and len(rows):
+            idx[rows], sep[rows] = nearest_gaia(gaia, ra[rows], dec[rows], epoch[rows], rough_epoch)
+        ok = sep <= max_arcsec
+        def take(col: str, dtype='float32'):
+            """The matched Gaia row's `col` per object; missing without a match, or if the table lacks the column. Integers
+            and flags stay exact (nullable dtypes): a source_id through float32 would be another source's."""
+            if not len(gaia) or col not in gaia:
+                return np.full(len(src), np.nan, np.float32) if dtype == 'float32' else pd.array([pd.NA] * len(src), dtype=dtype)
+            if dtype == 'float32':
+                return np.where(ok, gaia[col].values[idx].astype(float), np.nan).astype(np.float32)
+            out = pd.array(gaia[col].values[idx], dtype=dtype)
+            out[~ok] = pd.NA
+            return out
+        cols.update({f'gaia_{side}_sep_arcsec': np.where(ok, sep, np.nan).astype(np.float32), f'gaia_{side}_g': take('phot_g_mean_mag'),
+                     f'gaia_{side}_pm': take('pm'), f'gaia_{side}_pmra': take('pmra'), f'gaia_{side}_pmdec': take('pmdec'),
+                     f'gaia_{side}_pmra_err': take('pmra_error'), f'gaia_{side}_pmdec_err': take('pmdec_error'),
+                     f'gaia_{side}_parallax_over_error': take('parallax_over_error'),
+                     **{out.replace('gaia_', f'gaia_{side}_', 1): take(col, dtype) for col, out, dtype in GAIA_EXTRA}})
+    return attach_columns(src, cols)
 
 
 # ----------------------------------------------------------------------------------------------- the run

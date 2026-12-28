@@ -406,13 +406,16 @@ GAIA_CUTS_PENDING = ('Gaia DR4 is matched, but the population cut still applies 
                      'motion above the Quaia limit, 5-sigma parallax); DR4-specific cuts are not implemented yet')
 
 
-def gaia_pm_significance(src: pd.DataFrame) -> np.ndarray:
-    """Total proper motion over its error, the two components' errors propagated in quadrature. NaN without a Gaia
-    match."""
-    pmra, pmdec = src.gaia_pmra.values.astype(float), src.gaia_pmdec.values.astype(float)
+GAIA_SIDES = ('ztf', 'ps1')     # the Gaia matches an object carries, `gaia_{side}_*` (`filter_field.annotate_gaia`)
+
+
+def gaia_pm_significance(src: pd.DataFrame, side: str) -> np.ndarray:
+    """Total proper motion of the `side` Gaia match over its error, the two components' errors propagated in
+    quadrature. NaN without a match."""
+    pmra, pmdec = src[f'gaia_{side}_pmra'].values.astype(float), src[f'gaia_{side}_pmdec'].values.astype(float)
     pm = np.hypot(pmra, pmdec)
     with np.errstate(invalid='ignore', divide='ignore'):
-        return pm / (np.hypot(pmra * src.gaia_pmra_err.values, pmdec * src.gaia_pmdec_err.values) / pm)
+        return pm / (np.hypot(pmra * src[f'gaia_{side}_pmra_err'].values, pmdec * src[f'gaia_{side}_pmdec_err'].values) / pm)
 
 
 def quaia_pm_limit(g: np.ndarray, g0: float = Cuts.quaia_pm_g0) -> np.ndarray:
@@ -422,16 +425,19 @@ def quaia_pm_limit(g: np.ndarray, g0: float = Cuts.quaia_pm_g0) -> np.ndarray:
 
 
 def gaia_population_ok(src: pd.DataFrame, cuts: Cuts = Cuts()) -> Tuple[np.ndarray, np.ndarray]:
-    """(no proper motion, no parallax); True without a Gaia match. A proper motion counts if significant at
-    `gaia_nsigma` and above `quaia_pm_limit` (a variable AGN on an extended host gets a small spurious motion);
-    without a Gaia G, or with `quaia_pm_g0` off, the significance alone decides."""
+    """(no proper motion, no parallax) over an object's Gaia matches (GAIA_SIDES): False if either match has one, True
+    without a match. A proper motion counts if significant at `gaia_nsigma` and above `quaia_pm_limit` (a variable AGN
+    on an extended host gets a small spurious motion); without a Gaia G, or with `quaia_pm_g0` off, the significance
+    alone decides."""
     warnings.warn(GAIA_CUTS_PENDING)
-    pm = np.hypot(src.gaia_pmra.values.astype(float), src.gaia_pmdec.values.astype(float))
-    g = src['gaia_g'].values.astype(float) if 'gaia_g' in src else np.full(len(src), np.nan)
-    pm_limit = quaia_pm_limit(g, cuts.quaia_pm_g0) if cuts.quaia_pm_g0 is not None else np.full(len(src), np.nan)
-    above_limit = np.where(np.isfinite(pm_limit), pm > pm_limit, True)
-    has_motion = (gaia_pm_significance(src) >= cuts.gaia_nsigma) & above_limit
-    has_parallax = src.gaia_parallax_over_error.values >= cuts.gaia_nsigma
+    has_motion, has_parallax = np.zeros(len(src), bool), np.zeros(len(src), bool)
+    for side in GAIA_SIDES:
+        pm = np.hypot(src[f'gaia_{side}_pmra'].values.astype(float), src[f'gaia_{side}_pmdec'].values.astype(float))
+        g = src[f'gaia_{side}_g'].values.astype(float) if f'gaia_{side}_g' in src else np.full(len(src), np.nan)
+        pm_limit = quaia_pm_limit(g, cuts.quaia_pm_g0) if cuts.quaia_pm_g0 is not None else np.full(len(src), np.nan)
+        above_limit = np.where(np.isfinite(pm_limit), pm > pm_limit, True)
+        has_motion |= (gaia_pm_significance(src, side) >= cuts.gaia_nsigma) & above_limit
+        has_parallax |= src[f'gaia_{side}_parallax_over_error'].values >= cuts.gaia_nsigma
     return ~has_motion, ~has_parallax
 
 

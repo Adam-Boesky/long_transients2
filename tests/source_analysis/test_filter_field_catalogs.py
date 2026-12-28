@@ -35,7 +35,7 @@ def object_row(ztf: str, ps1: str, n_stack_detections: int = 3) -> dict:
          **{f'{b}_ps1_{c}': v for b in BANDS for c, v in (('idx', -1 if set(ps1) == {'-'} else 0), ('objid', -1 if set(ps1) == {'-'} else 1),   # every band from the one PS1 entry
                                                           ('nStackDetections', n_stack_detections), ('n_primary_rows', 1), ('qualityFlag', 0),
                                                           ('infoFlag3', ps1_stack.STACK_PRIMARY | ps1_stack.STACK_PHOT_SRC))},
-         **{c: np.nan for c in ('gaia_pm', 'gaia_pmra', 'gaia_pmdec', 'gaia_pmra_err', 'gaia_pmdec_err')}, 'gaia_parallax_over_error': np.nan, 'bright_star_d_over_R': np.inf, 'in_star_spike': False,
+         **{f'gaia_{side}_{c}': np.nan for side in filters.GAIA_SIDES for c in ('pm', 'pmra', 'pmdec', 'pmra_err', 'pmdec_err', 'parallax_over_error')}, 'bright_star_d_over_R': np.inf, 'in_star_spike': False,
          'nearest_other_arcsec': np.nan, 'ztf_own_peak': True, 'ps1_epoch': np.nan,
          **{f'{b}_ztf_basin_px': np.nan for b in BANDS}, **{f'{b}_ztf_kron_seeded': False for b in BANDS}, **{f'{b}_ztf_blend_arcsec': np.nan for b in BANDS}}
     for b, zc, pc in zip(BANDS, ztf, ps1):
@@ -674,12 +674,28 @@ def test_without_a_ps1_object_a_band_needs_ps1_objects_nearby_for_its_limit_to_s
     assert "PS1: objects within 1' in the band" in [l for l, _ in filters.ps1_checks(s, 'g', s.point_source.values, OFF)]
 
 
+def gaia_sides(ztf: dict, ps1: dict = None) -> pd.DataFrame:
+    """Gaia match columns from each side's {column: values}; the PS1 side unmatched unless given."""
+    n = len(next(iter(ztf.values())))
+    ps1 = ps1 or {c: [np.nan] * n for c in ztf}
+    return pd.DataFrame({f'gaia_{side}_{c}': v for side, cols in (('ztf', ztf), ('ps1', ps1)) for c, v in cols.items()})
+
+
 def test_the_proper_motion_cut_uses_the_components_errors_in_quadrature():
-    s = pd.DataFrame({'gaia_pmra': [3.0, 3.0, np.nan], 'gaia_pmdec': [4.0, 4.0, np.nan], 'gaia_pmra_err': [0.5, 1.5, np.nan],
-                      'gaia_pmdec_err': [0.5, 1.5, np.nan], 'gaia_parallax_over_error': [1.0, 1.0, np.nan]})
-    assert filters.gaia_pm_significance(s)[:2] == pytest.approx([10.0, 10 / 3])       # pm 5, sigma 0.5 and 1.5
+    s = gaia_sides({'pmra': [3.0, 3.0, np.nan], 'pmdec': [4.0, 4.0, np.nan], 'pmra_err': [0.5, 1.5, np.nan],
+                    'pmdec_err': [0.5, 1.5, np.nan], 'parallax_over_error': [1.0, 1.0, np.nan]})
+    assert filters.gaia_pm_significance(s, 'ztf')[:2] == pytest.approx([10.0, 10 / 3])   # pm 5, sigma 0.5 and 1.5
     pm_ok, plx_ok = filters.gaia_population_ok(s)
     assert list(pm_ok) == [False, True, True] and list(plx_ok) == [True, True, True]   # no Gaia match passes
+
+
+def test_either_gaia_match_can_cut_an_object():
+    still = {'pmra': [0.1, 0.1, 0.1], 'pmdec': [0.0, 0.0, 0.0], 'pmra_err': [0.5, 0.5, 0.5], 'pmdec_err': [0.5, 0.5, 0.5], 'parallax_over_error': [0.0, 0.0, 0.0]}
+    moving = {'pmra': [300.0, np.nan, 0.1], 'pmdec': [0.0, np.nan, 0.0], 'pmra_err': [0.5, np.nan, 0.5], 'pmdec_err': [0.5, np.nan, 0.5], 'parallax_over_error': [0.0, np.nan, 9.0]}
+    pm_ok, plx_ok = filters.gaia_population_ok(gaia_sides(still, moving))             # the PS1 match alone moves, is absent, has a parallax
+    assert list(pm_ok) == [False, True, True] and list(plx_ok) == [True, True, False]
+    pm_ok, plx_ok = filters.gaia_population_ok(gaia_sides(moving, still))             # and the same from the ZTF match
+    assert list(pm_ok) == [False, True, True] and list(plx_ok) == [True, True, False]
 
 
 def test_a_ztf_detection_with_a_failed_psf_fit_is_unusable_if_a_point_source():
@@ -847,10 +863,10 @@ def test_a_forced_ztf_detection_drops_an_extended_ps1_only_objects_bands():
 def test_a_proper_motion_must_be_significant_and_above_the_quaia_limit():
     # AT2017dm-like AGN (1.29 mas/yr at 5.3 sigma, G 18.9), a star (12 mas/yr at 40 sigma), a faint star under Quaia's
     # limit at G 20.5 (5 mas/yr < 7.9), a fast but insignificant motion, and a significant motion with no Gaia G
-    src = pd.DataFrame({'gaia_pmra': [1.015, 12.0, 5.0, 8.0, 3.0], 'gaia_pmdec': [-0.802, 0.0, 0.0, 0.0, 0.0],
-                        'gaia_pmra_err': [0.271, 0.3, 0.5, 4.0, 0.3], 'gaia_pmdec_err': [0.188, 0.3, 0.5, 4.0, 0.3],
-                        'gaia_g': [18.9, 17.0, 20.5, 18.0, np.nan], 'gaia_parallax_over_error': [0.5, 0.0, 0.0, 0.0, 6.0]})
-    assert filters.gaia_pm_significance(src)[0] == pytest.approx(5.3, abs=0.1)
+    src = gaia_sides({'pmra': [1.015, 12.0, 5.0, 8.0, 3.0], 'pmdec': [-0.802, 0.0, 0.0, 0.0, 0.0],
+                      'pmra_err': [0.271, 0.3, 0.5, 4.0, 0.3], 'pmdec_err': [0.188, 0.3, 0.5, 4.0, 0.3],
+                      'g': [18.9, 17.0, 20.5, 18.0, np.nan], 'parallax_over_error': [0.5, 0.0, 0.0, 0.0, 6.0]})
+    assert filters.gaia_pm_significance(src, 'ztf')[0] == pytest.approx(5.3, abs=0.1)
     assert float(filters.quaia_pm_limit(18.25)) == pytest.approx(1.0) and float(filters.quaia_pm_limit(20.25)) == pytest.approx(10 ** 0.8)
     pm_ok, plx_ok = filters.gaia_population_ok(src)
     assert list(pm_ok) == [True, False, True, True, False]       # without G, significance alone decides
@@ -905,17 +921,22 @@ def test_bright_stars_are_moved_to_the_gaia_obs_epoch_by_their_proper_motion():
     assert (no_pm.ra.values == 150.0).all()                                # a table without astrometry: unchanged
 
 
-def test_a_ps1_only_object_meets_gaia_at_the_ps1_epoch_and_a_ztf_object_at_the_ztf_epoch():
+def test_gaia_is_matched_at_the_ztf_position_and_epoch_and_at_the_ps1_position_and_epoch():
     a = 1 / 3600                                                             # a star at 300 mas/yr in declination, J2016
     gaia = pd.DataFrame({'ra': [150.0, 151.0], 'dec': [60.0, 60.0], 'phot_g_mean_mag': [17.0, 18.0], 'pmra': [0.0, 0.0], 'pmdec': [300.0, 0.0],
                          'pm': [300.0, 0.0], 'pmra_error': [0.1, 0.1], 'pmdec_error': [0.1, 0.1], 'parallax_over_error': [1.0, 1.0], 'ref_epoch': [2016.0, 2016.0]})
     at = lambda year: 60.0 + 0.3 * (year - 2016.0) * a
-    src = pd.DataFrame({'ra': 150.0, 'dec': [at(2021.0), at(2012.0), at(2012.0), at(2021.0)], 'ztf_idx': [0, -1, 1, -1], 'ps1_idx': [-1, 0, -1, 1],
-                        'ps1_epoch': [np.nan, 2012.0, np.nan, 2012.0]})
+    # the star seen by both; by ZTF only; by PS1 only; and a PS1 object paired with a ZTF object still at the star's 2012 place
+    src = pd.DataFrame({'ra': 150.0, 'dec': [at(2021.0), at(2021.0), at(2012.0), at(2012.0)], 'ztf_idx': [0, 1, -1, 2],
+                        'ps1_ra': [150.0, np.nan, 150.0, 150.0], 'ps1_dec': [at(2012.0), np.nan, at(2012.0), at(2012.0)],
+                        'ps1_epoch': [2012.0, np.nan, 2012.0, 2012.0]})
     out = ff.annotate_gaia(src, gaia)
-    assert out.gaia_sep_arcsec.values[:2] == pytest.approx([0.0, 0.0], abs=1e-3) and out.gaia_pm.values[:2] == pytest.approx([300.0, 300.0])
-    assert np.isnan(out.gaia_sep_arcsec.values[2:]).all()                    # 2.7" off: a ZTF object at the 2012 place, a PS1-only one at the 2021 place
-    assert list(ff.position_epoch(src.assign(ps1_epoch=np.nan))) == [2021.0, ff.PS1_EPOCH, 2021.0, ff.PS1_EPOCH]
+    assert out.gaia_ztf_sep_arcsec.values[:2] == pytest.approx([0.0, 0.0], abs=1e-3) and np.isnan(out.gaia_ztf_sep_arcsec.values[2:]).all()   # 2.7" off at 2021
+    assert out.gaia_ps1_sep_arcsec.values[[0, 2, 3]] == pytest.approx([0.0, 0.0, 0.0], abs=1e-3) and np.isnan(out.gaia_ps1_sep_arcsec.values[1])
+    assert out.gaia_ps1_pm.values[3] == pytest.approx(300.0)
+    assert not filters.gaia_population_ok(out)[0][[0, 1, 2, 3]].any()        # every one of them is cut as a moving star
+    no_epoch = ff.annotate_gaia(src.assign(ps1_epoch=np.nan), gaia)          # without a stack epoch the PS1 side uses PS1_EPOCH (2012.5)
+    assert no_epoch.gaia_ps1_sep_arcsec.values[[0, 2, 3]] == pytest.approx([0.15, 0.15, 0.15], abs=1e-3)
 
 
 def test_gaia_field_reads_its_table_or_cuts_one_from_the_dr4_mirror(tmp_path):
@@ -947,16 +968,18 @@ def test_annotate_gaia_carries_the_dr4_source_id_exactly_and_flags_as_nullable()
     gaia = pd.DataFrame({'ra': [150.0], 'dec': [60.0], 'ref_epoch': [2017.5], 'pmra': [0.0], 'pmdec': [0.0], 'pm': [0.0],
                          'pmra_error': [0.1], 'pmdec_error': [0.1], 'parallax_over_error': [1.0], 'phot_g_mean_mag': [18.0],
                          'source_id': [2**62 + 12345], 'unreliable_astrometry': pd.array([None], dtype='boolean'), 'ruwe': [1.1]})
-    src = pd.DataFrame({'ra': [150.0, 151.0], 'dec': [60.0, 60.0], 'ztf_idx': [0, 1], 'ps1_idx': [-1, -1], 'ps1_epoch': np.nan})
+    src = pd.DataFrame({'ra': [150.0, 151.0], 'dec': [60.0, 60.0], 'ztf_idx': [0, 1], 'ps1_ra': [150.0, np.nan], 'ps1_dec': [60.0, np.nan], 'ps1_epoch': np.nan})
     out = ff.annotate_gaia(src, gaia)
-    assert out.gaia_source_id.dtype == 'Int64' and out.gaia_source_id[0] == 2**62 + 12345 and pd.isna(out.gaia_source_id[1])
-    assert out.gaia_ruwe.values[0] == pytest.approx(1.1) and np.isnan(out.gaia_ruwe.values[1])
-    assert pd.isna(out.gaia_unreliable_astrometry[0]) and np.isnan(out.gaia_bp.values[0])   # null flag stays null; absent column is missing
-    assert {o for _, o, _ in ff.GAIA_EXTRA} <= set(out.columns)
+    for side in filters.GAIA_SIDES:                                          # the first object matches on both sides, the second on neither
+        ids = out[f'gaia_{side}_source_id']
+        assert ids.dtype == 'Int64' and ids[0] == 2**62 + 12345 and pd.isna(ids[1])
+        assert out[f'gaia_{side}_ruwe'].values[0] == pytest.approx(1.1) and np.isnan(out[f'gaia_{side}_ruwe'].values[1])
+        assert pd.isna(out[f'gaia_{side}_unreliable_astrometry'][0]) and np.isnan(out[f'gaia_{side}_bp'].values[0])   # null flag stays null; absent column is missing
+        assert {o.replace('gaia_', f'gaia_{side}_', 1) for _, o, _ in ff.GAIA_EXTRA} <= set(out.columns)
 
 
 def test_the_population_cut_warns_that_the_dr4_cuts_are_pending():
-    src = pd.DataFrame({c: [np.nan] for c in ('gaia_pmra', 'gaia_pmdec', 'gaia_pmra_err', 'gaia_pmdec_err', 'gaia_parallax_over_error', 'gaia_g')})
+    src = gaia_sides({c: [np.nan] for c in ('pmra', 'pmdec', 'pmra_err', 'pmdec_err', 'parallax_over_error', 'g')})
     with pytest.warns(UserWarning, match='DR4-specific cuts are not implemented'):
         filters.gaia_population_ok(src)
 
